@@ -14,8 +14,8 @@
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",
-    "@vercel/speed-insights": "^2.1.0",
-    "lucide-react": "^1.79.0",
+    "@vercel/speed-insights": "^2.1.1",
+    "lucide-react": "^1.82.0",
     "next": "^16.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -29,12 +29,12 @@
   "devDependencies": {
     "@eslint/compat": "^2.1.1",
     "@tailwindcss/postcss": "^4.3.5",
-    "@types/node": "^26.6.7",
-    "@types/react": "^19.3.1",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-config-next": "^16.4.6",
-    "postcss": "^8.5.33",
+    "postcss": "^8.5.34",
     "tailwindcss": "^4.3.3",
     "typescript": "^6.0.3"
   }
