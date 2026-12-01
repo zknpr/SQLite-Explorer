@@ -290,7 +290,7 @@
     "test:runtime-sanitizers": "node scripts/test-runtime-sanitizers.mjs && node scripts/test-runtime-sanitizers.mjs --mutations"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@types/vscode": "=1.110.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
