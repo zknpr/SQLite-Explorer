@@ -16,6 +16,9 @@
  */
 
 import type { Metadata } from 'next';
+import Footer from '@/components/Footer';
+import { pageMetadata } from '@/lib/site';
+import DemoAbout from './DemoAbout';
 import DemoClient from './DemoClient';
 
 // Force static generation - this page has no server-side data requirements
@@ -23,11 +26,15 @@ import DemoClient from './DemoClient';
 // This eliminates serverless function cold starts, improving TTFB globally.
 export const dynamic = 'force-static';
 
-export const metadata: Metadata = {
-  title: 'Demo',
-  description: 'Open a SQLite database in your browser. SQLite runs in the page as WebAssembly, so the file is never uploaded.'
-};
+export const metadata: Metadata = pageMetadata({
+  path: '/demo',
+  title: 'Online SQLite viewer and editor | SQLite Explorer',
+  description:
+    'Open a .db or .sqlite file in your browser. Browse tables, edit rows, run SQL and export to CSV or JSON. SQLite runs in the page, so the file is never uploaded.'
+});
 
+// The description and the footer are server components handed to the client
+// one, so the page's HTML says what it is before any script runs.
 export default function DemoPage() {
-  return <DemoClient />;
+  return <DemoClient about={<DemoAbout />} footer={<Footer />} />;
 }

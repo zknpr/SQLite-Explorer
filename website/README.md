@@ -81,6 +81,7 @@ npm run build
 npm run test:demo-cache
 npm run test:demo-sql
 npm run test:landing
+npm run test:seo               # robots, sitemap, canonicals, titles
 npm run test:desktop-release   # no build needed
 ```
 

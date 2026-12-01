@@ -16,7 +16,7 @@ import DemoSqlEditor from './DemoSqlEditor';
 import { SAMPLE_DATABASES } from './samples';
 import { VIEWER_SRC, useViewerSession } from './useViewerSession';
 
-export default function DemoClient() {
+export default function DemoClient({ about, footer }: { about: React.ReactNode; footer: React.ReactNode }) {
   const {
     iframeRef,
     status,
@@ -103,7 +103,7 @@ export default function DemoClient() {
           <div className="w-full px-5 py-12 sm:px-6 md:py-20">
             <div className="mx-auto max-w-6xl">
               <h1 className="max-w-[18ch] text-[2.5rem] font-bold leading-[1.05] tracking-[-0.035em] sm:text-5xl">
-                Open a database in your browser
+                Open a SQLite database in your browser
               </h1>
               <p className="mt-5 max-w-[60ch] text-lg leading-relaxed text-subtle-foreground">
                 SQLite runs inside this page as WebAssembly. Your file is read from your disk and never
@@ -168,6 +168,7 @@ export default function DemoClient() {
                   </p>
                 </div>
               </div>
+              {about}
             </div>
           </div>
         )}
@@ -229,6 +230,7 @@ export default function DemoClient() {
           </div>
         )}
       </main>
+      {status === 'idle' && footer}
     </div>
   );
 }

@@ -6,9 +6,10 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { ImageResponse } from 'next/og';
+import { OG_IMAGE_ALT, OG_IMAGE_SIZE } from '@/lib/site';
 
-export const alt = 'SQLite Explorer: a SQLite viewer and editor for VS Code, the desktop and the browser';
-export const size = { width: 1200, height: 630 };
+export const alt = OG_IMAGE_ALT;
+export const size = OG_IMAGE_SIZE;
 export const contentType = 'image/png';
 
 export default async function OpengraphImage() {

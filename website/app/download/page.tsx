@@ -10,6 +10,7 @@ import DownloadButton from '@/components/DownloadButton';
 import PlatformRows from '@/components/PlatformRows';
 import Footer from '@/components/Footer';
 import SiteHeader from '@/components/SiteHeader';
+import { pageMetadata } from '@/lib/site';
 import {
   APP_INSTALL_NOTES_URL,
   APP_RELEASES_URL,
@@ -26,11 +27,12 @@ import {
 
 export const revalidate = 3600;
 
-export const metadata: Metadata = {
-  title: 'Desktop app',
+export const metadata: Metadata = pageMetadata({
+  path: '/download',
+  title: 'SQLite browser for macOS, Windows and Linux | SQLite Explorer',
   description:
-    'Download SQLite Explorer for macOS (Apple Silicon), Windows and Linux: a desktop SQLite browser and editor built on the SQLite Explorer viewer.'
-};
+    'Download SQLite Explorer, a free and open source SQLite browser and editor for macOS (Apple Silicon), Windows and Linux. It needs no VS Code and no account.'
+});
 
 const sectionHeading = 'text-2xl font-bold tracking-[-0.025em] sm:text-3xl';
 const link = 'font-semibold text-accent underline-offset-2 hover:underline';
