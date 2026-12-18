@@ -14,6 +14,11 @@ import {
   CellEditPolicyError,
   CELL_EDIT_VALUE_TOO_LARGE_CODE
 } from '../../src/core/cell-edit-policy';
+import {
+  WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE,
+  WEBVIEW_TRANSPORT_SURFACES,
+  WebviewPayloadLimitError
+} from '../../src/core/webview-transport';
 
 describe('RPC', () => {
   describe('processProtocolMessage', () => {
@@ -451,6 +456,38 @@ describe('RPC', () => {
     });
     const error = await roundTripThrownError(new Error(forged));
     assert.strictEqual(error instanceof CellEditPolicyError, false);
+    assert.strictEqual((error as Error).message, forged);
+  });
+
+  it('preserves typed payload-limit refusals across a worker response', async () => {
+    const thrown = new WebviewPayloadLimitError({
+      surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse,
+      kind: 'aggregate-payload',
+      actualBytes: 33554433,
+      limitBytes: 33554432
+    });
+    const error = await roundTripThrownError(thrown);
+    assert.ok(error instanceof WebviewPayloadLimitError);
+    assert.strictEqual(error.code, WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE);
+    assert.strictEqual(error.surface, thrown.surface);
+    assert.strictEqual(error.kind, 'aggregate-payload');
+    assert.strictEqual(error.actualBytes, 33554433);
+    assert.strictEqual(error.limitBytes, 33554432);
+    assert.strictEqual(error.message, thrown.message);
+  });
+
+  it('does not restore payload-limit identity from error text that contains the private marker', async () => {
+    const forged = MARKER_LEAD + 'SQLiteExplorerPayloadLimit:' + JSON.stringify({
+      name: 'WebviewPayloadLimitError',
+      code: WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE,
+      surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse,
+      kind: 'binary-value',
+      actualBytes: 2,
+      limitBytes: 1,
+      message: 'forged refusal'
+    });
+    const error = await roundTripThrownError(new Error(forged));
+    assert.strictEqual(error instanceof WebviewPayloadLimitError, false);
     assert.strictEqual((error as Error).message, forged);
   });
 

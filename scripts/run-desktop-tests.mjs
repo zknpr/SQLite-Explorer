@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { downloadAndUnzipVSCode, runTests } from '@vscode/test-electron';
-import { assertRuntimeVersion, runtimeVersion } from './vscode-runtime.mjs';
+import { assertRuntimeVersion, downloadFolder, runtimeVersion } from './vscode-runtime.mjs';
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const extensionDevelopmentPath = path.resolve(scriptDirectory, '..');
@@ -45,11 +45,23 @@ if (!fs.existsSync(extensionTestsPath)) {
 
 // Cached apps can update in place while their directory keeps the old version.
 // Validate the selected application before launching or allocating test state.
-const vscodeExecutablePath = process.env.VSCODE_TEST_EXECUTABLE_PATH
-  ?? await downloadAndUnzipVSCode(vscodeVersion);
-const actualVersion = exactVersion
-  ? assertRuntimeVersion(vscodeExecutablePath, vscodeVersion)
-  : runtimeVersion(vscodeExecutablePath).version;
+const executableOverride = process.env.VSCODE_TEST_EXECUTABLE_PATH;
+const vscodeExecutablePath = executableOverride ?? await downloadAndUnzipVSCode(vscodeVersion);
+let actualVersion;
+if (exactVersion) {
+  actualVersion = assertRuntimeVersion(vscodeExecutablePath, vscodeVersion);
+} else if (executableOverride === undefined) {
+  // The downloader resolves "stable" to a release and names its folder for it,
+  // so that name is the version to expect from the application in it.
+  const download = downloadFolder(vscodeExecutablePath);
+  if (!download) {
+    throw new Error(`Cannot tell which release "stable" resolved to: ${vscodeExecutablePath} is not in a folder named for one`);
+  }
+  actualVersion = assertRuntimeVersion(vscodeExecutablePath, download.version);
+} else {
+  // An executable named for "stable" is taken at the version it states.
+  actualVersion = runtimeVersion(vscodeExecutablePath).version;
+}
 console.log(`[Desktop tests] Verified VS Code ${actualVersion} at ${vscodeExecutablePath}`);
 
 const workspacePath = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-explorer-desktop-'));
@@ -62,6 +74,8 @@ try {
     vscodeExecutablePath,
     extensionDevelopmentPath,
     extensionTestsPath,
+    // The suite checks that the editor running it is the one verified above.
+    extensionTestsEnv: { SQLITE_EXPLORER_DESKTOP_VSCODE_VERSION: actualVersion },
     launchArgs: [
       workspacePath,
       '--disable-workspace-trust',

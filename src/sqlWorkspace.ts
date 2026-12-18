@@ -9,7 +9,7 @@ import { writeQueryResultFile } from './tableExporter';
 import { plainErrors, plainNotificationText } from './notificationText';
 
 interface QueryBinding { database: DatabaseDocument }
-interface QueryOutput { text: string; csv: string }
+interface QueryOutput { text: string; csv: string; headers: string[] }
 const RESULT_SCHEME = 'sqlite-query-result';
 
 /** Standard SQL documents retain file ownership; only result documents use a read-only provider. */
@@ -138,7 +138,7 @@ export function registerSqlWorkspace(_context: vscode.ExtensionContext): vscode.
         const kind = explain ? 'Query plan' : 'Query results';
         const uri = vscode.Uri.from({ scheme: RESULT_SCHEME, path: `/${resultSession}/${++resultSequence}-${explain ? 'plan' : 'results'}.txt` });
         outputs.set(uri.toString(), {
-            csv,
+            csv, headers: result.headers,
             text: `${kind} | ${database.uri.toString()}\n${count} ${rowLabel} | ${elapsed} ms${clipped ? ` | TRUNCATED at 1000 ${explain ? 'plan entries' : 'rows'}` : ''}\n` +
                 'Read-only CSV table. Export Query Results exports these displayed rows only.\n' +
                 (explain ? 'Plan for the original SQL and supplied parameters. The query was not executed.\n\n' :
@@ -240,7 +240,9 @@ export function registerSqlWorkspace(_context: vscode.ExtensionContext): vscode.
         const output = uri && outputs.get(uri.toString());
         if (!output) throw new Error('Focus a current query result document before exporting.');
         const destination = await vscode.window.showSaveDialog({ filters: { CSV: ['csv'] }, title: 'Export displayed query rows' });
-        if (destination) await writeQueryResultFile(destination, output.csv);
+        // The exported file's first record is written for a file: see resultCsv.
+        const header = { headers: output.headers, rows: [] };
+        if (destination) await writeQueryResultFile(destination, resultCsv(header, true) + output.csv.slice(resultCsv(header).length));
     });
     subscriptions.push(
         vscode.workspace.registerTextDocumentContentProvider(RESULT_SCHEME, { provideTextDocumentContent: uri => outputs.get(uri.toString())?.text ?? 'This query result expired. Run the query again.' }),

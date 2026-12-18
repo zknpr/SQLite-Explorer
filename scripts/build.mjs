@@ -19,6 +19,7 @@ import fs from 'fs';
 import { createHash } from 'node:crypto';
 import { verifyQueryPlanArtifacts } from './build-query-plan.mjs';
 import { buildCodiconSubset, collectCodiconClasses, readCodiconSources } from './lib/codicon-subset.mjs';
+import { freshSqlJsGlue } from './lib/fresh-sqljs.mjs';
 
 verifyQueryPlanArtifacts(undefined, { includeBuildAssets: false });
 
@@ -112,6 +113,18 @@ const compileNodeMain = () =>
     }
   });
 
+/** Bundles the sql.js glue through freshSqlJsGlue; `counts` records the bundles it changed. */
+const freshSqlJsModules = (counts, bundle) => ({
+  name: 'fresh-sqljs-modules',
+  setup(build) {
+    build.onLoad({ filter: /[\\/]vendor[\\/]sql\.js[\\/]sql-wasm\.js$/ }, async args => {
+      counts.set(bundle, (counts.get(bundle) ?? 0) + 1);
+      return { loader: 'js', contents: freshSqlJsGlue(await fs.promises.readFile(args.path, 'utf8')) };
+    });
+  }
+});
+const freshSqlJsCounts = new Map();
+
 /**
  * Compile browser main extension bundle.
  * This runs in vscode.dev's web worker environment.
@@ -153,6 +166,7 @@ const compileBrowserMain = () =>
       }),
     },
     plugins: [
+      freshSqlJsModules(freshSqlJsCounts, 'extension-browser.js'),
       polyfillNode({
         polyfills: {
           buffer: true,
@@ -172,10 +186,34 @@ const compileNodeWorker = () =>
     platform: 'node',
     format: 'cjs',
     external: ['worker_threads', 'node:v8'],
+    plugins: [freshSqlJsModules(freshSqlJsCounts, 'worker.cjs')],
     define: {
       ...baseWorkerConfig.define,
       ...envToDefine({
         DEV,
+        VSCODE_BROWSER_EXT: false,
+      })
+    },
+  });
+
+/**
+ * Compile the process a save starts for its SQLite work where the bundled
+ * runtime does not do it (src/saveChild.ts, src/saveChildHost.ts). The editor
+ * runs it as Node, from the extension host and from the worker.
+ */
+const compileSaveChild = () =>
+  esbuild.build({
+    ...config,
+    entryPoints: [resolve('src/saveChild.ts')],
+    outfile: resolve(outDir, 'save-child.cjs'),
+    target: 'es2022',
+    platform: 'node',
+    format: 'cjs',
+    define: {
+      ...config.define,
+      ...envToDefine({
+        DEV,
+        VITE_VSCODE: true,
         VSCODE_BROWSER_EXT: false,
       })
     },
@@ -440,6 +478,7 @@ const validateBuildOutputs = () => {
     'out/extension.js',
     'out/extension-browser.js',
     'out/worker.cjs',
+    'out/save-child.cjs',
     'assets/sqlite3.wasm',
     'core/ui/viewer.html',
     'website/public/sqlite-viewer/worker.js',
@@ -456,8 +495,8 @@ const validateBuildOutputs = () => {
   // grow. These are shipped byte sizes; readable development builds are exempt.
   if (!DEV) {
     const entryBudgets = {
-      'out/extension.js': 500_000,
-      'out/extension-browser.js': 575_000,
+      'out/extension.js': 750_000,
+      'out/extension-browser.js': 800_000,
     };
     for (const [file, budget] of Object.entries(entryBudgets)) {
       const bytes = fs.statSync(resolve(file)).size;
@@ -478,6 +517,7 @@ const compileExt = async (target) => {
     { name: 'compileNodeMain', fn: compileNodeMain },
     { name: 'compileBrowserMain', fn: compileBrowserMain },
     { name: 'compileNodeWorker', fn: compileNodeWorker },
+    { name: 'compileSaveChild', fn: compileSaveChild },
     { name: 'bundleWebDemoWorker', fn: bundleWebDemoWorker },
     { name: 'copyAssets', fn: copyAssets },
     { name: 'bundleWebview', fn: bundleWebview },
@@ -499,6 +539,13 @@ const compileExt = async (target) => {
       console.error(result.reason);
     }
     throw new Error(`Build failed: ${failures.length} task(s) failed: ${failures.map(f => f.task.name).join(', ')}`);
+  }
+
+  // Both bundles that run sql.js must load a module per call (freshSqlJsModules).
+  for (const bundle of ['extension-browser.js', 'worker.cjs']) {
+    if (!freshSqlJsCounts.get(bundle)) {
+      throw new Error(`Build failed: ${bundle} does not bundle vendor/sql.js/sql-wasm.js through freshSqlJsModules`);
+    }
   }
 
   // VS Code Web runs sql.js in the extension host (Trusted Types blocks blob

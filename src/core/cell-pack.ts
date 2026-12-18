@@ -21,6 +21,12 @@ const PACK_VALUE_PREFIX = '__sqlite_explorer_cell_pack_value_';
 const PACK_CHUNK_PREFIX = '__sqlite_explorer_cell_pack_';
 const PACK_VERSION = 1;
 const PACK_HEADER_BYTES = 6;
+const PACK_ROWS_ALIAS = '__sqlite_explorer_cell_pack_rows';
+// A cell's widest descriptor (tag 5: tag, stored, units and length), and the
+// longest REAL text cell_pack writes (PACK_MAX_REAL_TEXT in query-plan.c).
+// Any other cell's bytes are at most the cell window.
+const PACK_MAX_CELL_DESCRIPTOR_BYTES = 13;
+const PACK_MAX_REAL_TEXT_BYTES = 255;
 const MAX_SQLITE_BYTES = 0x7fffffff;
 
 /** Whether a containment query's transport row can be rebuilt from packed rows. */
@@ -65,7 +71,8 @@ export function buildCellPackSelectList(
 export function buildCellPackWrappedQuery(
   sourceSql: string,
   query: CellContainmentQuery,
-  sourceEndsWithOffset: boolean
+  sourceEndsWithOffset: boolean,
+  boundChunks = false
 ): string {
   if (sourceEndsWithOffset && !/ OFFSET \d+$/.test(sourceSql)) {
     throw new Error('Cell pack source does not end with an OFFSET clause');
@@ -74,19 +81,34 @@ export function buildCellPackWrappedQuery(
     escapeIdentifier(`${PACK_VALUE_PREFIX}${index}`)
   ));
   const source = escapeIdentifier(PACK_SOURCE_ALIAS);
-  return `WITH ${source} (${names.join(', ')}) AS (\n` +
-    (sourceEndsWithOffset ? `${sourceSql}\n)\n` : `SELECT * FROM (\n${sourceSql}\n) LIMIT -1 OFFSET 0\n)\n`) +
-    // Nothing after the select list names a column here, so aliases are safe.
-    `SELECT ${buildCellPackSelectList(names, query, true)} FROM ${source}`;
+  const sourceCte = `WITH ${source} (${names.join(', ')}) AS (\n` +
+    (sourceEndsWithOffset ? `${sourceSql}\n)\n` : `SELECT * FROM (\n${sourceSql}\n) LIMIT -1 OFFSET 0\n)\n`);
+  // Nothing after the select list names a column here, so aliases are safe.
+  const packSelect = `SELECT ${buildCellPackSelectList(names, query, true)} FROM ${source}`;
+  if (!boundChunks) return sourceCte + packSelect;
+  // A chunk longer than any whose previews keep to the cell window comes
+  // back NULL; the host reads that page through queryNumeric. OFFSET keeps
+  // the pack calls in their own co-routine, so each runs once per row.
+  const packed = escapeIdentifier(PACK_ROWS_ALIAS);
+  const chunkCount = Math.ceil(query.valueColumnCount / HELPER_METADATA_CHUNK_COLUMNS);
+  const bounded = Array.from({ length: chunkCount }, (_, chunk) => {
+    const name = escapeIdentifier(`${PACK_CHUNK_PREFIX}${chunk}`);
+    const cells = Math.min(HELPER_METADATA_CHUNK_COLUMNS, query.valueColumnCount - chunk * HELPER_METADATA_CHUNK_COLUMNS);
+    const maxBytes = PACK_HEADER_BYTES
+      + cells * (PACK_MAX_CELL_DESCRIPTOR_BYTES + Math.max(query.effectiveInlineCellBytes, PACK_MAX_REAL_TEXT_BYTES));
+    return `CASE WHEN octet_length(${name}) <= ${maxBytes} THEN ${name} END AS ${name}`;
+  });
+  return `${sourceCte}, ${packed} AS (\n${packSelect} LIMIT -1 OFFSET 0\n)\n` +
+    `SELECT ${bounded.join(', ')} FROM ${packed}`;
 }
 
 // sql.js getString(): Emscripten's UTF8ToString over the stored byte length
-// is a default TextDecoder, which keeps NUL, replaces malformed bytes with
-// U+FFFD and drops a leading BOM. Values must match it, lossy or not.
-// txiki's binding decodes differently (it keeps a leading BOM, emits one
-// U+FFFD per byte of a truncated sequence and lone surrogates for encoded
-// ones), so a native caller re-reads a page that has any such value.
-const valueDecoder = new TextDecoder();
+// is the TextDecoder createDatabaseEngine gives the glue, which keeps NUL and
+// a leading BOM and replaces malformed bytes with U+FFFD. Values must match
+// it, lossy or not. txiki's binding decodes differently (it emits one U+FFFD
+// per byte of a truncated sequence and lone surrogates for encoded ones), so
+// a native caller re-reads a page that has any such value.
+const valueDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 // The text area holds only bytes the runtime found plain; a fatal decoder
 // fails the page instead of trusting a wrong verdict.
 const plainDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -370,7 +392,9 @@ export class CellPackDecoder {
             this.nonPlainTextValues++;
             if (slot >= 0) out[rawStart + slot] = this.keepRawBytes(source, start, length);
           } else if (tag === 6) {
-            out[column] = valueDecoder.decode(source.subarray(start, start + length));
+            // The page keeps at most the window's first bytes, as the
+            // containment query does.
+            out[column] = valueDecoder.decode(source.subarray(start, start + Math.min(length, limit)));
             this.nonPlainTextValues++;
             (tokens ??= new Array<string>(valueCount).fill(''))[column] = `t${stored}`;
             if (slot >= 0) out[rawStart + slot] = 0n;

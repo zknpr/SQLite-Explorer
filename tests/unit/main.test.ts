@@ -63,7 +63,7 @@ import { mockVscode } from './mocks/vscode';
 (mockVscode.workspace as any).registerFileSystemProvider = () => ({ dispose: () => {} });
 (mockVscode.workspace as any).registerTextDocumentContentProvider = () => ({ dispose: () => {} });
 (mockVscode as any).languages = { registerCompletionItemProvider: () => ({ dispose: () => {} }) };
-(mockVscode.window as any).createOutputChannel = () => ({ dispose: () => {} });
+(mockVscode.window as any).createOutputChannel = () => ({ appendLine: () => {}, dispose: () => {} });
 (mockVscode.window as any).registerCustomEditorProvider = () => ({ dispose: () => {} });
 (mockVscode as any).ConfigurationTarget = { Global: 1 };
 (mockVscode as any).ExtensionMode = { Production: 1, Development: 2, Test: 3 };
@@ -95,6 +95,7 @@ let telemetryRuntimeLoads = 0;
 import * as config from '../../src/config';
 import { DocumentRegistry } from '../../src/documentRegistry';
 import { generateDatabaseDocumentKey } from '../../src/helpers';
+import { stagingFolders } from '../../src/atomicDatabaseWrite';
 
 // Let's import main via require!
 const main = require('../../src/main');
@@ -106,6 +107,7 @@ describe('main.ts', () => {
     beforeEach(() => {
         mockContext = {
             subscriptions: [],
+            extensionUri: vsc.Uri.file(path.join(baseDir, '.tmp', 'no-extension')),
             extensionMode: vsc.ExtensionMode.Production,
             globalState: {
                 _store: new Map(),
@@ -125,7 +127,7 @@ describe('main.ts', () => {
         mock.method(vsc.commands, 'registerCommand', () => ({ dispose: () => {} }));
         mock.method(vsc.commands, 'executeCommand', () => Promise.resolve());
         mock.method(vsc.workspace, 'registerFileSystemProvider', () => ({ dispose: () => {} }));
-        mock.method(vsc.window, 'createOutputChannel', () => ({ dispose: () => {} } as any));
+        mock.method(vsc.window, 'createOutputChannel', () => ({ appendLine: () => {}, dispose: () => {} } as any));
         mock.method(vsc.window, 'registerCustomEditorProvider', () => ({ dispose: () => {} }));
         mock.method(vsc.workspace, 'getConfiguration', () => {
             return {
@@ -148,6 +150,17 @@ describe('main.ts', () => {
     it('loads and activates without importing the disabled telemetry runtime', async () => {
         await main.activate(mockContext);
         assert.strictEqual(telemetryRuntimeLoads, 0);
+    });
+
+    it('starts no process at activation', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const childProcess = require('child_process') as typeof import('child_process');
+        const spawn = mock.method(childProcess, 'spawn', () => { throw new Error('a process was started at activation'); });
+        // A runtime of which nothing is known yet in this process.
+        mockContext.extensionUri = vsc.Uri.file(path.join(baseDir, '.tmp', `no-extension-${process.pid}-${Date.now()}`));
+        await main.activate(mockContext);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.strictEqual(spawn.mock.callCount(), 0);
     });
 
     it('should run activation sequence successfully', async () => {
@@ -292,6 +305,20 @@ describe('main.ts', () => {
         const failure = new Error('controlled refresh failure');
         document.reloadFromDisk = async () => { throw failure; };
         await assert.rejects(() => refreshCall.arguments[1](), error => error === failure);
+    });
+
+    it('names a folder of the extension\'s storage for a save\'s snapshot where that storage is a folder on this machine', async () => {
+        try {
+            const storageRoot = path.join(baseDir, '.tmp', 'no-storage');
+            for (const [scheme, expected] of [['file', `${storageRoot}/save-copies`], ['vscode-userdata', undefined]] as const) {
+                stagingFolders.storage = undefined;
+                mockContext.globalStorageUri = { ...vsc.Uri.file(storageRoot), scheme };
+                await main.activateProviders(mockContext);
+                assert.strictEqual(stagingFolders.storage, expected, scheme);
+            }
+        } finally {
+            stagingFolders.storage = undefined;
+        }
     });
 
     it('should activate providers successfully', async () => {

@@ -42,6 +42,8 @@ describe('a request written for the native worker', () => {
       'a value that appears twice, and one that holds itself': [{ first: shared, second: shared }, [view, view], cycle],
       'the requests the host makes': [
         { id: 1, method: 'open', args: ['/tmp/x.db', false, 0], timeoutMs: 30000 },
+        { id: 2, method: 'open', args: ['x.db', false, 268435456, '/lib/query-plan.so', '2049:131', true, [0, 1000, 1001, 65534]], timeoutMs: 30000 },
+        { id: 3, method: 'open', args: ['x.db', true, 0, undefined, undefined, false, []], timeoutMs: 30000 },
         { id: 7, method: 'query', args: ['SELECT ?, ?', ['x', null, 5n, bytes(4), 28, -3], true], timeoutMs: 30000 },
         { id: 8, method: 'queryBatch', args: [[{ sql: 'SELECT 1', params: [] }, { sql: 'PRAGMA x', params: [1] }], true], timeoutMs: 1000 },
         { id: 9, method: 'cancel', args: [7] },
@@ -64,7 +66,9 @@ describe('a request written for the native worker', () => {
       // V8 writes this text two bytes each, because it is a piece of text that needed them.
       ['text that fits one byte each but is held as two', twoByte('plain text, long enough to stay a piece of the other').slice(1)],
       // V8 writes this array key by key, because it once had gaps.
-      ['an array that was made with gaps and has none', holey]
+      ['an array that was made with gaps and has none', holey],
+      // V8 writes these as doubles too: 2 ** 32 - 1 is past its small whole numbers (the ids of private groups).
+      ['account ids past the small whole numbers', [0, 1000, 4294967294, 4294967295]]
     ];
     for (const [name, value] of cases) {
       const written = encodeNativeRequest(value);

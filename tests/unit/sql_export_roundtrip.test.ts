@@ -31,9 +31,11 @@ const TABLE_SQL = 'CREATE TABLE t (id INTEGER PRIMARY KEY, n, i INTEGER, r REAL,
 async function cells(ops: DatabaseOperations) {
     const projection = ['id', ...COLUMNS].map(column => (
         `typeof(${column}) AS t_${column}, CASE typeof(${column}) WHEN 'real' THEN printf('%!.17g', ${column}) ` +
-        `ELSE hex(CAST(${column} AS BLOB)) END AS v_${column}`
+        `ELSE hex(CAST(${column} AS BLOB)) END AS v_${column}, ${column} AS raw_${column}`
     )).join(', ');
-    return (await ops.executeQuery(`SELECT ${projection} FROM t ORDER BY id`))[0].rows;
+    // printf writes -0.0 as 0.0; the value as read keeps its sign.
+    return (await ops.executeQuery(`SELECT ${projection} FROM t ORDER BY id`))[0].rows
+        .map(row => row.map((value, index) => index % 3 === 2 ? Object.is(value, -0) : value));
 }
 
 async function assertRoundTrip(ops: DatabaseOperations, encoding: 'UTF-8' | 'UTF-16le') {
@@ -140,6 +142,104 @@ describe('SQL exports replay to the same cells', () => {
 describe('SQL exports leave generated columns out', () => {
     it('from WebAssembly', context => withEngine('wasm', context, ops => assertGeneratedColumnsLeftOut(ops, 'wasm')));
     it('from the native engine', context => withEngine('native', context, ops => assertGeneratedColumnsLeftOut(ops, 'native')));
+});
+
+// SQLite writes a REAL -0.0 as 0.0. An untyped column and a view hold -0.0 on
+// any SQLite version. A REAL column keeps one only when another program wrote
+// it (SQLite 3.55 does), so this one is declared REAL after its INSERT.
+const ZERO_SCHEMA = [
+    'CREATE TABLE z (id INTEGER PRIMARY KEY, n, r)',
+    'INSERT INTO z VALUES (1, -0.0, -0.0), (2, 0.0, 0.0), (3, -1.5, 2.5)',
+    'PRAGMA writable_schema = ON',
+    "UPDATE sqlite_schema SET sql = 'CREATE TABLE z (id INTEGER PRIMARY KEY, n, r REAL)' WHERE name = 'z'",
+    'PRAGMA writable_schema = RESET',
+    'CREATE TABLE zw (k TEXT PRIMARY KEY, n) WITHOUT ROWID',
+    "INSERT INTO zw VALUES ('a', -0.0), ('b', 0.0)",
+    'CREATE VIEW zv AS SELECT id, n, n * 2.0 AS twice, -0.0 AS c FROM z'
+];
+const ZERO_READS: Record<string, string> = {
+    z: 'SELECT id, typeof(n), n, typeof(r), r FROM z ORDER BY id',
+    zw: 'SELECT k, typeof(n), n FROM zw ORDER BY k',
+    zv: 'SELECT id, typeof(n), n, typeof(twice), twice, typeof(c), c FROM zv ORDER BY id'
+};
+
+async function assertZeroSignKept(ops: DatabaseOperations) {
+    for (const sql of ZERO_SCHEMA) await ops.executeQuery(sql);
+    assert.deepEqual((await ops.executeQuery("SELECT type FROM pragma_table_info('z') WHERE name = 'r'"))[0].rows, [['REAL']]);
+    // assert/strict compares numbers with Object.is, so 0 and -0 differ.
+    const source: Record<string, unknown[][]> = {};
+    for (const [name, sql] of Object.entries(ZERO_READS)) source[name] = (await ops.executeQuery(sql))[0].rows;
+    assert.deepEqual(source.z, [[1, 'real', -0, 'real', -0], [2, 'real', 0, 'real', 0], [3, 'real', -1.5, 'real', 2.5]]);
+
+    const sql = {
+        z: await exportText(ops, 'z', ['id', 'n', 'r'], { format: 'sql', includeTableName: true }),
+        zw: await exportText(ops, 'zw', ['k', 'n'], { format: 'sql', includeTableName: true }),
+        zv: await exportText(ops, 'zv', ['id', 'n', 'twice', 'c'], { format: 'sql', includeTableName: true })
+    };
+    assert.equal(sql.z,
+        'INSERT INTO "z" ("id", "n", "r") VALUES (1, -0.0, -0.0);\n' +
+        'INSERT INTO "z" ("id", "n", "r") VALUES (2, 0.0, 0.0);\n' +
+        'INSERT INTO "z" ("id", "n", "r") VALUES (3, -1.5, 2.5);');
+    assert.equal(sql.zw,
+        `INSERT INTO "zw" ("k", "n") VALUES ('a', -0.0);\n` +
+        `INSERT INTO "zw" ("k", "n") VALUES ('b', 0.0);`);
+    assert.equal(sql.zv,
+        'INSERT INTO "zv" ("id", "n", "twice", "c") VALUES (1, -0.0, -0.0, -0.0);\n' +
+        'INSERT INTO "zv" ("id", "n", "twice", "c") VALUES (2, 0.0, 0.0, -0.0);\n' +
+        'INSERT INTO "zv" ("id", "n", "twice", "c") VALUES (3, -1.5, -3.0, -0.0);');
+
+    const fresh = (await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
+    try {
+        await fresh.executeQuery('CREATE TABLE z (id INTEGER PRIMARY KEY, n, r REAL)');
+        await fresh.executeQuery('CREATE TABLE zw (k TEXT PRIMARY KEY, n) WITHOUT ROWID');
+        await fresh.executeQuery('CREATE TABLE zv (id, n, twice, c)');
+        for (const text of Object.values(sql)) await fresh.executeQuery(text);
+        const replayed: Record<string, unknown[][]> = {};
+        for (const [name, read] of Object.entries(ZERO_READS)) replayed[name] = (await fresh.executeQuery(read))[0].rows;
+        assert.deepEqual(replayed.zw, source.zw);
+        assert.deepEqual(replayed.zv, source.zv);
+        // A REAL column stores what an INSERT of -0.0 gives it: 0.0 up to
+        // SQLite 3.54, -0.0 from 3.55.
+        await fresh.executeQuery('INSERT INTO z (id, r) VALUES (4, -0.0)');
+        const [direct] = (await fresh.executeQuery('SELECT typeof(r), r FROM z WHERE id = 4'))[0].rows;
+        assert.deepEqual(replayed.z, [[1, 'real', -0, ...direct], ...source.z.slice(1)]);
+    } finally {
+        fresh.shutdown();
+    }
+
+    // CSV and JSON write both zeros as 0, as JavaScript writes -0.
+    assert.equal(await exportText(ops, 'zv', ['id', 'n', 'twice', 'c'], { format: 'csv', header: true }),
+        'id,n,twice,c\n1,0,0,0\n2,0,0,0\n3,-1.5,-3,0');
+    assert.equal(await exportText(ops, 'zv', ['id', 'n', 'twice', 'c'], { format: 'json' }), JSON.stringify([
+        { id: 1, n: 0, twice: 0, c: 0 }, { id: 2, n: 0, twice: 0, c: 0 }, { id: 3, n: -1.5, twice: -3, c: 0 }
+    ], null, 2));
+}
+
+// Every other REAL, a positive zero among them, keeps the literal it had.
+const REAL_LITERALS: Array<[string, string]> = [
+    ['0.0', '0.0'], ['1.5', '1.5'], ['-2.5', '-2.5'], ['5.0', '5.0'], ['-100.0', '-100.0'],
+    ['1e16', '10000000000000000.0'], ['1e300', '1e+300'], ['-1e-300', '-1e-300'],
+    ['0.1+0.2', '0.30000000000000004'], ['1.0/3', '0.3333333333333333'], ['4.9e-324', '5e-324'],
+    ['-4.9e-324', '-5e-324'], ['1e308*10', '1e999'], ['-1e308*10', '-1e999'],
+    ['9007199254740993.0', '9007199254740992.0'], ['123456789.125', '123456789.125']
+];
+
+async function assertRealLiteralsUnchanged(ops: DatabaseOperations) {
+    await ops.executeQuery('CREATE TABLE c (id INTEGER PRIMARY KEY, v)');
+    for (const [index, [literal]] of REAL_LITERALS.entries()) {
+        await ops.executeQuery(`INSERT INTO c VALUES (${index + 1}, ${literal})`);
+    }
+    assert.equal(
+        await exportText(ops, 'c', ['id', 'v'], { format: 'sql', includeTableName: true }),
+        REAL_LITERALS.map(([, text], index) => `INSERT INTO "c" ("id", "v") VALUES (${index + 1}, ${text});`).join('\n')
+    );
+}
+
+describe('SQL exports write the sign of a REAL zero', () => {
+    it('from WebAssembly', context => withEngine('wasm', context, assertZeroSignKept));
+    it('from the native engine', context => withEngine('native', context, assertZeroSignKept));
+    it('and other REALs as before from WebAssembly', context => withEngine('wasm', context, assertRealLiteralsUnchanged));
+    it('and other REALs as before from the native engine', context => withEngine('native', context, assertRealLiteralsUnchanged));
 });
 
 // An empty column list exports the columns SELECT * names. The native engine

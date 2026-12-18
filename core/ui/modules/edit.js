@@ -21,9 +21,11 @@ import {
     resolveDisplayedCell,
     remapDisplayedRowIdentity,
     getOrderedColumnIndices,
-    getOrderedRowIndices
+    getOrderedRowIndices,
+    getTableMutationBlockReason
 } from './data-utils.js';
 import { BlobInspector } from './blob-inspector.js';
+import { compactJson, indentJson } from './json-format.js';
 import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js';
 import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
@@ -59,8 +61,9 @@ export function initEdit() {
 // ================================================================
 
 export function startCellEdit(rowIdx, colIdx, rowId) {
-    if (state.isReadOnly || state.selectedTableType !== 'table') {
-        updateStatus(state.isReadOnly ? 'Document is read-only' : 'Views are read-only');
+    const tableBlockReason = getTableMutationBlockReason();
+    if (tableBlockReason) {
+        updateStatus(tableBlockReason);
         return;
     }
 
@@ -879,17 +882,41 @@ async function saveCellPreviewOnce() {
     }
 }
 
+// Formatting is bounded by the length of the text it starts from. Text that
+// Format or Compact wrote keeps the length of the text that click started from.
+function jsonSourceLength(text) {
+    const written = state.cellPreviewInfo?.jsonWritten;
+    return written?.text === text ? written.sourceLength : text.length;
+}
+
+function noteJsonWritten(text, sourceLength) {
+    if (state.cellPreviewInfo) state.cellPreviewInfo.jsonWritten = { text, sourceLength };
+}
+
 export function formatCellPreviewJson() {
     const textarea = document.getElementById('cellPreviewTextarea');
     try {
         const parsed = JSON.parse(textarea.value);
-        const formatted = JSON.stringify(parsed, null, 2);
+        const sourceLength = jsonSourceLength(textarea.value);
+        const indented = indentJson(parsed, sourceLength, textarea.value);
+        if (indented === null) {
+            updateStatus('Not formatted: the formatted JSON would be too long to show');
+            return;
+        }
+        const formatted = indented.text;
         if (formatted !== textarea.value && state.cellPreviewInfo) {
             state.cellPreviewInfo.valueMode = 'value';
             state.cellPreviewInfo.dirty = true;
         }
         textarea.value = formatted;
+        noteJsonWritten(formatted, sourceLength);
         updateCellPreviewCharCount();
+        if (indented.levels !== Infinity) {
+            // Not every level fits within the bound: the outer levels are
+            // indented and the rest stay as stored, or compact.
+            const levels = indented.levels === 1 ? '1 level' : `${indented.levels.toLocaleString()} levels`;
+            updateStatus(`Formatted ${levels} deep; deeper levels ${indented.asStored ? 'shown as stored' : 'stay on one line'}`);
+        }
     } catch (e) {
         updateStatus('Content is not valid JSON');
     }
@@ -897,18 +924,22 @@ export function formatCellPreviewJson() {
 
 export function compactCellPreviewJson() {
     const textarea = document.getElementById('cellPreviewTextarea');
+    let parsed;
     try {
-        const parsed = JSON.parse(textarea.value);
-        const compacted = JSON.stringify(parsed);
-        if (compacted !== textarea.value && state.cellPreviewInfo) {
-            state.cellPreviewInfo.valueMode = 'value';
-            state.cellPreviewInfo.dirty = true;
-        }
-        textarea.value = compacted;
-        updateCellPreviewCharCount();
+        parsed = JSON.parse(textarea.value);
     } catch (e) {
         updateStatus('Content is not valid JSON');
+        return;
     }
+    const compacted = compactJson(parsed, textarea.value);
+    const sourceLength = jsonSourceLength(textarea.value);
+    if (compacted !== textarea.value && state.cellPreviewInfo) {
+        state.cellPreviewInfo.valueMode = 'value';
+        state.cellPreviewInfo.dirty = true;
+    }
+    textarea.value = compacted;
+    noteJsonWritten(compacted, sourceLength);
+    updateCellPreviewCharCount();
 }
 
 export function toggleCellPreviewWrap() {

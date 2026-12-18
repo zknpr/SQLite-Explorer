@@ -67,7 +67,7 @@ const originalRequire = Module.prototype.require;
   return originalRequire.call(this, id);
 };
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { createDatabaseConnection } = require('../../src/workerFactory') as typeof import('../../src/workerFactory');
+const { createDatabaseConnection, setDesktopTestPagedOpenThresholdBytes } = require('../../src/workerFactory') as typeof import('../../src/workerFactory');
 Module.prototype.require = originalRequire;
 
 type SqlJsDatabase = {
@@ -331,6 +331,25 @@ describe('engine choice for virtual-table modules the native build lacks', { ski
     assert.deepStrictEqual(await rows(reopened.connection, "SELECT docid FROM notes WHERE notes MATCH 'saved'"), [[1]]);
   });
 
+  it('opens a database read-only on WebAssembly, and says why, where its journal name holds a link', { skip: process.platform === 'win32' ? 'POSIX links' : false }, async () => {
+    const file = wasmFixture('journal-link', 'CREATE TABLE items(v); INSERT INTO items VALUES (1);');
+    fs.writeFileSync(`${file}.elsewhere`, '');
+    fs.symlinkSync(`${file}.elsewhere`, `${file}-journal`);
+    try {
+      const { engine, connection, lines } = await openThroughFactory(file);
+      assert.strictEqual(engine, 'wasm');
+      assert.strictEqual(connection.isReadOnly, true);
+      assert.deepStrictEqual(await rows(connection, 'SELECT v FROM items'), [[1]]);
+      assert.ok(lines.some(line => line.includes(`'${fs.realpathSync(file)}-journal' is not a regular file`) || line.includes(`'${file}-journal' is not a regular file`)), lines.join('\n'));
+    } finally {
+      fs.rmSync(`${file}-journal`, { force: true });
+    }
+    // Control: the same file without the link opens writable on native.
+    const plain = await openThroughFactory(file);
+    assert.strictEqual(plain.engine, 'native');
+    assert.strictEqual(plain.connection.isReadOnly, false);
+  });
+
   it('keeps an ordinary file on native at the cost of one query', async () => {
     const file = wasmFixture('plain', 'CREATE TABLE t(a); CREATE INDEX t_a ON t(a); CREATE VIEW v AS SELECT a FROM t;');
     const { engine, lines } = await openThroughFactory(file);
@@ -362,6 +381,25 @@ describe('engine choice for virtual-table modules the native build lacks', { ski
       assert.match(logged[0], /larger than sqliteExplorer\.maxFileSize/);
       assert.match(logged[0], /stays on the native engine and those tables will not open/);
     } finally {
+      config.delete('maxFileSize');
+    }
+  });
+
+  it('opens an FTS4 file on WebAssembly through a link and page-on-demand, as the native engine has it open', { skip: process.platform === 'win32' ? 'POSIX links' : false }, async () => {
+    const file = wasmFixture('fts4-linked', DOCS_WITH_FTS4);
+    const link = path.join(path.dirname(file), 'fts4-link.sqlite');
+    fs.symlinkSync(file, link);
+    assert.strictEqual((await openThroughFactory(link)).engine, 'wasm');
+    config.set('maxFileSize', 0);
+    setDesktopTestPagedOpenThresholdBytes(1);
+    try {
+      for (const name of [file, link]) {
+        const { engine, connection } = await openThroughFactory(name);
+        assert.strictEqual(engine, 'wasm', name);
+        assert.deepStrictEqual(await rows(connection, "SELECT body FROM docs_fts WHERE docs_fts MATCH 'hello'"), [['hello world']]);
+      }
+    } finally {
+      setDesktopTestPagedOpenThresholdBytes(undefined);
       config.delete('maxFileSize');
     }
   });

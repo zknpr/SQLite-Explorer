@@ -228,5 +228,24 @@ describe('Query Builder', () => {
       });
       assert.deepStrictEqual(padded.params, ['% needle %']);
     });
+
+    it('refuses identifiers that are not strings', () => {
+      const arrayName = ['users"; DROP TABLE main."users"; SELECT "1'] as unknown as string;
+      assert.throws(() => buildCountQuery(arrayName, {}), TypeError);
+      assert.throws(
+        () => buildCountQuery('products', { filters: [{ column: arrayName, value: 'x' }] }),
+        TypeError
+      );
+      assert.throws(
+        () => buildCountQuery('products', { globalFilterColumns: [arrayName], globalFilter: 'x' }),
+        TypeError
+      );
+      assert.throws(
+        () => buildCountQuery('products', { globalFilterColumns: [arrayName], globalFilter: 'x' }, { likeAny: true }),
+        TypeError
+      );
+      assert.throws(() => buildSelectQuery(arrayName, {}), TypeError);
+      assert.throws(() => buildSelectQuery('products', { columns: [arrayName] }), TypeError);
+    });
   });
 });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { QueryResultSet, TableQueryOptions } from '../../../src/core/types';
 
 // A deterministic corpus of grid pages built around REAL values: SQLite's
-// text for a REAL (3.54.1: 15 significant digits when they read back, else
+// text for a REAL (from 3.54: 15 significant digits when they read back, else
 // 17; always a decimal point; -0.0 as "0.0") and JavaScript's String(value)
 // agree for some values and differ for others, and every page must carry
 // exactly the texts that differ.

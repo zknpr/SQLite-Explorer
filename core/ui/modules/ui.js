@@ -4,7 +4,7 @@
 import { state, persistState } from './state.js';
 import { backendApi, getVsCodeState } from './api.js';
 import { escapeHtml, getErrorMessage } from './utils.js';
-import { getSelectedRowActionEligibility } from './data-utils.js';
+import { getSelectedRowActionEligibility, getSelectedTableReadOnlyReason } from './data-utils.js';
 import { reloadFromDisk } from './sidebar.js';
 
 let contentStatus = null;
@@ -70,7 +70,9 @@ export function showErrorState(message) {
 }
 
 export function updateToolbarButtons() {
-    const hasTable = state.selectedTable && state.selectedTableType === 'table';
+    // A shadow table is kept by its virtual table: rows and columns stay as they are.
+    const tableReadOnlyReason = getSelectedTableReadOnlyReason();
+    const hasTable = state.selectedTable && state.selectedTableType === 'table' && !tableReadOnlyReason;
     const hasActionableTable = hasTable
         && !state.isLoadingColumns
         && !state.isGridReloading
@@ -85,8 +87,14 @@ export function updateToolbarButtons() {
     const btnDeleteRows = document.getElementById('btnDeleteRows');
     const btnExport = document.getElementById('btnExport');
 
-    if (btnAddRow) btnAddRow.disabled = state.isReadOnly || !hasActionableTable;
-    if (btnAddColumn) btnAddColumn.disabled = state.isReadOnly || !hasActionableTable;
+    if (btnAddRow) {
+        btnAddRow.disabled = state.isReadOnly || !hasActionableTable;
+        btnAddRow.title = tableReadOnlyReason ?? '';
+    }
+    if (btnAddColumn) {
+        btnAddColumn.disabled = state.isReadOnly || !hasActionableTable;
+        btnAddColumn.title = tableReadOnlyReason ?? '';
+    }
     // Enable delete button if rows OR columns are selected
     if (btnDeleteRows) {
         btnDeleteRows.disabled = state.isReadOnly
@@ -94,7 +102,9 @@ export function updateToolbarButtons() {
             || state.isRefreshingContent
             || !hasActionableTable
             || (!hasRowSelection && !hasColumnSelection);
-        if (!hasColumnSelection && rowEligibility.readOnlyCount > 0) {
+        if (tableReadOnlyReason) {
+            btnDeleteRows.title = `Delete unavailable: ${tableReadOnlyReason}`;
+        } else if (!hasColumnSelection && rowEligibility.readOnlyCount > 0) {
             btnDeleteRows.title = hasRowSelection
                 ? `${rowEligibility.readOnlyCount} read-only selected row${rowEligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${rowEligibility.readOnlyReason}`
                 : `Delete unavailable: ${rowEligibility.readOnlyReason}`;

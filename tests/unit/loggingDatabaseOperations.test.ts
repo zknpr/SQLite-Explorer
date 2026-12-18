@@ -3,7 +3,7 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import * as vsc from 'vscode';
 import { LoggingDatabaseOperations } from '../../src/loggingDatabaseOperations';
-import type { DatabaseOperations, CellValue, QueryResultSet, ModificationEntry, CellUpdate, TableQueryOptions, TableCountOptions, SchemaSnapshot, ColumnMetadata, ColumnDefinition, CellReadTarget, CellMetadata, CellReadSession, CellReadChunk, ColumnDropTableState, RecordId } from '../../src/core/types';
+import type { DatabaseOperations, CellValue, QueryResultSet, ModificationEntry, CellUpdate, TableQueryOptions, TableCountOptions, SchemaSnapshot, ColumnMetadata, ColumnDefinition, CellReadTarget, CellMetadata, CellReadSession, CellReadChunk, ColumnDropTableState, RecordId, DeletedRow } from '../../src/core/types';
 
 class MockDatabaseOperations implements DatabaseOperations {
     async executeReadQuery(): Promise<QueryResultSet> { return { headers: [], rows: [] }; }
@@ -122,77 +122,150 @@ describe('LoggingDatabaseOperations', () => {
         logger = new LoggingDatabaseOperations(mockDb, 'test.db', mockChannel);
     });
 
+    // sanitizeValue still formats the values the wrapper logs on purpose, such
+    // as a PRAGMA setting.
     describe('sanitizeValue', () => {
         it('should sanitize null', async () => {
-            await logger.executeQuery('SELECT *', [null]);
-            assert.ok(mockChannel.lines[0].includes('params: [null]'));
+            await logger.setPragma('p', null);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = null'));
         });
 
         it('should sanitize undefined', async () => {
-            await logger.executeQuery('SELECT *', [undefined as any]);
-            assert.ok(mockChannel.lines[0].includes('params: [undefined]'));
+            await logger.setPragma('p', undefined as any);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = undefined'));
         });
 
         it('should sanitize normal string', async () => {
-            await logger.executeQuery('SELECT *', ['hello']);
-            assert.ok(mockChannel.lines[0].includes('params: ["hello"]'));
+            await logger.setPragma('p', 'hello');
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = "hello"'));
         });
 
         it('should truncate long string (> 100 chars)', async () => {
             const longStr = 'a'.repeat(150);
-            await logger.executeQuery('SELECT *', [longStr]);
-            const expectedStr = 'a'.repeat(100);
+            await logger.setPragma('p', longStr);
             // Since it's > 32 chars of 'a', it will be replaced by [REDACTED_HEX]
-            assert.ok(mockChannel.lines[0].includes(`params: ["[REDACTED_HEX]...[TRUNCATED]"]`));
+            assert.ok(mockChannel.lines[0].includes(`PRAGMA p = "[REDACTED_HEX]...[TRUNCATED]"`));
         });
 
         it('should truncate long non-hex string (> 100 chars)', async () => {
             const longStr = 'z'.repeat(150);
-            await logger.executeQuery('SELECT *', [longStr]);
+            await logger.setPragma('p', longStr);
             const expectedStr = 'z'.repeat(100);
-            assert.ok(mockChannel.lines[0].includes(`params: ["${expectedStr}...[TRUNCATED]"]`));
+            assert.ok(mockChannel.lines[0].includes(`PRAGMA p = "${expectedStr}...[TRUNCATED]"`));
         });
 
         it('should sanitize Uint8Array as BLOB', async () => {
             const blob = new Uint8Array([1, 2, 3]);
-            await logger.executeQuery('SELECT *', [blob]);
-            assert.ok(mockChannel.lines[0].includes('params: [[BLOB 3 bytes]]'));
+            await logger.setPragma('p', blob);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = [BLOB 3 bytes]'));
         });
 
         it('should sanitize object with buffer property as BLOB', async () => {
             const bufferObj = { buffer: new ArrayBuffer(4), byteLength: 4 };
-            await logger.executeQuery('SELECT *', [bufferObj as any]);
-            assert.ok(mockChannel.lines[0].includes('params: [[BLOB 4 bytes]]'));
+            await logger.setPragma('p', bufferObj as any);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = [BLOB 4 bytes]'));
         });
 
         it('should sanitize standard objects to JSON', async () => {
-            await logger.executeQuery('SELECT *', [{ foo: 'bar' } as any]);
-            assert.ok(mockChannel.lines[0].includes('params: [{"foo":"bar"}...]'));
+            await logger.setPragma('p', { foo: 'bar' } as any);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = {"foo":"bar"}...'));
         });
 
         it('should fallback to [Object] for circular objects', async () => {
             const circular: any = {};
             circular.self = circular;
-            await logger.executeQuery('SELECT *', [circular]);
-            assert.ok(mockChannel.lines[0].includes('params: [[Object]]'));
+            await logger.setPragma('p', circular);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = [Object]'));
         });
 
         it('should fallback to [Object] when JSON.stringify throws', async () => {
             const thrower = {
                 toJSON() { throw new Error('Stringify error'); }
             };
-            await logger.executeQuery('SELECT *', [thrower as any]);
-            assert.ok(mockChannel.lines[0].includes('params: [[Object]]'));
+            await logger.setPragma('p', thrower as any);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = [Object]'));
         });
 
         it('should pass through numbers', async () => {
-            await logger.executeQuery('SELECT *', [123.45]);
-            assert.ok(mockChannel.lines[0].includes('params: [123.45]'));
+            await logger.setPragma('p', 123.45);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = 123.45'));
         });
 
         it('should pass through booleans', async () => {
-            await logger.executeQuery('SELECT *', [true, false] as any);
-            assert.ok(mockChannel.lines[0].includes('params: [true, false]'));
+            await logger.setPragma('p', true as any);
+            await logger.setPragma('q', false as any);
+            assert.ok(mockChannel.lines[0].includes('PRAGMA p = true'));
+            assert.ok(mockChannel.lines[1].includes('PRAGMA q = false'));
+        });
+    });
+
+    describe('bound value logging', () => {
+        it('logs the number of bound values, not the values', async () => {
+            await logger.executeQuery('SELECT * FROM t WHERE a = ? AND b = ?', ['plain-bound-secret', 'other-bound-secret']);
+            await logger.executeQuery('SELECT * FROM t WHERE a = ?', ['plain-bound-secret']);
+            await logger.executeQuery('SELECT 1', []);
+
+            assert.match(mockChannel.lines[0], /SELECT \* FROM t WHERE a = \? AND b = \? -- 2 bound values$/);
+            assert.match(mockChannel.lines[1], /SELECT \* FROM t WHERE a = \? -- 1 bound value$/);
+            assert.match(mockChannel.lines[2], /SELECT 1$/);
+            for (const line of mockChannel.lines) {
+                assert.doesNotMatch(line, /bound-secret/);
+            }
+        });
+
+        it('leaves column and global filter text out of page and count logging', async () => {
+            const options = {
+                columns: ['name', 'note'],
+                filters: [{ column: 'name', value: 'plain-column-needle' }],
+                globalFilter: 'plain-global-needle',
+                limit: 10,
+                offset: 0
+            };
+
+            await logger.fetchTableData('people', options);
+            await logger.fetchTableCount('people', options);
+
+            assert.strictEqual(mockChannel.lines.length, 2);
+            for (const line of mockChannel.lines) {
+                assert.match(line, /LIKE \? ESCAPE/);
+                // One column filter plus the global filter over two columns.
+                assert.match(line, / -- 3 bound values/);
+                assert.doesNotMatch(line, /needle/);
+            }
+        });
+
+        it('logs a new row with one placeholder per column', async () => {
+            const data: Record<string, CellValue> = { name: 'plain-name-value', password: 'plain-insert-secret' };
+            const delegated: Record<string, CellValue>[] = [];
+            mockDb.insertRow = async (_table, actual) => {
+                delegated.push(actual);
+                return 1;
+            };
+            (mockDb as DatabaseOperations).insertRowWithHistory = async (_table, actual) => {
+                delegated.push(actual);
+                return {} as DeletedRow;
+            };
+
+            await logger.insertRow('users', data);
+            await logger.insertRowWithHistory('users', data);
+
+            assert.deepStrictEqual(delegated, [data, data], 'logging must not alter the inserted values');
+            assert.strictEqual(mockChannel.lines.length, 2);
+            for (const line of mockChannel.lines) {
+                assert.match(line, /INSERT INTO "users" \("name", "password"\) VALUES \(\?, \?\)$/);
+                assert.doesNotMatch(line, /plain-/);
+            }
+        });
+
+        it('logs a cell update without its value or merge patch', async () => {
+            await logger.updateCell('users', 7, 'password', 'plain-update-secret');
+            await logger.updateCell('users', 7, 'profile', null, '{"token":"plain-patch-secret"}');
+
+            assert.match(mockChannel.lines[0], /UPDATE "users" SET "password" = \? WHERE identity = 7$/);
+            assert.match(mockChannel.lines[1], /SET "profile" = json_patch\("profile", \?\) WHERE identity = 7$/);
+            for (const line of mockChannel.lines) {
+                assert.doesNotMatch(line, /plain-(update|patch)-secret/);
+            }
         });
     });
 
@@ -260,7 +333,7 @@ describe('LoggingDatabaseOperations', () => {
     });
 
     describe('row identity logging', () => {
-        it('fingerprints an oversized opaque primary-key token without retaining its tail', async () => {
+        it('logs an oversized primary-key identity by its length only', async () => {
             const tail = 'TAIL-SENSITIVE-PRIMARY-KEY';
             const rowId = `pk:%5B%22customer-preview%22%2C%22${'x'.repeat(1024 * 1024)}${tail}%22%5D`;
             let delegatedRowId: RecordId | undefined;
@@ -273,9 +346,35 @@ describe('LoggingDatabaseOperations', () => {
             assert.strictEqual(delegatedRowId, rowId, 'logging must not alter the backend identity');
             const line = mockChannel.lines[0];
             assert.ok(line.length < 512, `identity log grew to ${line.length} characters`);
-            assert.match(line, new RegExp(`identity length=${rowId.length} sha256=[A-Za-z0-9_-]{8}`));
-            assert.match(line, /preview="pk:%5B%22customer-preview/);
+            assert.match(line, new RegExp(`WHERE identity = \\[identity length=${rowId.length}\\]$`));
+            assert.doesNotMatch(line, /customer-preview/);
+            assert.doesNotMatch(line, /sha256=/);
             assert.doesNotMatch(line, new RegExp(tail));
+        });
+
+        it('logs a short primary-key identity by its length only', async () => {
+            const rowId = `pk:${encodeURIComponent(JSON.stringify({ v: 1, c: [['email', 'someone@example.invalid']] }))}`;
+            const delegated: RecordId[] = [];
+            mockDb.updateCell = async (_table, actualRowId) => {
+                delegated.push(actualRowId);
+            };
+            mockDb.deleteRows = async (_table, actualRowIds) => {
+                delegated.push(...actualRowIds);
+                return [];
+            };
+
+            await logger.updateCell('accounts', rowId, 'value', 'after');
+            await logger.deleteRows('accounts', [rowId, 3]);
+
+            assert.deepStrictEqual(delegated, [rowId, rowId, 3], 'logging must not alter the backend identities');
+            assert.match(mockChannel.lines[0], new RegExp(`WHERE identity = \\[identity length=${rowId.length}\\]$`));
+            assert.ok(
+                mockChannel.lines[1].includes(`identity IN ([identity length=${rowId.length}], 3) -- 2 identities`),
+                mockChannel.lines[1]
+            );
+            for (const line of mockChannel.lines) {
+                assert.doesNotMatch(line, /someone|example|%40/);
+            }
         });
 
         it('bounds delete logging across many oversized opaque identities', async () => {

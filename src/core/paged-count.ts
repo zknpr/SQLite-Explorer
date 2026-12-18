@@ -5,11 +5,13 @@
  * surfaces answer counts identically on paged storage:
  *
  * An exact unfiltered `SELECT COUNT(*)` full-scans the table's b-tree
- * through per-page host callbacks — minutes on multi-GB files, wedging
- * every queued RPC past the webview deadline — and SQLite serves it with
- * the single OP_Count opcode, which never yields to the progress handler,
- * so the scan cannot be interrupted once started. Large paged databases
- * therefore answer unfiltered counts without scanning the complete b-tree.
+ * through per-page host callbacks — minutes on multi-GB files, with every
+ * queued RPC waiting behind it. SQLite serves it with the single OP_Count
+ * opcode, from which the WebAssembly build calls the progress handler every
+ * nProgressOps pages (scripts/lib/sqlite-math-patch.mjs), so the statement
+ * deadline ends such a scan; the grid then has no count at all. Large paged
+ * databases therefore answer unfiltered counts without scanning the
+ * complete b-tree.
  * Intrinsic-rowid tables use their rowid-span upper bound. WITHOUT ROWID
  * tables first run a capped row probe: small tables remain exact, while larger
  * tables publish the database byte size as a conservative row upper bound.
@@ -35,8 +37,9 @@ export const PAGED_EXACT_COUNT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 /**
  * Maximum rows visited while deciding whether a WITHOUT ROWID table is small
  * enough to count exactly. At SQLite's usual 4 KiB page size, even one leaf
- * page per row visits about 40 MiB. Unlike OP_Count, the coroutine remains
- * progress-handler interruptible for databases using larger pages.
+ * page per row visits about 40 MiB. With larger pages the probe reads more,
+ * and the progress handler ends it at the statement deadline as it ends any
+ * other statement.
  */
 export const PAGED_COUNT_PROBE_MAX_ROWS = 10_000;
 
@@ -97,8 +100,8 @@ export function buildCountUpperBoundSql(table: string): string {
 }
 
 /**
- * COUNT the first N+1 rows through a coroutine. The subquery LIMIT prevents
- * SQLite from replacing this with the non-interruptible full-table OP_Count.
+ * COUNT the first N+1 rows through a coroutine. The subquery LIMIT keeps
+ * SQLite from replacing this with OP_Count, which counts the whole table.
  */
 export function buildCappedCountProbeSql(table: string): string {
   return `SELECT COUNT(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} LIMIT ?)`;

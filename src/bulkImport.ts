@@ -4,6 +4,7 @@ import type { DatabaseDocument } from './databaseModel';
 import { ExtensionId } from './config';
 import { IMPORT_MAX_BYTES, IMPORT_LIMIT_DESCRIPTION, parseImport, mapImportRows, importRowsAtomically } from './core/bulk-import';
 import { runReadSnapshot } from './core/operation-serializer';
+import { openForReading } from './core/open-without-waiting';
 import type { DatabaseOperations } from './core/types';
 import { plainErrors, plainNotificationText } from './notificationText';
 
@@ -16,8 +17,9 @@ const readSource: (uri: vscode.Uri) => Promise<string> = import.meta.env?.VSCODE
     if (uri.scheme !== 'file') {
         throw new Error('Import requires a file on the desktop or remote extension host.');
     }
-    const { open } = await import('node:fs/promises');
-    const file = await open(uri.fsPath, 'r');
+    // Opened without waiting in open(2), so the regular-file check below
+    // decides what is read.
+    const file = await openForReading(await import('node:fs'), uri.fsPath);
     try {
         const stat = await file.stat({ bigint: true });
         if (!stat.isFile() || stat.size > BigInt(IMPORT_MAX_BYTES)) throw new Error('Choose a regular CSV/JSON file of at most 64 MiB.');
@@ -74,7 +76,11 @@ async function importData(): Promise<void> {
     const database = chosen.database, generation = database.connectionGeneration;
     assertCurrent(database, generation);
     const schema = await database.databaseOperations.fetchSchema();
-    const table = await vscode.window.showQuickPick(schema.tables.map(item => item.identifier), { title: 'Import into existing table', ignoreFocusOut: true });
+    // A shadow table's rows are kept by its virtual table, so it is not offered.
+    const table = await vscode.window.showQuickPick(
+        schema.tables.filter(item => !item.readOnlyReason).map(item => item.identifier),
+        { title: 'Import into existing table', ignoreFocusOut: true }
+    );
     if (!table) return;
     const { metadata, schemaVersion } = await runReadSnapshot(database.databaseOperations, async transaction => {
         const schemaVersion = await readSchemaVersion(transaction);

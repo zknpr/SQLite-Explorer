@@ -244,6 +244,7 @@ function loadDesktopWorkerFactory(options: {
         Worker: class {
           postMessage() {}
           on() {}
+          once() {}
           terminate() {}
         }
       };

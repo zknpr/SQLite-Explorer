@@ -95,6 +95,25 @@ export interface CellReadChunk {
 export interface DatabaseWriteResult {
   /** The current engine still reads the frozen pre-save inode and must be reopened. */
   requiresReopen: boolean;
+  /** The file now at the destination, as the save verified it. */
+  installed?: { dev: bigint; ino: bigint };
+}
+
+/**
+ * What a save expects of its destination. `folder` is a folder's device and
+ * number as `dev:ino`. With `path`, the destination a Save As confirmed:
+ * its resolved path and the folder that is in; a destination resolved
+ * anywhere else is refused. Without it, the folder the document was opened
+ * from.
+ */
+export interface SaveDestination {
+  folder: string;
+  path?: string;
+  /**
+   * Where the opened file is now, when its folder moved away from the
+   * document's path: the engine reads its base, and checks its source, there.
+   */
+  source?: string;
 }
 
 /** Sparse reasons for rows that cannot safely be mutated from their grid identity. */
@@ -215,6 +234,8 @@ export interface TableMetadata {
   columnCount?: number;
   /** Declared identity captured while loading the schema. */
   identity?: TableIdentity;
+  /** Why the grid leaves the table's rows and columns as they are (a shadow table). */
+  readOnlyReason?: string;
 }
 
 /**
@@ -342,6 +363,10 @@ export interface ColumnDropTableState {
   dataVersion?: number;
   identity: TableIdentity;
   schemaObjects: ColumnDropSchemaObject[];
+  /** The table's sqlite_stat1 rows (tbl, idx, stat), which undo puts back. */
+  statistics?: Array<[string, string | null, string]>;
+  /** The table had sqlite_stat1 rows that were not recorded: undo runs ANALYZE of the table. */
+  recomputeStatistics?: true;
 }
 
 /** Pre/post schema pair required to rebuild a dropped column in its original position. */
@@ -444,6 +469,8 @@ export interface ModificationEntry {
   viewDefBefore?: ViewDefinition;
   /** View definition after a create/edit. */
   viewDefAfter?: ViewDefinition;
+  /** A WebAssembly edit made with foreign keys off; a hot-exit replay runs it so. */
+  foreignKeysOff?: true;
 }
 
 /**
@@ -715,7 +742,7 @@ export interface DatabaseOperations {
   ping(): Promise<boolean>;
 
   /** Write database directly to file system (optimization) */
-  writeToFile(path: string, signal?: AbortSignal): Promise<DatabaseWriteResult | void>;
+  writeToFile(path: string, signal?: AbortSignal, expected?: SaveDestination): Promise<DatabaseWriteResult | void>;
 }
 
 /**
@@ -883,6 +910,24 @@ export interface DatabaseInitConfig {
   allowPagedFallback?: boolean;
   /** Internal/test override for the paging threshold; not a user setting. */
   pagedOpenThresholdBytes?: number;
+  /** Test override (the desktop integration API) for the limit of an edit statement; not a user setting. */
+  editStatementLimitMs?: number;
+  /**
+   * Set by the host on a read-only open through a link whose -wal holds
+   * frames beside the file the link leads to and not beside the link: a
+   * read-only page-on-demand view may then be opened, as the in-memory
+   * route opens one. The -wal beside the path as given is checked as before.
+   */
+  walFramesBesideTargetOnly?: boolean;
+  /**
+   * Desktop worker only: the bundled runtime through which a save made in the
+   * worker takes SQLite's lock, as the extension host has it
+   * (`runtimeWriteLock.binary`). The worker thread has its own copy of that
+   * setting. Absent or null: the worker takes the lock itself.
+   */
+  writeLockRuntime?: string | null;
+  /** Desktop worker only: the extension's folder for a save's snapshot (`stagingFolders` in atomicDatabaseWrite.ts). */
+  stagingFolder?: string;
   /** Internal/test override for the paged exact-count gate; not a user setting. */
   pagedExactCountMaxFileBytes?: number;
   /** Internal/test override; not exposed as a user setting. */
@@ -906,6 +951,11 @@ export interface DatabaseInitResult {
    * workers; treat as 'memory'.
    */
   storage?: 'memory' | 'paged';
+  /**
+   * The local file the engine read, as `device:file number`. Absent when
+   * the bytes were handed to the engine instead of read from a path.
+   */
+  file?: string;
 }
 
 // ============================================================================

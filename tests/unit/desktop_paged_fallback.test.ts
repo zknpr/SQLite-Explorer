@@ -1,6 +1,6 @@
 import './vscode_mock_setup';
 
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +17,7 @@ import { HostBridge } from '../../src/hostBridge';
 import { Transfer } from '../../src/core/rpc';
 import { encodePrimaryKeyRecordId } from '../../src/core/row-identity';
 import { writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
+import { leftoverSweeps } from '../../src/atomicDatabaseWrite';
 
 /**
  * Desktop WASM-fallback paged routing matrix at the engine layer
@@ -53,6 +54,10 @@ let nextGenerationBytes: Uint8Array;
 
 /** Paging threshold placed below every fixture; finite-cap tests opt in. */
 const TINY_GATE = 4096;
+
+// On Linux a paged engine also holds the folder its file was read in open,
+// to find that folder where it moves (`holdFolder` in folderAccess.ts).
+const FOLDER_FDS = process.platform === 'linux' ? 1 : 0;
 
 function openFdCount(): number | undefined {
   // /dev/fd lists this process's descriptors on both macOS and Linux.
@@ -124,6 +129,13 @@ before(async () => {
 
 after(() => {
   if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true });
+});
+
+// The descriptor counts below are the whole process's. After a save has
+// returned, the extension looks in the background for what saves stopped half
+// way left (sweepLeftoversLater) and holds a folder open while it lists it.
+beforeEach(async () => {
+  await leftoverSweeps.pending;
 });
 
 function overGateConfig(filePath: string, extra: Partial<DatabaseInitConfig> = {}): DatabaseInitConfig {
@@ -644,7 +656,7 @@ describe('desktop paged fallback routing (engine layer)', () => {
     }
   });
 
-  it('holds exactly one fd for the engine lifetime and releases it on shutdown', async (t) => {
+  it('holds its file, and on Linux its folder, open for the engine lifetime and releases them on shutdown', async (t) => {
     const before = openFdCount();
     if (before === undefined) {
       t.skip('/dev/fd unavailable');
@@ -652,7 +664,7 @@ describe('desktop paged fallback routing (engine layer)', () => {
     }
     const result = await createDatabaseEngine(overGateConfig(dbPath));
     assert.strictEqual(result.storage, 'paged');
-    assert.strictEqual(openFdCount(), before + 1, 'paged open must hold its fd');
+    assert.strictEqual(openFdCount(), before + 1 + FOLDER_FDS, 'paged open must hold its fd');
     // Shutdown is idempotent and must close the fd exactly once.
     (result.operations as WasmDatabaseEngine).shutdown();
     assert.strictEqual(openFdCount(), before, 'shutdown must release the fd');
@@ -670,7 +682,7 @@ describe('desktop paged fallback routing (engine layer)', () => {
       await engine.updateCell('fixtures', 1, 'label', 'retained edit');
       const snapshot = engine.exportPagedWritableOverlay();
       if (before !== undefined) {
-        assert.strictEqual(openFdCount(), before, 'overlay extraction must release its base handle');
+        assert.strictEqual(openFdCount(), before + FOLDER_FDS, 'overlay extraction must release its base handle');
       }
       const injected = Object.assign(new Error('injected replacement failure'), { code: 'EPERM' });
       const refusingFs = new Proxy(fs, {
@@ -853,7 +865,7 @@ describe('desktop paged fallback through the worker endpoint', () => {
     assert.strictEqual(initResult.isReadOnly, false);
     assert.strictEqual(initResult.storage, 'paged');
     if (before !== undefined) {
-      assert.strictEqual(openFdCount(), before + 1);
+      assert.strictEqual(openFdCount(), before + 1 + FOLDER_FDS);
     }
 
     const data = await endpoint.fetchTableData('fixtures', {
@@ -898,7 +910,7 @@ describe('desktop paged fallback through the worker endpoint', () => {
       assert.ok(results.every(result => result.storage === 'paged'));
       assert.strictEqual(
         openFdCount(),
-        before + 1,
+        before + 1 + FOLDER_FDS,
         'only the final serialized engine may retain a descriptor'
       );
     } finally {

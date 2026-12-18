@@ -14,6 +14,16 @@ const READ_ONLY_PRIMARY_KEY_RECORD_ID_PREFIX = 'readonly-pk:';
 const READ_ONLY_PRIMARY_KEY_RECORD_ID_VERSION = 1;
 
 /**
+ * The virtual table SQLite names as the owner of a shadow table: the name up to
+ * its last `_` (sqlite3ShadowTableName). rtrim() with every character of the
+ * name except `_` keeps the name up to and with its last `_`.
+ */
+function shadowTableOwnerSql(name: string): string {
+  const prefix = `rtrim(${name}, replace(${name}, '_', ''))`;
+  return `substr(${prefix}, 1, length(${prefix}) - 1)`;
+}
+
+/**
  * Set-based identity metadata used by every schema-loading backend. SQLite's
  * special `pragma` schema is required here: unqualified or `main` names can
  * resolve to ordinary user tables that shadow the PRAGMA virtual tables.
@@ -24,6 +34,7 @@ const READ_ONLY_PRIMARY_KEY_RECORD_ID_VERSION = 1;
  * read (a NULL name returns no row). SQLite runs it for every joined row
  * before the ON clause, and for a virtual table whose module the build lacks
  * it fails with "no such module", which failed the whole schema load.
+ * `shadow_owner` names the virtual table of a table listed as `shadow`.
  */
 export const TABLE_IDENTITY_METADATA_SQL = `
 SELECT
@@ -38,7 +49,8 @@ SELECT
     SELECT key."coll" FROM pragma.pragma_index_list(tl."name", tl."schema") AS pk_index
     JOIN pragma.pragma_index_xinfo(pk_index."name", tl."schema") AS key
     WHERE pk_index."origin" = 'pk' AND key."name" = ti."name" AND key."key" = 1 LIMIT 1
-  ) END AS primary_key_collation
+  ) END AS primary_key_collation,
+  CASE WHEN tl."type" = 'shadow' THEN ${shadowTableOwnerSql('tl."name"')} END AS shadow_owner
 FROM pragma.pragma_table_list AS tl
 LEFT JOIN pragma.pragma_table_info(
   CASE WHEN tl."type" IN ('table', 'shadow') AND tl."wr" = 1 THEN tl."name" END, tl."schema"
@@ -184,16 +196,17 @@ function readExplainInteger(value: unknown): number | undefined {
  * stronger identity error; every applicable user-trigger program is rejected
  * because its side effects are outside history. For foreign-key UPDATE programs,
  * only CASCADE is reversible through the existing parent-row history; SET
- * NULL/DEFAULT sever the reference and must be rejected before mutation.
- * Returns whether such a CASCADE compiled: it can change rows other than the
- * one updated.
+ * NULL/DEFAULT sever the reference. Where only SET NULL/DEFAULT programs
+ * compiled, the edit may run: the caller keeps it only where it changed no row
+ * but its own (assertUpdateChangedOnlyItsRows). Where they compiled beside a
+ * CASCADE, it is refused before mutation.
  */
 export function assertNoApplicableUpdateTriggerTargetWrites(
   table: string,
   targetRootPage: number,
   rows: readonly (readonly unknown[])[],
   identityKind: 'rowid' | 'primary-key' = 'rowid'
-): boolean {
+): UpdateProgramEffects {
   if (!Number.isSafeInteger(targetRootPage) || targetRootPage < 0) {
     throw new Error(`SQLite returned invalid table root-page metadata for ${table}`);
   }
@@ -202,6 +215,7 @@ export function assertNoApplicableUpdateTriggerTargetWrites(
   let subprogramStart = -1;
   let programCount = 0;
   let hasUntrackedForeignKeyUpdate = false;
+  let cascadePrograms = 0;
   let foreignKeyProgram: {
     isUserTrigger: boolean;
     hasWrite: boolean;
@@ -226,6 +240,7 @@ export function assertNoApplicableUpdateTriggerTargetWrites(
       && parameters.length % 2 === 0
       && newParentParameters.every(parameter => parametersAfterWrite.has(parameter));
     if (!provesCascade) hasUntrackedForeignKeyUpdate = true;
+    else cascadePrograms += 1;
   };
 
   for (let index = 0; index < rows.length; index += 1) {
@@ -319,13 +334,51 @@ export function assertNoApplicableUpdateTriggerTargetWrites(
   }
 
   if (hasUntrackedForeignKeyUpdate) {
-    throw new Error(
-      `Cannot update ${table} while a mutating foreign-key UPDATE action can run; ` +
-      'the operation was rolled back because affected child rows are not represented in undo history.'
-    );
+    if (cascadePrograms > 0) {
+      throw new Error(
+        `Cannot update ${table} while a mutating foreign-key UPDATE action can run; ` +
+        'the operation was rolled back because affected child rows are not represented in undo history.'
+      );
+    }
+    return { cascades: true, setsChildKeys: true };
   }
   // What is left is an allowed ON UPDATE CASCADE, which can change other rows.
-  return programCount > 1;
+  return { cascades: programCount > 1, setsChildKeys: false };
+}
+
+/** What the foreign-key programs of an UPDATE can do to rows other than its own. */
+export interface UpdateProgramEffects {
+  /** A program besides the UPDATE's own compiled: it can change other rows. */
+  cascades: boolean;
+  /**
+   * An ON UPDATE action other than CASCADE (SET NULL, SET DEFAULT) compiled,
+   * and no CASCADE. The caller reads total_changes() around its UPDATEs and
+   * keeps the edit only where they changed no row but their own
+   * (assertUpdateChangedOnlyItsRows).
+   */
+  setsChildKeys: boolean;
+}
+
+/**
+ * An edit whose ON UPDATE SET NULL or SET DEFAULT action can change other rows
+ * is kept only where its UPDATE statements changed every requested row
+ * themselves (the sum of their changes(), `direct`) and total_changes() moved
+ * by no more. The caller reads both inside the savepoint it rolls back on this
+ * error.
+ */
+export function assertUpdateChangedOnlyItsRows(
+  table: string,
+  before: number,
+  after: number,
+  direct: number,
+  requested: number
+): void {
+  if (direct !== requested || after - before !== requested) {
+    throw new Error(
+      `Cannot update ${table}: a row to update has dependent rows that a foreign-key action would ` +
+      'change. Change those rows first, or turn off Foreign Keys in Settings.'
+    );
+  }
 }
 
 /**
@@ -333,13 +386,16 @@ export function assertNoApplicableUpdateTriggerTargetWrites(
  * row-level history payload. User triggers are always unsafe: even a program
  * with no btree write can RAISE(IGNORE), making history claim a mutation that
  * never happened. For DELETE, FK CASCADE/SET actions appear as non-trigger
- * subprograms with a write cursor; RESTRICT/NO ACTION remain allowed.
+ * subprograms with a write cursor; RESTRICT/NO ACTION have none.
+ * Returns whether such an action can run: the caller keeps the delete only
+ * where it changed no row but the ones it deleted
+ * (assertDeleteChangedOnlyItsRows).
  */
 export function assertNoUntrackedMutationPrograms(
   operation: 'INSERT' | 'DELETE',
   table: string,
   rows: readonly (readonly unknown[])[]
-): void {
+): boolean {
   let programCount = 0;
   let mutatingForeignKeyProgram = false;
 
@@ -373,10 +429,37 @@ export function assertNoUntrackedMutationPrograms(
     }
   }
 
-  if (mutatingForeignKeyProgram) {
+  return mutatingForeignKeyProgram;
+}
+
+/** The value of total_changes() as a count. */
+export function parseTotalChanges(value: unknown): number {
+  const count = typeof value === 'bigint' ? Number(value) : value;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+    throw new Error('SQLite returned an invalid total_changes() count');
+  }
+  return count;
+}
+
+/**
+ * A delete from a table whose foreign-key actions can change other rows is
+ * kept only where its DELETE statements removed every requested row
+ * themselves (the sum of their changes(), `direct`) and nothing else changed
+ * (total_changes() from `before` to `after`, which counts the rows each
+ * action changes). The caller reads both inside the savepoint it rolls back
+ * on this error.
+ */
+export function assertDeleteChangedOnlyItsRows(
+  table: string,
+  before: number,
+  after: number,
+  direct: number,
+  requested: number
+): void {
+  if (direct !== requested || after - before !== requested) {
     throw new Error(
-      `Cannot delete from ${table} while a mutating foreign-key DELETE action can run; ` +
-      'the operation was rolled back because affected child rows are not represented in undo history.'
+      `Cannot delete from ${table}: a row to delete has dependent rows that a foreign-key action would ` +
+      'delete or change. Delete those rows first, or turn off Foreign Keys in Settings.'
     );
   }
 }
@@ -989,6 +1072,112 @@ export function classifyTableIdentity(
   // FTS5's _idx and _config shadow tables use WITHOUT ROWID storage.
   if (objectType !== 'table' && objectType !== 'shadow') return undefined;
   return Number(withoutRowId) === 1 ? 'primaryKey' : 'rowid';
+}
+
+/**
+ * Why the grid does not change a shadow table's rows: its virtual table keeps
+ * them, and changes made to them directly leave its index out of step.
+ */
+export function shadowTableReadOnlyReason(table: string, owner: string): string {
+  return `${table} is kept by the virtual table ${owner}. Change ${owner} instead.`;
+}
+
+/** The names FTS3 and FTS4 give their shadow tables after `<virtual table>_` (fts3ShadowName). */
+const FTS3_SHADOW_SUFFIXES = new Set(['content', 'docsize', 'segdir', 'segments', 'stat']);
+
+function foldAscii(text: string): string {
+  return text.replace(/[A-Z]/g, character => character.toLowerCase());
+}
+
+/**
+ * The virtual table whose FTS3/FTS4 shadow table `table` would be by its name,
+ * as SQLite matches it: the name up to its last `_`, in any ASCII case, and
+ * one of FTS3's suffixes after it.
+ */
+function fts3ShadowNameOwner(table: string): string | undefined {
+  const underscore = table.lastIndexOf('_');
+  if (underscore <= 0 || !FTS3_SHADOW_SUFFIXES.has(foldAscii(table.slice(underscore + 1)))) return undefined;
+  return foldAscii(table.slice(0, underscore));
+}
+
+/**
+ * The shadow tables in TABLE_IDENTITY_METADATA_SQL's result rows.
+ *
+ * `reasons` holds the tables SQLite lists as `shadow`. Where the engine lacks
+ * the FTS3/FTS4 module, SQLite lists that module's shadow tables as ordinary
+ * tables; `fts3Candidates` maps each ordinary table whose name makes it one of
+ * a virtual table in the rows to that virtual table. Whether that virtual
+ * table uses FTS3 or FTS4 is for the engine to ask (core/virtual-table-modules.ts).
+ */
+export function shadowTablesOf(rows: readonly (readonly unknown[])[]): {
+  reasons: Map<string, string>;
+  fts3Candidates: Map<string, string>;
+} {
+  const reasons = new Map<string, string>();
+  const ordinary: string[] = [];
+  const virtualTables = new Map<string, string>();
+  for (const row of rows) {
+    if (typeof row[0] !== 'string') continue;
+    if (row[1] === 'shadow' && typeof row[8] === 'string' && row[8] !== '') {
+      reasons.set(row[0], shadowTableReadOnlyReason(row[0], row[8]));
+    } else if (row[1] === 'table') {
+      ordinary.push(row[0]);
+    } else if (row[1] === 'virtual') {
+      virtualTables.set(foldAscii(row[0]), row[0]);
+    }
+  }
+  const fts3Candidates = new Map<string, string>();
+  for (const table of ordinary) {
+    const owner = fts3ShadowNameOwner(table);
+    const virtualTable = owner === undefined ? undefined : virtualTables.get(owner);
+    if (virtualTable !== undefined) fts3Candidates.set(table, virtualTable);
+  }
+  return { reasons, fts3Candidates };
+}
+
+/**
+ * Add to `reasons` the candidates whose virtual table is in `missingModuleTables`,
+ * the virtual tables the engine found to use FTS3 or FTS4 without the module.
+ * A check that could not answer marks every candidate: the grid leaves such a
+ * table as it is, and the SQL editor still changes it.
+ */
+export function addFts3ShadowReasons(
+  reasons: Map<string, string>,
+  fts3Candidates: ReadonlyMap<string, string>,
+  missingModuleTables: ReadonlySet<string> | 'unchecked'
+): void {
+  for (const [table, owner] of fts3Candidates) {
+    if (missingModuleTables === 'unchecked' || missingModuleTables.has(owner)) {
+      reasons.set(table, shadowTableReadOnlyReason(table, owner));
+    }
+  }
+}
+
+/** FTS3 and FTS4, the modules whose shadow tables SQLite cannot name without them. */
+export const FTS3_MODULES: readonly string[] = ['fts3', 'fts4'];
+
+/** One main table's kind, as pragma_table_list gives it; no row when there is no such table. */
+export const MAIN_TABLE_KIND_SQL =
+  `SELECT "type" FROM pragma.pragma_table_list WHERE "schema" = 'main' AND "name" = ? LIMIT 1`;
+
+/**
+ * Why the grid and the cell editors leave `table` as they find it, when it is
+ * a shadow table, or undefined. `kind` is its type in pragma_table_list. A
+ * table SQLite lists as ordinary is asked about through the schema load only
+ * when its name could make it an FTS3/FTS4 shadow table, so an ordinary edit
+ * costs nothing more.
+ */
+export async function shadowTableReason(
+  ops: { fetchSchema(): Promise<{ tables: readonly { identifier: string; readOnlyReason?: string }[] }> },
+  table: string,
+  kind: unknown
+): Promise<string | undefined> {
+  if (kind === 'shadow') {
+    const underscore = table.lastIndexOf('_');
+    return shadowTableReadOnlyReason(table, table.slice(0, underscore));
+  }
+  if (kind !== 'table' || fts3ShadowNameOwner(table) === undefined) return undefined;
+  return (await ops.fetchSchema()).tables.find(item => item.identifier === table)?.readOnlyReason;
 }
 
 /** Build table identities from TABLE_IDENTITY_METADATA_SQL's ordered result rows. */

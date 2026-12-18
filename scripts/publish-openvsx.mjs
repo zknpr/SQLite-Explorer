@@ -219,7 +219,7 @@ export async function run(argv = process.argv.slice(2), options = {}) {
         const targetSuffix = asset.variant.target ? ` --target ${asset.variant.target}` : '';
         log(`Would run: ovsx publish --packagePath ${asset.name}${targetSuffix}`);
       }
-      log('Dry run complete; all six assets passed content and SHA-256 gates; nothing was published.');
+      log('Dry run complete; all assets passed content and SHA-256 gates; nothing was published.');
       return;
     }
 
@@ -231,7 +231,7 @@ export async function run(argv = process.argv.slice(2), options = {}) {
           log
         });
       }
-      log(`Verified all six Open VSX ${prepared.version} packages against GitHub release assets.`);
+      log(`Verified all Open VSX ${prepared.version} packages against GitHub release assets.`);
       return;
     }
 
@@ -254,7 +254,7 @@ export async function run(argv = process.argv.slice(2), options = {}) {
         log
       });
     }
-    log(`Verified all six Open VSX ${prepared.version} packages against GitHub release assets.`);
+    log(`Verified all Open VSX ${prepared.version} packages against GitHub release assets.`);
   } finally {
     await cleanupPreparedAssets(prepared);
   }

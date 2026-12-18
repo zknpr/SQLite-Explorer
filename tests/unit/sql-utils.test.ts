@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import {
   assertUsableSqlIdentifier,
   escapeIdentifier,
+  escapeMainIdentifier,
   cellValueToSql,
   validateSqlType,
   escapeLikePattern,
@@ -70,6 +71,20 @@ describe('SQL Utils', () => {
 
     it('should handle empty strings', () => {
       assert.strictEqual(escapeIdentifier(''), '""');
+    });
+
+    it('refuses an identifier that is not a string', () => {
+      const arrayName = ['users"; DROP TABLE main."users"; SELECT "1'];
+      for (const value of [arrayName, ['"'], 42, null, undefined, {}, new Uint8Array([34])]) {
+        assert.throws(
+          () => escapeIdentifier(value as unknown as string),
+          (err: unknown) => err instanceof TypeError && /must be a string/.test((err as Error).message)
+        );
+        assert.throws(
+          () => escapeMainIdentifier(value as unknown as string),
+          (err: unknown) => err instanceof TypeError && /must be a string/.test((err as Error).message)
+        );
+      }
     });
   });
 

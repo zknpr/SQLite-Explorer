@@ -706,6 +706,249 @@ describe('editor keyboard and grid selection interactions', () => {
         }
     });
 
+    it('compacts cell preview JSON nested deeper than JSON.stringify writes', async () => {
+        const { state } = await import(stateModulePath);
+        const { compactCellPreviewJson } = await import(editModulePath);
+        const textarea = { value: '' };
+        const status = { textContent: '' };
+        const charCount = { textContent: '' };
+        (globalThis as any).document = {
+            getElementById(id: string) {
+                if (id === 'cellPreviewTextarea') return textarea;
+                if (id === 'cellPreviewCharCount') return charCount;
+                if (id === 'statusText') return status;
+                return null;
+            }
+        };
+        const compact = (text: string) => {
+            textarea.value = text;
+            status.textContent = '';
+            state.cellPreviewInfo = { valueMode: 'value', dirty: false };
+            compactCellPreviewJson();
+            return state.cellPreviewInfo;
+        };
+        const deep = '['.repeat(15000) + '1' + ']'.repeat(15000);
+        const indented = deep.split('').join('\n');
+        assert.throws(() => JSON.stringify(JSON.parse(deep)), RangeError);
+        assert.strictEqual(compact(indented).dirty, true);
+        assert.ok(textarea.value === deep);
+        assert.strictEqual(status.textContent, '');
+        // Ordinary JSON is written as JSON.stringify writes it, and text that
+        // is not JSON is left as it is.
+        assert.strictEqual(compact('{\n  "a": [1, 2]\n}').dirty, true);
+        assert.strictEqual(textarea.value, '{"a":[1,2]}');
+        assert.strictEqual(compact('{"a":').dirty, false);
+        assert.strictEqual(textarea.value, '{"a":');
+        assert.strictEqual(status.textContent, 'Content is not valid JSON');
+    });
+
+    it('formats cell preview JSON within the preview length bound, deeper levels as stored', async () => {
+        const { state } = await import(stateModulePath);
+        const { formatCellPreviewJson } = await import(editModulePath);
+        const textarea = { value: '' };
+        const status = { textContent: '' };
+        const charCount = { textContent: '' };
+        (globalThis as any).document = {
+            getElementById(id: string) {
+                if (id === 'cellPreviewTextarea') return textarea;
+                if (id === 'cellPreviewCharCount') return charCount;
+                if (id === 'statusText') return status;
+                return null;
+            }
+        };
+        const originalStringify = JSON.stringify;
+        const formatText = (text: string) => {
+            textarea.value = text;
+            status.textContent = '';
+            charCount.textContent = '';
+            state.cellPreviewInfo = { valueMode: 'value', dirty: false };
+            formatCellPreviewJson();
+            return state.cellPreviewInfo;
+        };
+        const records = (count: number) => originalStringify(Array.from({ length: count }, (_, id) => ({
+            id, name: `user${id}`, email: `user${id}@example.com`, active: id % 2 === 0, score: id % 100, tags: ['a', 'b']
+        })));
+        const tree = (depth: number): unknown => depth === 0 ? 1 : [tree(depth - 1), tree(depth - 1)];
+        const list = (count: number) => {
+            let node: unknown = null;
+            for (let id = count; id > 0; id--) node = { id, next: node };
+            return node;
+        };
+        const arrays = (depth: number, length: number) => '['.repeat(depth)
+            + Array(Math.floor((length - 2 * depth + 1) / 2)).fill('1').join(',') + ']'.repeat(depth);
+
+        try {
+            const formatted = [
+                '{"a":[1,{"b":null}]}',
+                records(500),
+                records(600),
+                originalStringify(tree(14)),
+                originalStringify(list(1000)),
+                records(2000)
+            ];
+            for (const text of formatted) {
+                const expected = originalStringify(JSON.parse(text), null, 2);
+                const session = formatText(text);
+                assert.ok(textarea.value === expected, `formatted ${text.length} code units`);
+                assert.strictEqual(session.dirty, true);
+                assert.strictEqual(charCount.textContent, `${expected.length.toLocaleString()} characters`);
+                assert.strictEqual(status.textContent, '');
+            }
+            assert.ok(originalStringify(JSON.parse(records(500)), null, 2).length > 64 * 1024);
+
+            // A complete binary tree of digits 16 levels deep grows more than
+            // 16 times when every level is indented: its outer levels are, and
+            // the innermost pairs stay as stored.
+            const deepTree = originalStringify(tree(16));
+            assert.ok(originalStringify(tree(16), null, 2).length > 16 * deepTree.length);
+            const treeSession = formatText(deepTree);
+            assert.ok(textarea.value.length <= 16 * deepTree.length);
+            assert.ok(textarea.value.startsWith('[\n  [\n    [\n'));
+            assert.ok(textarea.value.includes('[1,1]'));
+            assert.ok(originalStringify(JSON.parse(textarea.value)) === deepTree);
+            assert.strictEqual(treeSession.dirty, true);
+            assert.strictEqual(status.textContent, 'Formatted 15 levels deep; deeper levels shown as stored');
+
+            // Nesting past the bound when every level is indented: the outer
+            // levels are indented, the rest as stored.
+            const indents: unknown[] = [];
+            JSON.stringify = ((value: unknown, replacer?: any, space?: string | number) => {
+                if (space !== undefined) indents.push(space);
+                return originalStringify(value, replacer, space);
+            }) as typeof JSON.stringify;
+            for (const [text, levels] of [[arrays(500, 61000), 499], [arrays(2000, 4002), 1446]] as const) {
+                assert.ok(text.length <= 64 * 1024);
+                const session = formatText(text);
+                const formattedText = textarea.value;
+                assert.ok(formattedText !== text, `formatted ${text.length} code units`);
+                assert.ok(formattedText.length <= 64 * 65536, `${formattedText.length} code units`);
+                assert.ok(formattedText.startsWith('[\n  [\n    [\n      ['));
+                assert.ok(originalStringify(JSON.parse(formattedText)) === originalStringify(JSON.parse(text)));
+                assert.strictEqual(session.dirty, true);
+                assert.strictEqual(charCount.textContent, `${formattedText.length.toLocaleString()} characters`);
+                assert.strictEqual(status.textContent, `Formatted ${levels.toLocaleString()} levels deep; deeper levels shown as stored`);
+                // Formatting it again leaves it as it is.
+                status.textContent = '';
+                formatCellPreviewJson();
+                assert.ok(textarea.value === formattedText);
+                // So does formatting it again after an edit: the bound counts
+                // the edited text without its indentation.
+                textarea.value = formattedText.replace('1', '2');
+                formatCellPreviewJson();
+                assert.ok(textarea.value.length <= 64 * 65536, `${textarea.value.length} code units after an edit`);
+                assert.strictEqual(status.textContent, `Formatted ${levels.toLocaleString()} levels deep; deeper levels shown as stored`);
+            }
+            assert.deepStrictEqual(indents, []);
+        } finally {
+            JSON.stringify = originalStringify;
+            state.cellPreviewInfo = null;
+        }
+    });
+
+    it('leaves JSON pasted already indented as it is, and keeps the bound after an edit', async () => {
+        const { state } = await import(stateModulePath);
+        const { formatCellPreviewJson } = await import(editModulePath);
+        const textarea = { value: '' };
+        const status = { textContent: '' };
+        const charCount = { textContent: '' };
+        (globalThis as any).document = {
+            getElementById(id: string) {
+                if (id === 'cellPreviewTextarea') return textarea;
+                if (id === 'cellPreviewCharCount') return charCount;
+                if (id === 'statusText') return status;
+                return null;
+            }
+        };
+        const formatText = (text: string) => {
+            textarea.value = text;
+            status.textContent = '';
+            charCount.textContent = '';
+            state.cellPreviewInfo = { valueMode: 'value', dirty: false };
+            formatCellPreviewJson();
+            return state.cellPreviewInfo;
+        };
+        const arrays = (depth: number, length: number) => '['.repeat(depth)
+            + Array(Math.floor((length - 2 * depth + 1) / 2)).fill('1').join(',') + ']'.repeat(depth);
+        let list: unknown = null;
+        for (let id = 1200; id > 0; id--) list = { value: id, next: list };
+
+        try {
+            // Control: a stored value formatted, edited and formatted again
+            // stays within the length its first Format wrote.
+            formatText(arrays(500, 61000));
+            const first = textarea.value.length;
+            assert.ok(first <= 64 * 65536);
+            textarea.value = textarea.value.replace('1', '2');
+            formatCellPreviewJson();
+            assert.ok(textarea.value.length <= first, `${textarea.value.length} code units after an edit`);
+
+            // Deep JSON pasted already indented, longer than 64 times 64K code units.
+            const pasted = JSON.stringify(list, null, 2);
+            assert.ok(pasted.length > 64 * 65536);
+            const session = formatText(pasted);
+            assert.ok(textarea.value === pasted, `pasted ${pasted.length} code units came back as ${textarea.value.length}`);
+            assert.strictEqual(status.textContent, '');
+            assert.strictEqual(session.dirty, false);
+            // Indented with four spaces, it comes back indented with two.
+            formatText(JSON.stringify(list, null, 4));
+            assert.ok(textarea.value === pasted);
+            assert.strictEqual(status.textContent, '');
+        } finally {
+            state.cellPreviewInfo = null;
+        }
+    });
+
+    it('formats compacted cell preview JSON within the bound of the text it was compacted from', async () => {
+        const { state } = await import(stateModulePath);
+        const { compactCellPreviewJson, formatCellPreviewJson } = await import(editModulePath);
+        const textarea = { value: '' };
+        const status = { textContent: '' };
+        const charCount = { textContent: '' };
+        (globalThis as any).document = {
+            getElementById(id: string) {
+                if (id === 'cellPreviewTextarea') return textarea;
+                if (id === 'cellPreviewCharCount') return charCount;
+                if (id === 'statusText') return status;
+                return null;
+            }
+        };
+        const originalStringify = JSON.stringify;
+        const records = originalStringify(Array.from({ length: 200 }, (_, id) => ({
+            id, name: `user${id}`, email: `user${id}@example.com`, large: 1e20, small: 5e-7
+        })), null, 4).replace(/100000000000000000000/g, '1e20');
+        const arrays = (depth: number) => '['.repeat(depth)
+            + Array(Math.floor((65536 - 2 * depth + 1) / 5)).fill('1e20').join(',') + ']'.repeat(depth);
+
+        try {
+            for (const [text, formats] of [[records, true], [arrays(650), false]] as const) {
+                assert.ok(text.length <= 64 * 1024);
+                textarea.value = text;
+                status.textContent = '';
+                state.cellPreviewInfo = { valueMode: 'value', dirty: false };
+                compactCellPreviewJson();
+                const compacted = originalStringify(JSON.parse(text));
+                assert.ok(textarea.value === compacted);
+                assert.strictEqual(state.cellPreviewInfo.dirty, true);
+
+                formatCellPreviewJson();
+                if (formats) {
+                    assert.ok(textarea.value === originalStringify(JSON.parse(text), null, 2), 'formatted');
+                    assert.strictEqual(status.textContent, '');
+                    formatCellPreviewJson();
+                    assert.ok(textarea.value === originalStringify(JSON.parse(text), null, 2), 'formatted again');
+                } else {
+                    // Within 64 times the text it was compacted from, not 64
+                    // times the compacted text.
+                    assert.ok(textarea.value.length > compacted.length);
+                    assert.ok(textarea.value.length <= 64 * 65536, `${textarea.value.length} code units`);
+                    assert.match(status.textContent, /^Formatted [\d,]+ levels deep/);
+                }
+            }
+        } finally {
+            state.cellPreviewInfo = null;
+        }
+    });
+
     it('does not resurrect the VS Code editor action in the standalone web viewer', async () => {
         const { state } = await import(stateModulePath);
         const { openCellPreview } = await import(editModulePath);

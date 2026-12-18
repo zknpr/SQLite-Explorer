@@ -62,6 +62,36 @@ async function storedValues(ops: DatabaseOperations): Promise<unknown[][]> {
     return [...rows, ...bound, ...consoleTypes, [undo]];
 }
 
+/**
+ * sql.js binds -0 as INTEGER 0 (`num === (num | 0)`), and so does the native
+ * worker. From SQLite 3.55 a bound REAL -0.0 would keep its class in an
+ * INTEGER or NUMERIC column and be refused by a STRICT INTEGER one.
+ */
+async function negativeZeroValues(ops: DatabaseOperations): Promise<unknown[][]> {
+    await ops.executeQuery('CREATE TABLE z0 (id INTEGER PRIMARY KEY, u, i INTEGER, r REAL, n NUMERIC)');
+    await ops.executeQuery('CREATE TABLE s0 (id INTEGER PRIMARY KEY, i INTEGER, r REAL, a ANY) STRICT');
+    await ops.executeQuery('INSERT INTO z0 VALUES (?, ?, ?, ?, ?)', [1, -0, -0, -0, -0]);
+    await ops.insertRow!('z0', { id: 2, u: -0, i: -0, r: -0, n: -0 });
+    await runReadSnapshot(ops, tx => importRowsAtomically(tx, 'z0', [{ id: 3, u: -0, i: -0, r: -0, n: -0 }], 64 * 1024 * 1024));
+    await ops.executeQuery('INSERT INTO z0 (id) VALUES (4)');
+    await ops.updateCellBatch('z0', ['u', 'i', 'r', 'n'].map(column => ({ rowId: 4, column, value: -0 })));
+    const strict = await ops.insertRow!('s0', { id: 1, i: -0, r: -0, a: -0 })
+        .then(() => 'inserted', (error: Error) => error.message);
+    const cell = (column: string) =>
+        `typeof(${column}) || ' ' || quote(${column}) || CASE WHEN typeof(${column}) = 'real' AND atan2(${column}, -1.0) < 0 THEN ' negative' ELSE '' END AS ${column}`;
+    return [
+        ...(await ops.executeQuery(`SELECT id, ${['u', 'i', 'r', 'n'].map(cell).join(', ')} FROM z0 ORDER BY id`))[0].rows,
+        [strict],
+        ...(await ops.executeQuery(`SELECT id, ${['i', 'r', 'a'].map(cell).join(', ')} FROM s0`))[0].rows
+    ];
+}
+
+const NEGATIVE_ZERO_EXPECTED = [
+    ...[1, 2, 3, 4].map(id => [id, 'integer 0', 'integer 0', 'real 0.0', 'integer 0']),
+    ['inserted'],
+    [1, 'integer 0', 'real 0.0', 'integer 0']
+];
+
 const EXPECTED = [
     [1, 'integer', '28', 'real', '2.5', 'text', "'7'"],
     [2, 'real', '3000000000.0', 'real', '1.25', 'text', "'9'"],
@@ -82,6 +112,7 @@ describe('number binding', () => {
         const engine = (await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
         try {
             assert.deepStrictEqual(await storedValues(engine), EXPECTED);
+            assert.deepStrictEqual(await negativeZeroValues(engine), NEGATIVE_ZERO_EXPECTED);
         } finally {
             engine.shutdown();
         }
@@ -91,7 +122,8 @@ describe('number binding', () => {
         if (!bundledNativeBinary()) return context.skip(`no bundled txiki worker for ${process.platform}-${process.arch}`);
         await withNativeDatabase(undefined, async databaseOps => {
             assert.deepStrictEqual(await storedValues(databaseOps), EXPECTED);
-            // -0 stays txiki's REAL -0.0, so undo writes back the exact prior.
+            assert.deepStrictEqual(await negativeZeroValues(databaseOps), NEGATIVE_ZERO_EXPECTED);
+            // A REAL -0.0 cell is written back as the literal -0.0, so undo restores it exactly.
             await databaseOps.executeQuery('CREATE TABLE z (id INTEGER PRIMARY KEY, a); INSERT INTO z VALUES (1, -0.0)');
             const affectedCells = await databaseOps.updateCellBatch('z', [{ rowId: 1, column: 'a', value: 'x' }]);
             await databaseOps.undoModification({ modificationType: 'cell_update', targetTable: 'z', description: 'Edit', affectedCells });

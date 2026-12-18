@@ -4,6 +4,7 @@ import { runReadSnapshot } from './operation-serializer';
 import { estimateUndoMemoryBytes, SharedStorageClassLists } from './undo-history';
 import { isUndoSnapshotBudgetError, undoSnapshotBudgetAdmittedRows } from './delete-history';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from './cell-edit-policy';
+import { unguardExcelFieldText } from './export-encoding';
 
 export const IMPORT_MAX_BYTES = 64 * 1024 * 1024;
 export const IMPORT_MAX_ROWS = 100_000;
@@ -31,7 +32,8 @@ function parseCsv(text: string): ImportData {
     const delimiter = /[,"\r\n]/g;
     let record: string[] = [], field = '', quoted = false, afterQuote = false;
     const finishField = () => {
-        record.push(field); field = ''; afterQuote = false;
+        // An Excel-format export reads back as the text it exported.
+        record.push(unguardExcelFieldText(field)); field = ''; afterQuote = false;
         if (record.length > IMPORT_MAX_COLUMNS) throw new Error('Import supports at most 256 columns.');
     };
     const finishRecord = () => {

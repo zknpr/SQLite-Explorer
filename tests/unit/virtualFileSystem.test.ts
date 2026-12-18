@@ -10,11 +10,20 @@ import {
     OVERSIZED_CELL_REPLACEMENT_CONFLICT_MESSAGE
 } from '../../src/core/cell-edit-policy';
 import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-db';
+import { MAIN_TABLE_KIND_SQL } from '../../src/core/row-identity';
 import * as vscode from 'vscode';
 
 describe('SQLiteFileSystemProvider', () => {
 
     function setupMockDocument(key: string, dbOps: any = {}) {
+        if (typeof dbOps.executeQuery !== 'function') {
+            // A cell write or stat first asks the table's kind; these mocks
+            // answer that one query and no other.
+            dbOps.executeQuery = async (sql: string) => {
+                if (sql === MAIN_TABLE_KIND_SQL) return [{ headers: ['type'], rows: [['table']] }];
+                throw new Error(`Unexpected SQL for a mocked document: ${sql}`);
+            };
+        }
         const disposeEmitter = new vscode.EventEmitter<void>();
         const contentEmitter = new vscode.EventEmitter<any>();
         let disposeSubscriptionDisposeCount = 0;
@@ -99,6 +108,75 @@ describe('SQLiteFileSystemProvider', () => {
         } finally {
             (engine as WasmDatabaseEngine).shutdown();
         }
+    });
+
+    async function withCreateDocuments(
+        key: string,
+        run: (engine: any, served: (name: string) => Promise<string>) => Promise<void>
+    ) {
+        const result = await createDatabaseEngine({ content: null, maxSize: 0 });
+        const engine = result.operations!;
+        setupMockDocument(key, engine);
+        const provider = new SQLiteFileSystemProvider();
+        const served = async (name: string) => {
+            const uri = vscode.Uri.from({ scheme: 'sqlite-explorer', path: `/${key}/${name}/-/__create__.sql/create.sql` });
+            const content = await provider.readFile(uri);
+            assert.strictEqual((await provider.stat(uri)).size, content.byteLength, name);
+            return new TextDecoder().decode(content);
+        };
+        try {
+            await run(engine, served);
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    }
+
+    it('serves a stored CREATE statement with line comments that end where SQLite ends them', async () => {
+        await withCreateDocuments('create-comments', async (engine, served) => {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER, -- note\rend\n note TEXT)');
+            assert.strictEqual(await served('ledger'), 'CREATE TABLE ledger (amount INTEGER, -- note end\n note TEXT)');
+        });
+    });
+
+    it('keeps what SQLite stored around a stored CREATE statement whose line comment holds a carriage return', async () => {
+        await withCreateDocuments('create-comments-stored', async (engine, served) => {
+            // SQLite keeps the spaces before the semicolon after table options.
+            await engine.executeQuery('CREATE TABLE strict_noted (amount INTEGER PRIMARY KEY, -- note\rend\n memo TEXT) WITHOUT ROWID, STRICT  ;');
+            assert.strictEqual(
+                await served('strict_noted'),
+                'CREATE TABLE strict_noted (amount INTEGER PRIMARY KEY, -- note end\n memo TEXT) WITHOUT ROWID, STRICT  '
+            );
+        });
+    });
+
+    it('serves a stored CREATE statement up to its first NUL, where SQLite stops reading it', async () => {
+        await withCreateDocuments('create-nul', async (engine, served) => {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); CREATE VIEW totals AS SELECT amount FROM ledger');
+            await engine.executeQuery('PRAGMA writable_schema = ON');
+            await engine.executeQuery(
+                "UPDATE sqlite_schema SET sql = sql || char(0) || ' WHERE amount > 5' WHERE name = 'totals'"
+            );
+            await engine.executeQuery('PRAGMA writable_schema = OFF');
+            assert.strictEqual(await served('totals'), 'CREATE VIEW totals AS SELECT amount FROM ledger');
+        });
+    });
+
+    it('serves ordinary stored CREATE statements exactly as stored', async () => {
+        await withCreateDocuments('create-stored', async (engine, served) => {
+            const statements: [string, string][] = [
+                ['archive', 'CREATE TABLE archive (amount INTEGER, -- note\nmemo TEXT)'],
+                ['archive_crlf', 'CREATE TABLE archive_crlf (amount INTEGER, -- note\r\nmemo TEXT)'],
+                // SQLite keeps the spaces before the semicolon after table options.
+                ['archive_strict', 'CREATE TABLE archive_strict (amount INTEGER PRIMARY KEY) WITHOUT ROWID, STRICT  '],
+                ['shapes', "CREATE VIEW shapes AS SELECT 'a\rb' AS \"c\rd\", amount /* e\rf */\rFROM archive"],
+                ['noted_lines', 'CREATE VIEW noted_lines AS SELECT amount FROM archive -- first\r-- second\r  -- third'],
+                ['tagged', 'CREATE VIEW tagged AS SELECT amount || char(0) AS tagged FROM archive']
+            ];
+            for (const [, statement] of statements) await engine.executeQuery(`${statement};`);
+            for (const [name, statement] of statements) {
+                assert.strictEqual(await served(name), statement, name);
+            }
+        });
     });
 
     describe('readFile', () => {
@@ -721,7 +799,8 @@ describe('SQLiteFileSystemProvider', () => {
                     storageClass: 'blob',
                     byteLength: oversizedPriorBytes
                 })),
-                executeQuery: mock.fn(async () => {
+                executeQuery: mock.fn(async (sql: string) => {
+                    if (sql === MAIN_TABLE_KIND_SQL) return [{ headers: ['type'], rows: [['table']] }];
                     throw new Error('whole prior value must not be queried');
                 }),
                 updateCell: mock.fn(async () => {
@@ -754,7 +833,11 @@ describe('SQLiteFileSystemProvider', () => {
                 { storageClass: 'blob', byteLength: oversizedPriorBytes },
                 DEFAULT_MAX_CELL_EDIT_BYTES
             ]);
-            assert.strictEqual(dbOps.executeQuery.mock.callCount(), 0);
+            // Only the table's kind was asked; no cell value was read.
+            assert.strictEqual(
+                dbOps.executeQuery.mock.calls.filter(call => call.arguments[0] !== MAIN_TABLE_KIND_SQL).length,
+                0
+            );
             assert.strictEqual(dbOps.updateCell.mock.callCount(), 0);
             assert.strictEqual((doc.recordExternalModification as any).mock.callCount(), 1);
             assert.strictEqual(

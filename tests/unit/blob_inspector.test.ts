@@ -55,6 +55,9 @@ interface PreviewElement {
     contains(node: unknown): boolean;
 }
 
+// The longest text any preview element was given at once.
+let longestTextContent = 0;
+
 function previewElement(tag = 'div'): PreviewElement {
     let value = '';
     const children: ReturnType<typeof previewElement>[] = [];
@@ -64,7 +67,11 @@ function previewElement(tag = 'div'): PreviewElement {
         tagName: tag.toUpperCase(), style: {} as Record<string, string>, children, listeners,
         attributes, disabled: false, value: '',
         get textContent(): string { return value + children.map(child => child.textContent).join(''); },
-        set textContent(text: string) { value = text; children.length = 0; },
+        set textContent(text: string) {
+            longestTextContent = Math.max(longestTextContent, text.length);
+            value = text;
+            children.length = 0;
+        },
         appendChild(child: ReturnType<typeof previewElement>) { children.push(child); },
         addEventListener(name: string, listener: (event: any) => void) { listeners.set(name, listener); },
         setAttribute(name: string, value: string) { attributes.set(name, value); },
@@ -95,6 +102,25 @@ function completePreviewText(element: PreviewElement): string {
         next.listeners.get('click')!({});
     }
     assert.fail('Preview navigation did not reach its final page');
+}
+
+function previewPages(element: PreviewElement): string[] {
+    const next = previewDescendants(element).find(child => child.tagName === 'BUTTON' && child.textContent === 'Next');
+    const pages = [];
+    for (;;) {
+        pages.push(previewText(element).textContent);
+        if (!next || next.disabled) return pages;
+        next.listeners.get('click')!({});
+    }
+}
+
+function showPreviewPage(element: PreviewElement, page: number): string {
+    const input = previewDescendants(element).find(child => child.tagName === 'INPUT');
+    const go = previewDescendants(element).find(child => child.tagName === 'BUTTON' && child.textContent === 'Go');
+    assert.ok(input && go, 'The preview has page navigation');
+    input.value = String(page + 1);
+    go.listeners.get('click')!({});
+    return previewText(element).textContent;
 }
 
 function inspectorHarness(BlobInspector: any) {
@@ -446,6 +472,228 @@ describe('BlobInspector oversized containment', () => {
         const preview = previewText(previewContainer.children.at(-1));
         assert.ok(preview.children.length <= 33);
         assert.ok(preview.children.every((block: PreviewElement) => block.textContent.length <= 2048));
+    });
+
+    it('shows inspector JSON indented page by page, cut as its indented text would be', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        (globalThis as any).document = { createElement: previewElement };
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        const originalStringify = JSON.stringify;
+        const records = (count: number) => originalStringify(Array.from({ length: count }, (_, id) => ({
+            id, name: `user${id}`, email: `user${id}@example.com`, active: id % 2 === 0, score: id % 100, tags: ['a', 'b']
+        })));
+        const tree = (depth: number): unknown => depth === 0 ? 1 : [tree(depth - 1), tree(depth - 1)];
+        const arrays = (depth: number, length: number) => '['.repeat(depth)
+            + Array(Math.floor((length - 2 * depth + 1) / 2)).fill('1').join(',') + ']'.repeat(depth);
+        const textPages = (text: string) => {
+            inspector.renderPreview(new TextEncoder().encode(text), { type: 'text' }, { text });
+            return previewPages(previewContainer.children.at(-1));
+        };
+        // A TEXT cell arrives decoded; BLOB bytes are typed and decoded here.
+        const jsonPages = (text: string, decoded: boolean) => {
+            const bytes = new TextEncoder().encode(text);
+            const type = inspector.detectType(bytes);
+            assert.strictEqual(type.type, 'json');
+            inspector.renderPreview(bytes, type, decoded ? { text } : {});
+            return previewPages(previewContainer.children.at(-1));
+        };
+        const sources = [
+            '{"a":[1,{"b":null}]}',
+            originalStringify({ line: 'a\u2028b\u2029c\u0085d', pair: '😀'.repeat(40000), lone: '\ud800', '1': [], '0': {} }),
+            records(3000),
+            originalStringify(tree(14)),
+            originalStringify(tree(16)),
+            // Nesting past the cell preview's bound when every level is indented.
+            arrays(500, 61000),
+            arrays(2000, 4002)
+        ];
+        const expected = sources.map(text => textPages(originalStringify(JSON.parse(text), null, 2)));
+
+        const indents: unknown[] = [];
+        JSON.stringify = ((value: unknown, replacer?: any, space?: string | number) => {
+            if (space !== undefined) indents.push(space);
+            return originalStringify(value, replacer, space);
+        }) as typeof JSON.stringify;
+        const longest: number[] = [];
+        try {
+            for (const [index, text] of sources.entries()) {
+                for (const decoded of [true, false]) {
+                    longestTextContent = 0;
+                    const pages = jsonPages(text, decoded);
+                    assert.strictEqual(pages.length, expected[index].length, `pages of ${text.length} code units`);
+                    assert.ok(pages.every((page, number) => page === expected[index][number]), `indented ${text.length} code units`);
+                    longest.push(longestTextContent);
+                }
+            }
+        } finally {
+            JSON.stringify = originalStringify;
+        }
+        assert.deepStrictEqual(indents, []);
+        assert.ok(longest.every(length => length <= 65536), `at most one page in the preview, not ${Math.max(...longest)}`);
+    });
+
+    it('indents the outer levels of JSON whose indented text would pass the longest string', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { state } = await import(stateModulePath);
+        const status = { textContent: '' };
+        (globalThis as any).document = {
+            createElement: previewElement,
+            getElementById: (id: string) => id === 'statusText' ? status : null
+        };
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        state.selectedTable = 'items';
+        // d nested empty arrays indent to 2 * d * d code units: 16,384 levels
+        // are one past the longest string (2 ** 29 - 24), 16,383 levels fit.
+        const nested = (depth: number) => '['.repeat(depth) + ']'.repeat(depth);
+        const over = nested(16384);
+        assert.ok(2 * 16384 * 16384 > 2 ** 29 - 24 && 2 * 16383 * 16383 <= 2 ** 29 - 24);
+        const pageCount = (preview: any) => Number(previewDescendants(preview)
+            .find(child => child.tagName === 'SPAN' && /^of \d+$/.test(child.textContent))!.textContent.slice(3));
+        // The outer levels within the longest string are indented: L levels add
+        // 2 * L * (L + 1) code units to the 2 * d of the text on one line.
+        const levels = 16382;
+        assert.ok(2 * 16384 + 2 * levels * (levels + 1) <= 2 ** 29 - 24);
+        assert.ok(2 * 16384 + 2 * (levels + 1) * (levels + 2) > 2 ** 29 - 24);
+        longestTextContent = 0;
+        inspector.renderPreview(new TextEncoder().encode(over), { type: 'json' }, { text: over });
+        const partial = previewContainer.children.at(-1);
+        assert.strictEqual(status.textContent, 'Formatted 16,382 levels deep; deeper levels shown as stored');
+        let head = '';
+        for (let level = 0; head.length < 65536; level++) head += '  '.repeat(level) + '[\n';
+        assert.ok(showPreviewPage(partial, 0) === head.slice(0, 65536), 'first page');
+        let tail = '';
+        for (let level = 0; tail.length < 65536; level++) tail = '\n' + '  '.repeat(level) + ']' + tail;
+        const partialPages = pageCount(partial);
+        assert.ok(tail.endsWith(showPreviewPage(partial, partialPages - 1)), 'last page');
+        // The deepest levels are shown as stored.
+        const deepest = '\n' + '  '.repeat(levels) + '[[]]\n' + '  '.repeat(levels - 1) + ']';
+        let found = false;
+        for (let index = 0; index < partialPages - 1 && !found; index++) {
+            found = (showPreviewPage(partial, index) + showPreviewPage(partial, index + 1)).includes(deepest);
+        }
+        assert.ok(found, 'deepest levels as stored');
+        assert.ok(longestTextContent <= 65536);
+
+        // Control: one level less is indented page by page, with no status.
+        status.textContent = '';
+        longestTextContent = 0;
+        const depth = 16383;
+        const fits = nested(depth);
+        inspector.renderPreview(new TextEncoder().encode(fits), { type: 'json' }, { text: fits });
+        const preview = previewContainer.children.at(-1);
+        assert.strictEqual(status.textContent, '');
+        const pages = pageCount(preview);
+        assert.ok(pages > 8000);
+        assert.ok(showPreviewPage(preview, 0) === head.slice(0, 65536), 'first page');
+        const last = showPreviewPage(preview, pages - 1);
+        assert.ok(last.length > 0 && tail.endsWith(last), 'last page');
+        assert.ok(longestTextContent <= 65536);
+    });
+
+    it('reads a large loaded JSON value into the inspector one page at a time', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { backendApi } = await import(apiModulePath);
+        const originalApi = {
+            openCellReadSession: backendApi.openCellReadSession,
+            readCellChunk: backendApi.readCellChunk,
+            closeCellReadSession: backendApi.closeCellReadSession
+        };
+        const originalStringify = JSON.stringify;
+        // Nested arrays of ones, many pages long when indented.
+        const depth = 61;
+        const text = '['.repeat(depth) + Array(150000).fill('1').join(',') + ']'.repeat(depth);
+        const bytes = new TextEncoder().encode(text);
+        const indented = originalStringify(JSON.parse(text), null, 2);
+        backendApi.openCellReadSession = async () => ({
+            sessionId: 'json',
+            metadata: { storageClass: 'text', byteLength: bytes.byteLength, textEncoding: 'utf-8' },
+            expiresAt: Date.now() + 30_000
+        });
+        backendApi.readCellChunk = async (_sessionId: string, offset: number, maxBytes: number) => {
+            const chunk = bytes.slice(offset, offset + maxBytes);
+            return { byteOffset: offset, bytes: chunk, done: offset + chunk.byteLength >= bytes.byteLength };
+        };
+        backendApi.closeCellReadSession = async () => {};
+        (globalThis as any).document = { createElement: previewElement, getElementById: () => null };
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        Object.assign(inspector, {
+            currentTable: 'items',
+            currentRowId: 1,
+            currentColName: 'body',
+            currentOversizedMetadata: { storageClass: 'text', byteLength: bytes.byteLength }
+        });
+        const indents: unknown[] = [];
+        JSON.stringify = ((value: unknown, replacer?: any, space?: string | number) => {
+            if (space !== undefined) indents.push(space);
+            return originalStringify(value, replacer, space);
+        }) as typeof JSON.stringify;
+        longestTextContent = 0;
+        try {
+            assert.strictEqual(await inspector.loadMoreOversizedContent(bytes.byteLength), true);
+        } finally {
+            JSON.stringify = originalStringify;
+            Object.assign(backendApi, originalApi);
+        }
+        assert.ok(indented.length > 250 * 65536);
+        assert.deepStrictEqual(indents, []);
+        assert.ok(longestTextContent <= 65536, `at most one page in the preview, not ${longestTextContent}`);
+        assert.strictEqual(inspector.currentType.type, 'json');
+        assert.match(inspector.infoContainer.textContent, /Full value/);
+
+        const pageCount = (element: PreviewElement) => Number(previewDescendants(element)
+            .find(child => child.tagName === 'SPAN' && /^of \d+$/.test(child.textContent))!.textContent.slice(3));
+        const preview = previewContainer.children.at(-1);
+        const pages = pageCount(preview);
+        assert.ok(pages > 250);
+        // The same pages as the indented text shown as text.
+        inspector.renderPreview(bytes, { type: 'text' }, { text: indented });
+        const expected = previewContainer.children.at(-1);
+        assert.strictEqual(pageCount(expected), pages);
+        for (const number of [0, 1, Math.floor(pages / 2), pages - 1]) {
+            assert.ok(showPreviewPage(preview, number) === showPreviewPage(expected, number), `page ${number + 1}`);
+        }
+    });
+
+    it('keeps ordinary loaded JSON in the inspector as it was shown', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { backendApi } = await import(apiModulePath);
+        const originalApi = {
+            openCellReadSession: backendApi.openCellReadSession,
+            readCellChunk: backendApi.readCellChunk,
+            closeCellReadSession: backendApi.closeCellReadSession
+        };
+        const text = JSON.stringify(Array.from({ length: 8000 }, (_, id) => ({
+            id, name: `user${id}`, email: `user${id}@example.com`, nested: { tags: ['a', 'b'], score: id / 7 }
+        })));
+        const bytes = new TextEncoder().encode(text);
+        backendApi.openCellReadSession = async () => ({
+            sessionId: 'json',
+            metadata: { storageClass: 'text', byteLength: bytes.byteLength, textEncoding: 'utf-8' },
+            expiresAt: Date.now() + 30_000
+        });
+        backendApi.readCellChunk = async (_sessionId: string, offset: number, maxBytes: number) => {
+            const chunk = bytes.slice(offset, offset + maxBytes);
+            return { byteOffset: offset, bytes: chunk, done: offset + chunk.byteLength >= bytes.byteLength };
+        };
+        backendApi.closeCellReadSession = async () => {};
+        (globalThis as any).document = { createElement: previewElement, getElementById: () => null };
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        Object.assign(inspector, {
+            currentTable: 'items',
+            currentRowId: 1,
+            currentColName: 'body',
+            currentOversizedMetadata: { storageClass: 'text', byteLength: bytes.byteLength }
+        });
+        try {
+            assert.strictEqual(await inspector.loadMoreOversizedContent(bytes.byteLength), true);
+            const shown = previewPages(previewContainer.children.at(-1));
+            inspector.renderPreview(bytes, { type: 'text' }, { text: JSON.stringify(JSON.parse(text), null, 2) });
+            const indented = previewPages(previewContainer.children.at(-1));
+            assert.ok(shown.length > 10);
+            assert.deepStrictEqual(shown, indented);
+        } finally {
+            Object.assign(backendApi, originalApi);
+        }
     });
 
     it('decodes database-encoded TEXT prefixes without corrupting split characters', async () => {

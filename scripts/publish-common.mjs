@@ -141,7 +141,7 @@ export function selectReleaseAssets(release, requestedVersion, extensionName) {
   const foreign = vsixAssets.map((asset) => asset.name).filter((name) => !expectedNames.has(name));
   if (missing.length > 0 || foreign.length > 0 || vsixAssets.length !== expected.length) {
     throw new Error(
-      `Release ${release.tagName} must contain exactly the six expected VSIX assets` +
+      `Release ${release.tagName} must contain exactly the ${expected.length} expected VSIX assets` +
       `${missing.length ? `; missing: ${missing.join(', ')}` : ''}` +
       `${foreign.length ? `; foreign: ${foreign.join(', ')}` : ''}`
     );

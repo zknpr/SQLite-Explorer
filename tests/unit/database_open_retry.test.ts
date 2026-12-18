@@ -79,8 +79,9 @@ describe('configured-size WASM refusal custom-document recovery', () => {
     Object.defineProperty(mockVscode.window, 'onDidChangeActiveColorTheme', { value: () => ({ dispose() {} }), configurable: true });
     Object.defineProperty(mockVscode.workspace, 'onDidChangeConfiguration', { value: () => ({ dispose() {} }), configurable: true });
     mock.method(vscode.workspace, 'getConfiguration', () => ({
-      get: (key: string, fallback: unknown) => key === 'maxFileSize' ? maximumMb : fallback
-    }) as vscode.WorkspaceConfiguration);
+      get: (key: string, fallback: unknown) => key === 'maxFileSize' ? maximumMb : fallback,
+      inspect: () => undefined
+    }) as unknown as vscode.WorkspaceConfiguration);
     const originalFileUri = vscode.Uri.file;
     mock.method(vscode.Uri, 'file', (filePath: string) => ({
       ...originalFileUri(filePath),

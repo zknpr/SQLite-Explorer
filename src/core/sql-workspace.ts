@@ -2,7 +2,7 @@ import type { CellValue, QueryResultSet } from './types';
 import { normalizeViewSelectSql } from './view-utils';
 import { buildCellContainmentQuery, decodeCellContainment } from './cell-containment';
 import { buildExactNumericTextQuery, normalizeIntegerRowsForTransport, type ExactNumericTextQuery } from './integer-utils';
-import { createCsvTextInspection, inspectCsvTextChunk } from './export-encoding';
+import { createCsvTextInspection, encodeCsvFirstRecord, inspectCsvTextChunk } from './export-encoding';
 
 export const SQL_RESULT_ROWS = 1000;
 export const SQL_RESULT_BYTES = 4 * 1024 * 1024;
@@ -50,7 +50,8 @@ export function prepareReadQuery(input: string, params?: readonly CellValue[]) {
             }
             if (!closed) throw new Error('Unterminated SQL quote.');
         } else if (body.slice(i, i + 2) === '--') {
-            while (i < body.length && body[i] !== '\n' && body[i] !== '\r') i++;
+            // SQLite ends a line comment only at LF.
+            while (i < body.length && body[i] !== '\n') i++;
         } else if (body.slice(i, i + 2) === '/*') {
             const end = body.indexOf('*/', i + 2);
             if (end < 0) throw new Error('Unterminated SQL comment.');
@@ -179,8 +180,11 @@ export function decodeReadTransport(
     };
 }
 
-/** CSV stays positional and text-only; exact numbers and clipped-cell notices survive export. */
-export function resultCsv(result: QueryResultSet): string {
+/**
+ * CSV stays positional and text-only; exact numbers and clipped-cell notices survive export.
+ * `file` for the exported file, whose first record goes through encodeCsvFirstRecord.
+ */
+export function resultCsv(result: QueryResultSet, file = false): string {
     const quote = (value: string) => '"' + value.replace(/"/g, '""') + '"';
     const quoteText = (value: string) => {
         const inspection = createCsvTextInspection();
@@ -195,5 +199,6 @@ export function resultCsv(result: QueryResultSet): string {
         return typeof cell === 'string' && result.exactIntegerTexts?.[r]?.[c] === undefined
             ? quoteText(text) : quote(text);
     }).join(','));
-    return [result.headers.map(quoteText).join(','), ...rows].join('\r\n');
+    const header = result.headers.map(quoteText);
+    return [file ? encodeCsvFirstRecord(header) : header.join(','), ...rows].join('\r\n');
 }

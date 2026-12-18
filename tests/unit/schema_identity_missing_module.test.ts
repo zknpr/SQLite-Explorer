@@ -114,7 +114,16 @@ const noNative = () => bundledNativeBinary() ? false : `no bundled txiki worker 
 async function compareQueries(ops: DatabaseOperations, label: string, expectKinds: boolean) {
     const previous = await rows(ops, PREVIOUS_IDENTITY_SQL);
     const current = await rows(ops, TABLE_IDENTITY_METADATA_SQL);
-    assert.deepEqual(current, previous, label);
+    assert.deepEqual(current.map(row => row.slice(0, 8)), previous, label);
+    // The ninth column names the virtual table of each table SQLite lists as a shadow table.
+    for (const row of current) {
+        const name = String(row[0]);
+        const owner = row[1] !== 'shadow' ? null
+            : name.startsWith('search_') ? 'search'
+                : name.startsWith('boxes_') ? 'boxes'
+                    : `no virtual table in the corpus for ${name}`;
+        assert.equal(row[8], owner, `${label}: ${name}`);
+    }
     if (!expectKinds) return;
     const kinds = new Set(current.map(row => `${String(row[1])}/${String(row[2])}`));
     for (const kind of ['table/0', 'table/1', 'view/0', 'virtual/0', 'shadow/0', 'shadow/1']) {

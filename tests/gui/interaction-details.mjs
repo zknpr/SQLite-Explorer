@@ -114,8 +114,14 @@ const saveDatabase = async () => {
 const fileDialog = async file => {
   const dialog = page.locator('.quick-input-widget').filter({ has: page.getByRole('button', { name: 'OK', exact: true }) });
   await dialog.waitFor(); const input = dialog.locator('input');
+  // The dialog shows its folder first and, once it has listed that folder,
+  // writes its own file name over whatever the box holds then: a path filled
+  // in before the listing would be replaced by that name.
+  await dialog.locator('.monaco-list-row').first().waitFor();
   await waitForValue(async () => path.isAbsolute(await input.inputValue()), true, 'initialized file dialog');
-  await input.click(); await input.fill(file); await input.press('Enter');
+  await input.click(); await input.fill(file);
+  await waitForValue(() => input.inputValue(), file, 'file dialog path');
+  await input.press('Enter');
   await dialog.waitFor({ state: 'hidden' });
 };
 const closeInspector = () => frame.locator('#blob-inspector-modal .modal-close').click();
@@ -200,7 +206,10 @@ try {
   await run('J06', 'textarea Tab indents and Escape then Tab moves focus without cancelling', async () => {
     await primary('interaction_values'); await inspect(2, 2);
     const textarea = frame.locator('#cellPreviewTextarea'); await textarea.click();
-    await page.keyboard.press(`${modifier}+A`); await page.keyboard.press('Tab');
+    // Ctrl+A in a webview also reaches VS Code, which selects all in the page once
+    // more a few milliseconds later; when that lands after focus has left the text
+    // box, it puts focus back there. The text is selected from the page instead.
+    await textarea.selectText(); await page.keyboard.press('Tab');
     assert.equal(await textarea.inputValue(), '    alpha\n    beta'); assert.equal(await focused(textarea), true);
     await page.keyboard.press('Shift+Tab'); assert.equal(await textarea.inputValue(), 'alpha\nbeta');
     await page.keyboard.press('Tab'); assert.equal(await textarea.inputValue(), '    alpha\n    beta');

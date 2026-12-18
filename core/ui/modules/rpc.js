@@ -126,6 +126,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
             state.selectedTableIdentity = null;
             // Show empty state
             document.getElementById('tableNameLabel').textContent = 'No table selected';
+            document.getElementById('tableNameLabel').title = '';
             document.getElementById('gridContainer').innerHTML = `
                 <div class="empty-view">
                     <span class="empty-icon codicon codicon-database"></span>

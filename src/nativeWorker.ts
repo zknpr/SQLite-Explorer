@@ -1,4 +1,5 @@
 import { prepareReadQuery, buildReadTransport, decodeReadTransport, queryPlanRequest, decodeQueryPlan, SQL_MAX_COLUMNS } from './core/sql-workspace';
+import { openJournalName } from './core/journal-name';
 /**
  * Native SQLite Worker Manager
  *
@@ -16,7 +17,10 @@ import * as os from 'node:os';
 import { spawn, ChildProcess } from 'child_process';
 import * as v8 from 'node:v8';
 import { encodeNativeRequest } from './nativeRequestFormat';
+import { liftedEditLimit } from './core/edit-limit';
 import { canPersistLocalDatabase } from './fileWritability';
+import { buildSpawnEnv, nativeBinaryPathFor, nativeOpenedFileIs } from './nativeRuntime';
+import { sayReplaced } from './runtimeWriteLock';
 
 import { uiKindToString } from './helpers';
 
@@ -54,10 +58,13 @@ import type {
   CellReadTarget,
   OversizedCellMetadata,
   DatabaseWriteResult,
+  SaveDestination,
   ColumnDropTableState,
   StoredCellState
 } from './core/types';
-import { writeDatabaseSnapshotAtomically } from './atomicDatabaseWrite';
+import { writeDatabaseSnapshotAtomically, type EngineOutput } from './atomicDatabaseWrite';
+import { assertJournalRecoverable, assertSidecarsUsable, JOURNAL_RECOVERY_REFUSED } from './pagedWritableSave';
+import { accountHasOwnGroup, assertFolderKept, holdFolder, isFolderRefusal, othersCanRenameIn, privateGroupsForRuntime, type HeldFolder } from './folderAccess';
 import {
   assertUsableSqlIdentifier,
   escapeIdentifier,
@@ -99,8 +106,11 @@ import {
   buildStoredCellWrite,
   CellHistoryConflictError,
   LegacyCellHistoryError,
+  isSmallestInt64Real,
   parseStoredCellState,
-  storedCellStatesEqual
+  storedCellHoldsWrite,
+  storedCellStatesEqual,
+  storedIntegerOfRecordedReal
 } from './core/cell-history';
 import {
   buildRealZeroCheck,
@@ -113,6 +123,9 @@ import {
   rowHistoryStates
 } from './core/row-history';
 import {
+  assertDeleteChangedOnlyItsRows,
+  assertUpdateChangedOnlyItsRows,
+  type UpdateProgramEffects,
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
   assertNoUntrackedMutationPrograms,
@@ -125,11 +138,15 @@ import {
   buildRecordIdentityPredicate,
   buildUpdateTriggerProbeSql,
   buildTableIdentityMap,
+  shadowTablesOf,
+  addFts3ShadowReasons,
+  FTS3_MODULES,
   classifyTableIdentity,
   encodePrimaryKeyRecordId,
   isPrimaryKeyRecordId,
   MAIN_TABLE_ROOT_PAGE_SQL,
   parseMainTableRootPage,
+  parseTotalChanges,
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
   TABLE_IDENTITY_METADATA_SQL,
@@ -195,6 +212,8 @@ import {
   buildCreateViewTriggerSql,
   buildCreateViewSql,
   extractViewColumnListSql,
+  viewColumnListToKeep,
+  VIEW_COLUMN_NAMES_SQL,
   extractViewSelectSql,
   escapeMainViewIdentifier,
   explainIncludesTriggerProgram,
@@ -212,6 +231,14 @@ import {
   type SchemaDependencySnapshot
 } from './core/schema-dependency';
 import { findTablesWithMissingModules } from './core/virtual-table-modules';
+import {
+  assertWebviewTransportPayload,
+  MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+  MAX_WEBVIEW_BINARY_VALUE_BYTES,
+  WEBVIEW_TRANSPORT_SURFACES,
+  WebviewPayloadLimitError,
+  type WebviewPayloadLimitKind
+} from './core/webview-transport';
 import { crypto } from './platform/cryptoShim';
 import { DEFAULT_QUERY_TIMEOUT_MS } from './config';
 import {
@@ -235,6 +262,12 @@ import {
 import {
   assertNoNewColumnDropForeignKeyViolations,
   assertColumnDropTableStateCurrent,
+  assertColumnDropTableTextExact,
+  columnDropStatisticsRestore,
+  STATISTICS_TABLE_SQL,
+  columnDropKeepsStoredText,
+  columnDropStoredTextRestore,
+  COLUMN_DROP_STORED_TEXT_BLOCK_SQL,
   assertTableSchemaStateCurrent,
   buildColumnDropRestorePlan,
   captureColumnDropForeignKeyBaseline,
@@ -242,9 +275,11 @@ import {
   COLUMN_DROP_FOREIGN_KEY_VIOLATION_BYTES_LIMIT,
   COLUMN_DROP_FOREIGN_KEY_VIOLATION_LIMIT,
   COLUMN_DROP_TABLE_STATE_SQL,
+  COLUMN_DROP_TABLE_TEXT_SQL,
   columnDropValueStates,
   executeSchemaPreservingColumnDrop,
-  mapColumnDropTableState
+  mapColumnDropTableState,
+  restoredColumnTypeSql
 } from './core/column-drop';
 
 // ============================================================================
@@ -285,38 +320,6 @@ function mergeExactIntegerTextMaps(
   return merged;
 }
 
-/**
- * Build a minimal env block for the txiki-js child process.
- *
- * Goals:
- *   1. Drop secrets that may be present in the parent's env (AWS_*, GH_TOKEN,
- *      shell history paths, etc.) — the txiki-js worker has no need for them.
- *   2. Keep the variables the OS itself needs to spawn and run the binary,
- *      otherwise the worker fails to start in production environments.
- *
- * Windows: SystemRoot is required for kernel/DLL resolution; TEMP/TMP for
- * tmpfile() and any temporary export paths; PATH for any spawned subprocess
- * the runtime might invoke. Stripping SystemRoot is a documented cause of
- * "DLL initialization failed" on win32 child processes.
- *
- * POSIX: HOME for any tilde expansion the runtime does internally; TMPDIR
- * for tmpfile()/VACUUM INTO export paths (e.g., /tmp on Linux/macOS by
- * default — not present on minimal containers); TZ + LANG/LC_ALL for ICU
- * collation when the worker runs SQLite collations sensitive to locale.
- */
-function buildSpawnEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  const allowList = process.platform === 'win32'
-    ? ['SystemRoot', 'TEMP', 'TMP', 'PATH', 'PATHEXT']
-    : ['HOME', 'TMPDIR', 'TZ', 'LANG', 'LC_ALL', 'LC_CTYPE'];
-
-  for (const key of allowList) {
-    const value = process.env[key];
-    if (value !== undefined) env[key] = value;
-  }
-  return env;
-}
-
 // ============================================================================
 // Constants
 // ============================================================================
@@ -329,6 +332,110 @@ const HEADER_SIZE = 4;
 // extension host starts retaining chunks toward that allocation.
 const MAX_NATIVE_WORKER_RESPONSE_BYTES = 64 * 1024 * 1024;
 
+/** What a view preview's read answers past the response limits (readPreviewWithinBudget in natives/native-worker.js). */
+interface NativePreviewRefusal {
+  refused: { kind: WebviewPayloadLimitKind; actualBytes: number; limitBytes: number };
+  values?: unknown[][];
+  rowCount?: number;
+  exactIntegerTexts?: NativeQueryResult['exactIntegerTexts'];
+}
+
+/** The terms of `items` in groups of 100, so no expression or call grows past SQLite's limits. */
+function inGroups(items: string[], join: (group: string[]) => string): string {
+  const groups: string[] = [];
+  for (let start = 0; start < items.length; start += 100) groups.push(join(items.slice(start, start + 100)));
+  return groups.length === 1 ? groups[0] : join(groups);
+}
+
+/**
+ * The statements a native view preview reads (readPreviewWithinBudget in
+ * natives/native-worker.js), over the preview's source evaluated as in
+ * buildExactNumericTextQuery.
+ *
+ * `values` gives the preview's values, the stored size of each value of the
+ * row as one more value where the row has room for it (`withList`: TEXT
+ * positive, BLOB negative, anything else 0), and the REAL text where
+ * buildExactNumericTextQuery gives it. It leaves out (as NULL) what no
+ * response carries: a BLOB past the binary value limit, a TEXT past the
+ * aggregate limit. It stops with "integer overflow" at a row whose values
+ * take more than twice the aggregate limit, and once the rows up to one take
+ * more than that (a running sum over the rows read, which keeps no row it has
+ * passed); in a UTF-16 database, whose TEXT is stored at up to twice its UTF-8
+ * size, the TEXT limits are twice as large. So the worker never holds much
+ * more than one response of values, and an ordinary preview evaluates its
+ * source once. `sizes` lists the sizes alone.
+ */
+export function buildNativePreviewQuery(sourceSql: string, columnCount: number, wide: boolean): {
+  sizes: { sql: string; column: string };
+  values: { sql: string; transportColumns: string[]; valueColumnCount?: number };
+  withList: boolean;
+} {
+  const ratio = wide ? 2 : 1;
+  const most = 2 * ratio * MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES;
+  const source = Array.from({ length: columnCount }, (_, index) => escapeIdentifier(`__sqlite_explorer_preview_${index}`));
+  const withRealText = columnCount * 2 <= SQLITE_MAX_RESULT_COLUMNS;
+  const withList = withRealText
+    ? (columnCount + 1) * 2 <= SQLITE_MAX_RESULT_COLUMNS
+    : columnCount + 1 <= SQLITE_MAX_RESULT_COLUMNS;
+  const width = columnCount + (withList ? 1 : 0);
+  const values = Array.from({ length: width }, (_, index) => `__sqlite_explorer_preview_value_${index}`);
+  const texts = Array.from({ length: width }, (_, index) => `__sqlite_explorer_preview_text_${index}`);
+  const sizeColumn = '__sqlite_explorer_preview_sizes';
+  const stop = 'abs(-9223372036854775807 - 1)';
+  const list = inGroups(
+    source.map(column =>
+      `CASE typeof(${column}) WHEN 'text' THEN octet_length(${column}) WHEN 'blob' THEN -octet_length(${column}) ELSE 0 END`),
+    group => `concat_ws(',', ${group.join(', ')})`
+  );
+  const rowBytes = inGroups(
+    source.map(column => `CASE WHEN typeof(${column}) IN ('text', 'blob') THEN octet_length(${column}) ELSE 0 END`),
+    group => `(${group.join(' + ')})`
+  );
+  const kept = (column: string) =>
+    `CASE WHEN typeof(${column}) = 'blob' AND octet_length(${column}) > ${MAX_WEBVIEW_BINARY_VALUE_BYTES} THEN NULL ` +
+    `WHEN typeof(${column}) = 'text' AND octet_length(${column}) > ${ratio * MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES} THEN NULL ` +
+    `ELSE ${column} END`;
+  const projected = source.map((column, index) => (index === 0
+    ? `CASE WHEN sum(${rowBytes}) OVER (ROWS UNBOUNDED PRECEDING) > ${most} THEN ${stop} ELSE ${kept(column)} END`
+    : kept(column)) + ` AS ${escapeIdentifier(values[index])}`);
+  if (withList) projected.push(`${list} AS ${escapeIdentifier(values[columnCount])}`);
+  if (withRealText) {
+    projected.push(...texts.map((text, index) => (index < columnCount
+      ? `CASE WHEN typeof(${source[index]}) = 'real' THEN CAST(${source[index]} AS TEXT) END`
+      : 'NULL') + ` AS ${escapeIdentifier(text)}`));
+  }
+  const from =
+    `WITH "__sqlite_explorer_preview_source" (${source.join(', ')}) AS (\n` +
+    `SELECT * FROM (\n${sourceSql}\n) LIMIT -1 OFFSET 0\n)`;
+  return {
+    sizes: {
+      sql: `${from}\nSELECT ${list} AS ${escapeIdentifier(sizeColumn)} FROM "__sqlite_explorer_preview_source"`,
+      column: sizeColumn
+    },
+    values: {
+      sql:
+        `${from},\n"__sqlite_explorer_preview_bounded" AS (\nSELECT * FROM "__sqlite_explorer_preview_source" ` +
+        `WHERE CASE WHEN ${rowBytes} > ${most} THEN ${stop} ELSE 1 END\n)\n` +
+        `SELECT ${projected.join(', ')} FROM "__sqlite_explorer_preview_bounded"`,
+      transportColumns: withRealText ? [...values, ...texts] : values,
+      ...(withRealText ? { valueColumnCount: width } : {})
+    },
+    withList
+  };
+}
+
+/** Whether `data` alone passes the host's response limits, as the WebAssembly engine asks it. */
+function passesResponseLimit(data: object): boolean {
+  try {
+    assertWebviewTransportPayload(data, { surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse });
+    return false;
+  } catch (error) {
+    if (error instanceof WebviewPayloadLimitError) return true;
+    throw error;
+  }
+}
+
+
 /** Timeout for native worker initialization (ms) */
 const INIT_TIMEOUT = 10000;
 /**
@@ -337,6 +444,40 @@ const INIT_TIMEOUT = 10000;
  * still inside a statement cannot see the end of its input.
  */
 const WORKER_EXIT_GRACE_MS = 2000;
+/** How long stopUntilGone waits for a worker's process after SIGKILL before it goes on. */
+const WORKER_KILL_WAIT_MS = 1000;
+
+/**
+ * The -wal that the open of a worker stopped through `Symbol.asyncDispose`
+ * made, by its path, as `dev:ino`. The next open of that database takes a
+ * -wal that is still that file as one it made itself.
+ */
+const walsOfStoppedOpens = new Map<string, string>();
+
+/** The `dev:ino` of a -wal, or undefined where it cannot be read. */
+function walIdentity(walPath: string): string | undefined {
+  try {
+    const found = fs.statSync(walPath, { bigint: true });
+    return `${found.dev}:${found.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The worker's refusal of a file beside the database (a reply marked
+ * `sidecar`), in the words the host's own check gives it
+ * (`JOURNAL_RECOVERY_REFUSED`): without the tag the worker puts before every
+ * error, which names the request (`[open] `). That tag stays in every other
+ * error, and in this one's `workerText`, which the output channel gives.
+ */
+function besideRefusal(text: string, method: string): Error {
+  const tag = `[${method}] `;
+  return Object.assign(new Error(text.startsWith(tag) ? text.slice(tag.length) : text), {
+    code: JOURNAL_RECOVERY_REFUSED,
+    workerText: text
+  });
+}
 
 /** Characters of a worker's stderr that a failed start quotes. */
 const STARTUP_STDERR_CHARS = 2000;
@@ -390,6 +531,7 @@ function isGeneratedExportSpoolStatement(sql: string): boolean {
 
 /** Let a bounded worker query report its own precise timeout before RPC expires. */
 const BOUNDED_QUERY_TRANSPORT_MARGIN_MS = 2000;
+type NativeRequest = <T = unknown>(method: string, args: unknown[]) => Promise<T>;
 
 // Row-history work sends many generated statements per queryHistoryBatch
 // request. Groups are bounded in request bytes (SQL plus parameters) and items.
@@ -399,6 +541,11 @@ const BOUNDED_QUERY_TRANSPORT_MARGIN_MS = 2000;
 const NATIVE_HISTORY_BATCH_BYTES = 8 * 1024 * 1024;
 const NATIVE_HISTORY_BATCH_ITEMS = 512;
 const NATIVE_HISTORY_REQUEST_BUDGET_MS = 1000;
+// Statements a column restore sends in one request. Between requests the host
+// checks the restore's deadline; within one, the worker's deadline is checked
+// as each statement's steps add up, so a request of statements that each take
+// few steps is bounded by this count.
+const NATIVE_RESTORE_STATEMENTS_PER_REQUEST = 64;
 const NATIVE_HISTORY_RESPONSE_BUDGET_BYTES = 8 * 1024 * 1024;
 /** Distinct texts one queryHistoryBatch call sends once; the worker caches 32 statements. */
 const NATIVE_HISTORY_SHARED_TEXTS = 32;
@@ -516,28 +663,8 @@ function buildNativeInsert(
  * @returns Path to native binary or null if unsupported
  */
 export async function getNativeBinaryPath(extensionPath: string): Promise<string | null> {
-  const platform = process.platform;
-  const arch = process.arch;
-
-  let platformDir: string;
-
-  // Map Node.js platform/arch to txiki-js binary directories
-  switch (platform) {
-    case 'linux':
-      platformDir = arch === 'arm64' ? 'aarch64-linux-gnu' : 'x86_64-linux-gnu';
-      break;
-    case 'darwin':
-      platformDir = arch === 'arm64' ? 'aarch64-macos' : 'x86_64-macos';
-      break;
-    case 'win32':
-      platformDir = 'x86_64-windows';
-      break;
-    default:
-      return null;
-  }
-
-  const binaryName = platform === 'win32' ? 'tjs.exe' : 'tjs';
-  const binaryPath = path.join(extensionPath, 'natives', platformDir, binaryName);
+  const binaryPath = nativeBinaryPathFor(extensionPath);
+  if (binaryPath === null) return null;
 
   // Verify binary exists
   try {
@@ -552,18 +679,35 @@ interface NativeFileIdentity {
   canonicalPath: string;
   dev: bigint;
   ino: bigint;
+  /**
+   * The path with its links followed one name at a time (`fs.realpathSync`),
+   * read where an identity is admitted: macOS realpath(3) can name a file
+   * that has names in several folders by any of them, which this does not.
+   */
+  walkedPath?: string;
 }
 
-async function readNativeFileIdentity(filePath: string): Promise<NativeFileIdentity> {
+async function readNativeFileIdentity(filePath: string, admitted = false): Promise<NativeFileIdentity> {
   const canonicalPath = await fs.promises.realpath(filePath);
   const stats = await fs.promises.stat(canonicalPath, { bigint: true });
   if (!stats.isFile()) throw new Error('The native database path is no longer a regular file');
-  return { canonicalPath, dev: stats.dev, ino: stats.ino };
+  return { canonicalPath, dev: stats.dev, ino: stats.ino, ...(admitted ? { walkedPath: fs.realpathSync(filePath) } : {}) };
 }
 
-function sameNativeFileIdentity(left: NativeFileIdentity, right: NativeFileIdentity): boolean {
+/**
+ * Whether filePath, read as `right`, still leads to the file admitted as
+ * `left`: the same device and file number, and the same resolved path. Where
+ * the system named another of the file's names, the path followed one name at
+ * a time must be the one admitted and lead to that file.
+ */
+function sameNativeFileIdentity(left: NativeFileIdentity, right: NativeFileIdentity, filePath: string): boolean {
   // Size and timestamps change during ordinary SQLite DML and checkpoints.
-  return left.canonicalPath === right.canonicalPath && left.dev === right.dev && left.ino === right.ino;
+  if (left.dev !== right.dev || left.ino !== right.ino) return false;
+  if (left.canonicalPath === right.canonicalPath) return true;
+  if (left.walkedPath === undefined) return false;
+  const walkedPath = fs.realpathSync(filePath);
+  const stats = fs.statSync(walkedPath, { bigint: true });
+  return walkedPath === left.walkedPath && stats.dev === left.dev && stats.ino === left.ino;
 }
 
 /** Most of a main database file that the native worker reads through a memory map. */
@@ -580,6 +724,61 @@ const LINUX_LOCAL_FILESYSTEM_TYPES = new Set<bigint>([
   0x01021994n, // tmpfs
   0x794C7630n, // overlayfs
 ]);
+
+/**
+ * The identity of the folder `file` is in, as the native worker reads the
+ * folder it holds: "device:inode" from the numbers its runtime gives, which
+ * are doubles. Undefined on Windows, where the worker keeps the path.
+ */
+function nativeFolderIdentity(file: string): string | undefined {
+  if (process.platform === 'win32') return undefined;
+  const stats = fs.statSync(path.dirname(file), { bigint: true });
+  return `${Number(stats.dev)}:${Number(stats.ino)}`;
+}
+
+/**
+ * The native worker's side of a save's copy made through its directory's
+ * descriptor (makeOutput and releaseOutput in natives/native-worker.js).
+ * Device, number and owner cross as decimal text, never as a JS number, and
+ * come back as this process's bigint stat gives them.
+ */
+function nativeEngineOutput(worker: NativeWorkerProcess, shared: boolean): EngineOutput {
+  return {
+    shared,
+    async make(directory, made, name, mode, inShared) {
+      const answer = await worker.call<{ file?: unknown; changed?: unknown; unavailable?: unknown } | undefined>(
+        'makeOutput',
+        [directory, { dev: String(BigInt.asUintN(64, made.dev)), ino: String(BigInt.asUintN(64, made.ino)), uid: String(BigInt.asUintN(64, made.uid)) }, name, mode,
+          ...(inShared ? [true] : [])]
+      );
+      if (answer?.changed === true) return 'changed';
+      const file = typeof answer?.file === 'string' ? /^(\d{1,20}):(\d{1,20})$/.exec(answer.file) : null;
+      if (file === null) throw new Error(`The native engine could not make the save's copy: ${String(answer?.unavailable ?? 'it gave no answer')}`);
+      return { dev: BigInt.asIntN(64, BigInt(file[1])), ino: BigInt.asIntN(64, BigInt(file[2])) };
+    },
+    async release(file) {
+      await worker.call('releaseOutput', [file]);
+    }
+  };
+}
+
+/** `nativeFolderIdentity`'s form of a folder recorded as `dev:ino` from a bigint stat. */
+function asNativeFolder(recorded: string): string {
+  return recorded.split(':').map(part => String(Number(part))).join(':');
+}
+
+/** `dev:ino` of the folder at `folderPath`, or undefined where there is none. */
+function lookUpFolder(folderPath: string): string | undefined {
+  try {
+    const { dev, ino } = fs.statSync(folderPath, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What a follow-up open says when the folder it follows is no longer the one at the path it was given. */
+const FOLDER_MOVED_DURING_OPEN = "The database's folder moved again while it was being opened; try again.";
 
 /**
  * How much of a native main database to read through a memory map.
@@ -624,6 +823,9 @@ const UNREAD_REQUEST_ID = -1;
 
 /** How many requests held a value `encodeNativeRequest` does not write, and went out as V8 writes them. */
 export const nativeRequestsWrittenByV8 = { count: 0 };
+
+/** Set only by the desktop integration API (setDesktopTestEditLimitMs): the limit of an edit statement. */
+export const nativeEditLimitForTests: { limitMs: number | undefined } = { limitMs: undefined };
 
 /**
  * V8's own bytes, for a request with a value the extension's writer leaves
@@ -674,8 +876,11 @@ function writeMessage(stream: NodeJS.WritableStream, msg: unknown): void {
  */
 export class NativeWorkerProcess {
   private process: ChildProcess | null = null;
+  /** The process stop() last killed, which stopUntilGone waits for too. */
+  private killedProcess: ChildProcess | null = null;
   private messageId = 0;
   private pendingRequests = new Map<number, {
+    method: string;
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
     timeout: NodeJS.Timeout;
@@ -688,6 +893,24 @@ export class NativeWorkerProcess {
   private expectedLength = -1;
   /** Fails a start() still waiting for ready; retire() calls it with its reason. */
   private rejectStart: ((reason: Error) => void) | null = null;
+  #writeTimeoutMs = QUERY_TIMEOUT;
+  /**
+   * call()'s deadline for writes and the reads inside them: max(30 s,
+   * queryTimeout), or a day for the calls of an edit the user runs again
+   * without the limit (edit-limit.ts).
+   */
+  get writeTimeoutMs(): number {
+    return liftedEditLimit()?.timeoutMs ?? this.#writeTimeoutMs;
+  }
+  set writeTimeoutMs(timeoutMs: number) {
+    this.#writeTimeoutMs = timeoutMs;
+  }
+  /** Told the whole name of a file SQLite made beside the database without the database's access list. */
+  onListMissed?: (name: string) => void;
+  /** Told the whole name of a file SQLite made beside the database without the database's group, or with what its folder hands down, a tab, and what it has instead. */
+  onRightsMissed?: (text: string) => void;
+  /** The output channel's line for each file beside the database the runtime library replaced (`replacedBesideLine`). */
+  onReplaced?: (message: string) => void;
 
   constructor(
     private readonly binaryPath: string,
@@ -878,11 +1101,45 @@ export class NativeWorkerProcess {
   }
 
   /**
+   * Stop the worker and resolve once its process has ended, which is when the
+   * operating system has released its file locks: SIGTERM first, SIGKILL
+   * where the process has not ended WORKER_EXIT_GRACE_MS later, and resolve
+   * WORKER_KILL_WAIT_MS after that whether or not it has ended. Never rejects.
+   * A process an earlier stop() killed is waited for the same way.
+   */
+  stopUntilGone(): Promise<void> {
+    const child = this.process ?? this.killedProcess;
+    this.stop();
+    if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise(resolve => {
+      let afterKill: ReturnType<typeof setTimeout> | undefined;
+      const grace = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ended meanwhile: its 'exit' resolves.
+        }
+        afterKill = setTimeout(resolve, WORKER_KILL_WAIT_MS);
+        afterKill.unref();
+      }, WORKER_EXIT_GRACE_MS);
+      grace.unref();
+      child.once('exit', () => {
+        clearTimeout(grace);
+        clearTimeout(afterKill);
+        resolve();
+      });
+    });
+  }
+
+  /**
    * Send an RPC request to the worker.
    *
    * @param method - Method name to call
    * @param args - Arguments to pass
-   * @param timeoutMs - Host-side transport deadline
+   * @param timeoutMs - Host-side transport deadline. Without one, the call is
+   *   a write: the worker's deadline is writeTimeoutMs and the host waits the
+   *   transport margin longer, so the worker stops the statement and answers
+   *   with its own error; the host stops only a worker that does not answer
    * @param signal - Optional cancellation for preemptible worker calls
    * @param workerTimeoutMs - Statement deadline the worker arms when it starts
    *   the request; a read sets it below timeoutMs so its own error arrives first
@@ -891,10 +1148,16 @@ export class NativeWorkerProcess {
   async call<T>(
     method: string,
     args: unknown[] = [],
-    timeoutMs: number = QUERY_TIMEOUT,
+    timeoutMs?: number,
     signal?: AbortSignal,
-    workerTimeoutMs: number = timeoutMs
+    workerTimeoutMs?: number
   ): Promise<T> {
+    // A request of an edit run without a time limit has none, read or write.
+    const lifted = liftedEditLimit()?.timeoutMs;
+    const workerMs = lifted ?? workerTimeoutMs ?? timeoutMs ?? this.writeTimeoutMs;
+    const transportMs = lifted !== undefined
+      ? lifted + BOUNDED_QUERY_TRANSPORT_MARGIN_MS
+      : timeoutMs ?? this.writeTimeoutMs + BOUNDED_QUERY_TRANSPORT_MARGIN_MS;
     if (!this.process || !this.process.stdin) {
       throw new Error('Native worker not running');
     }
@@ -928,7 +1191,7 @@ export class NativeWorkerProcess {
         const timeoutError = new InvocationTimeoutError(
           method,
           method === 'queryBounded'
-            ? `Query execution timed out after ${timeoutMs}ms`
+            ? `Query execution timed out after ${transportMs}ms`
             : `Request ${method} timed out`
         );
         // A synchronous SQLite call cannot consume another request after the
@@ -936,7 +1199,7 @@ export class NativeWorkerProcess {
         // leave the document permanently queued behind orphaned native work.
         this.stop();
         reject(timeoutError);
-      }, timeoutMs);
+      }, transportMs);
 
       const abortListener = signal && (
         method === 'queryBounded' || method === 'workspaceQuery' || method === 'workspaceQueryPlan'
@@ -959,6 +1222,7 @@ export class NativeWorkerProcess {
         : undefined;
 
       this.pendingRequests.set(id, {
+        method,
         resolve: resolve as (value: unknown) => void,
         reject,
         timeout,
@@ -969,7 +1233,7 @@ export class NativeWorkerProcess {
       if (abortListener) signal!.addEventListener('abort', abortListener, { once: true });
 
       try {
-        writeMessage(this.process!.stdin!, { id, method, args, timeoutMs: workerTimeoutMs });
+        writeMessage(this.process!.stdin!, { id, method, args, timeoutMs: workerMs });
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error(String(cause));
         this.retire(error);
@@ -1059,11 +1323,19 @@ export class NativeWorkerProcess {
       result?: unknown;
       error?: string;
       cancelled?: boolean;
+      sidecar?: boolean;
+      listMissed?: unknown;
+      rightsMissed?: unknown;
+      replaced?: unknown;
     };
 
     if (typedMsg.id === undefined) {
       return;
     }
+    if (typeof typedMsg.listMissed === 'string') this.onListMissed?.(typedMsg.listMissed);
+    if (typeof typedMsg.rightsMissed === 'string' && typedMsg.rightsMissed.includes('\t')) this.onRightsMissed?.(typedMsg.rightsMissed);
+    // Each file beside the database the runtime library replaced is said, every time.
+    sayReplaced(typedMsg.replaced, this.onReplaced);
 
     if (typedMsg.id === UNREAD_REQUEST_ID && typedMsg.error) {
       // The worker could not read a request, so it cannot say which one, and
@@ -1096,7 +1368,11 @@ export class NativeWorkerProcess {
         pending.signal?.reason ?? new DOMException('The operation was aborted', 'AbortError')
       );
     } else if (typedMsg.error) {
-      pending.reject(new Error(typedMsg.error));
+      // A file beside the database that the worker or its runtime library did
+      // not use is refused as the host's own check refuses it.
+      pending.reject(typedMsg.sidecar === true
+        ? besideRefusal(typedMsg.error, pending.method)
+        : new Error(typedMsg.error));
     } else {
       pending.resolve(typedMsg.result);
     }
@@ -1105,7 +1381,10 @@ export class NativeWorkerProcess {
   private retire(reason: Error, killProcess: boolean = true): void {
     const process = this.process;
     this.process = null;
-    if (killProcess && process) process.kill();
+    if (killProcess && process) {
+      this.killedProcess = process;
+      process.kill();
+    }
     this.chunks = [];
     this.chunksTotalLength = 0;
     this.expectedLength = -1;
@@ -1227,12 +1506,14 @@ async function fetchNativePackedPage(
   containmentQuery: CellContainmentQuery
 ): Promise<{ result: NativeQueryResult } | { fallback: string }> {
   const packed = await callRead<{ values?: unknown[][]; tooLarge?: true }>('queryPacked', [
-    buildCellPackWrappedQuery(sourceSql, containmentQuery, true),
+    buildCellPackWrappedQuery(sourceSql, containmentQuery, true, true),
     params,
     nativeGridRowPack.maxBytes
   ]);
   if (packed.tooLarge) return { fallback: `packs to more than ${nativeGridRowPack.maxBytes} bytes` };
   if (!packed.values) throw new Error('Packed page response has no rows');
+  // The statement returns NULL for a chunk longer than its cell window allows.
+  if (packed.values.some(row => row.includes(null))) return { fallback: 'holds a TEXT preview longer than its cell window' };
   const decoder = new CellPackDecoder(containmentQuery);
   const decoded = decodeCellPackRows(packed.values, containmentQuery, decoder);
   // The host decodes non-plain TEXT as sql.js does, not as txiki's binding,
@@ -1256,6 +1537,40 @@ async function fetchNativePackedPage(
       ...(exactIntegerTexts ? { exactIntegerTexts } : {})
     } as NativeQueryResult
   };
+}
+
+/**
+ * Refuse a pipe at the rollback journal path beside `databasePath`: SQLite
+ * opens that journal by name without O_NONBLOCK, so its open would wait there
+ * until the request's deadline. Anything else, including an open refused for
+ * another reason, is left to SQLite.
+ */
+function refuseJournalPipe(databasePath: string): void {
+  const journalPath = `${databasePath}-journal`;
+  // A link, a pipe, a socket or a device under the name is not opened, here or
+  // by SQLite; the open goes on to the WebAssembly engine, which reads the
+  // main file read-only.
+  const refuse = (kind: string): never => {
+    throw new Error(`Cannot open the database: its rollback journal '${journalPath}' is ${kind}${kind.endsWith('under another name') ? '' : ', not a regular file'}`);
+  };
+  // O_NONBLOCK, O_NOFOLLOW: POSIX only. Never the database or its log index
+  // under a second name, nor on Windows a file other than the one looked at
+  // (`openJournalName`).
+  const opened = openJournalName(fs, journalPath, () => fs.openSync(journalPath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0)));
+  if (opened.kind !== undefined) refuse(opened.kind);
+  // A link at the name, which the open did not follow.
+  if ((opened.error as NodeJS.ErrnoException | undefined)?.code === 'ELOOP') refuse('a symbolic link');
+  // Nor is the null device or a link whose text is /dev/null: they are left
+  // to SQLite, which reads them as an empty journal. Nor is a name that cannot be opened.
+  if (opened.fd === undefined) return;
+  const fd = opened.fd;
+  try {
+    if (fs.fstatSync(fd).isFIFO()) {
+      throw new Error(`Cannot open the database: its rollback journal '${journalPath}' is not a regular file`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -1291,25 +1606,51 @@ export async function createNativeDatabaseConnection(
 
   // Create and start worker
   const worker = new NativeWorkerProcess(binaryPath, workerScript);
+  // Said once: the runtime library gives the files SQLite makes beside a
+  // database the database's access list, and names one where that failed.
+  let listMissedReported = false;
+  worker.onListMissed = name => {
+    if (listMissedReported) return;
+    listMissedReported = true;
+    outputChannel?.appendLine(`[NativeWorker] '${name}', which SQLite made beside the database, has the database's mode but not its access list.`);
+  };
+  // Said once: the runtime library gives those files the database's group,
+  // and nothing their folder hands down, and names one where that failed.
+  let rightsMissedReported = false;
+  worker.onRightsMissed = text => {
+    if (rightsMissedReported) return;
+    rightsMissedReported = true;
+    const at = text.indexOf('\t');
+    outputChannel?.appendLine(`[NativeWorker] '${text.slice(0, at)}', which SQLite made beside the database, ${text.slice(at + 1)}.`);
+  };
+  worker.onReplaced = message => outputChannel?.appendLine(`[NativeWorker] ${message}`);
+  // Writes, and the reads inside them, get at least the fixed QUERY_TIMEOUT:
+  // an interrupted write rolls back the whole transaction (see
+  // queryNativeBatch), so a short queryTimeout must not cut one short. A
+  // longer queryTimeout raises it.
+  worker.writeTimeoutMs = nativeEditLimitForTests.limitMs ?? Math.max(QUERY_TIMEOUT, queryTimeout);
   await worker.start();
+  const sendNative: NativeRequest = (method, args) => worker.call(method, args);
   // Reads get queryTimeout as the worker's statement deadline, so a slow one
   // fails with the worker's own error and the worker stays usable; the host
   // deadline adds the margin and stops only a worker that no longer answers.
-  // Writes keep call()'s fixed QUERY_TIMEOUT, as do the reads inside them: an
-  // interrupted write rolls back the whole transaction (see queryNativeBatch).
   const callRead = <T>(method: string, args: unknown[]): Promise<T> => worker.call<T>(
     method, args, queryTimeout + BOUNDED_QUERY_TRANSPORT_MARGIN_MS, undefined, queryTimeout
   );
   let currentOperations: DatabaseOperations | undefined;
   let invalidationEmitter: vsc.EventEmitter<DatabaseConnectionInvalidatedError> | undefined;
+  let openedFileUncheckedReported = false;
 
   const exportNativeDatabase = async (signal?: AbortSignal): Promise<Uint8Array> => {
     // The txiki SQLite binding has no in-memory serialize primitive. Give
     // VACUUM INTO a private, collision-resistant host path and always remove it;
     // a predictable /tmp filename is both non-portable and racy.
-    const scratchDirectory = await fs.promises.mkdtemp(
+    // Spelled as the file's own path: on Windows the runtime library opens a
+    // database only by that (path_refusal in src/runtime/query-plan.c), and the
+    // temporary folder can be given with short names.
+    const scratchDirectory = fs.realpathSync.native(await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'sqlite-explorer-export-')
-    );
+    ));
     const snapshotPath = path.join(scratchDirectory, 'snapshot.sqlite');
     try {
       await worker.call(
@@ -1329,6 +1670,8 @@ export async function createNativeDatabaseConnection(
 
   // The database this bundle has open, and whether its -wal was there before.
   let openedPath: string | undefined;
+  /** The folder the worker holds the file in (`openedPath`), held here too (`holdFolder`). */
+  let openedIn: HeldFolder | undefined;
   let walExistedBeforeOpen = false;
 
   /**
@@ -1337,7 +1680,8 @@ export async function createNativeDatabaseConnection(
    * waiting in its -wal are written into the main file and the -wal is
    * deleted. That must not happen to a database someone only looked at, nor
    * silently merge the edits made here, so the database is closed only when
-   * its -wal was created by this open and still holds nothing; closing then
+   * its -wal was created by this open (or by the open of a worker stopped
+   * before it, walsOfStoppedOpens) and still holds nothing; closing then
    * removes it and the -shm again.
    */
   const closingChangesNothing = (): boolean => {
@@ -1367,8 +1711,24 @@ export async function createNativeDatabaseConnection(
   // close would rewrite the main file.
   const terminateWorker = () => {
     invalidationEmitter?.dispose();
+    openedIn?.close();
+    openedIn = undefined;
     if (leftEmptyWal()) worker.end();
     else worker.stop();
+  };
+  // Stops the worker by a signal, whatever its -wal holds, and resolves once
+  // its process has ended (stopUntilGone). A -wal this open made goes to the
+  // next open of the file (walsOfStoppedOpens).
+  const stopWorkerUntilGone = (): Promise<void> => {
+    invalidationEmitter?.dispose();
+    openedIn?.close();
+    openedIn = undefined;
+    if (openedPath && !walExistedBeforeOpen) {
+      const walPath = `${openedPath}-wal`;
+      const made = walIdentity(walPath);
+      if (made) walsOfStoppedOpens.set(walPath, made);
+    }
+    return worker.stopUntilGone();
   };
 
   return {
@@ -1380,7 +1740,8 @@ export async function createNativeDatabaseConnection(
       exportDatabase: () => currentOperations
         ? currentOperations.serializeDatabase()
         : exportNativeDatabase(),
-      [Symbol.dispose]: terminateWorker
+      [Symbol.dispose]: terminateWorker,
+      [Symbol.asyncDispose]: stopWorkerUntilGone
     },
 
     /**
@@ -1390,13 +1751,28 @@ export async function createNativeDatabaseConnection(
       fileUri: vsc.Uri,
       displayName: string,
       forceReadOnly?: boolean,
-      _autoCommit?: boolean
+      _autoCommit?: boolean,
+      _backupEngine?: 'native' | 'wasm',
+      // The folder (`dev:ino`) a document that follows its file opens it in.
+      followedFolder?: string
     ) {
       const filePath = fileUri.fsPath;
       let readOnly = forceReadOnly ?? false;
       let identity: NativeFileIdentity;
+      // The folder of the file SQLite has open, as it was at the open.
+      let openedFolder: string | undefined;
+      /** `openedFolder` where the worker reported the file it opened by its name there. */
+      let openedWithin: string | undefined;
+      let folderListener: ((error: Error) => void) | undefined;
+      let folderMovedListener: (() => void) | undefined;
       let invalidatedError: DatabaseConnectionInvalidatedError | undefined;
       let closingInvalidatedWorker: Promise<never> | undefined;
+      // Where the open could not be checked by the file it reached: a folder
+      // on the way to it that other accounts may rename in (`othersCanRenameIn`).
+      let openedByName: string | undefined;
+      // Whether the worker makes a save's copy through its directory's descriptor (makeOutput), also in a folder of other files.
+      let engineOutputs = false;
+      let engineOutputsShared = false;
       invalidationEmitter?.dispose();
       const connectionInvalidationEmitter = new vsc.EventEmitter<DatabaseConnectionInvalidatedError>();
       invalidationEmitter = connectionInvalidationEmitter;
@@ -1427,10 +1803,27 @@ export async function createNativeDatabaseConnection(
         retireConnection(new DatabaseFileChangedError({ cause }))
       );
 
+      /**
+       * Whether the file is in its folder elsewhere: another folder is at the
+       * path the worker opened it by, while the folder the worker holds still
+       * has it under its name. Requests are then made there, where the worker
+       * makes them (natives/native-worker.js: enterDatabaseFolder).
+       */
+      const movedWithFolder = (): boolean => {
+        if (!openedIn || !openedPath) return false;
+        if (lookUpFolder(path.dirname(openedPath)) === openedIn.identity) return false;
+        const entry = openedIn.entry(path.basename(openedPath));
+        return entry?.isFile === true && entry.dev === identity.dev && entry.ino === identity.ino;
+      };
+
       const assertCurrentFile = async (): Promise<void> => {
         if (invalidatedError) throw invalidatedError;
+        if (movedWithFolder()) {
+          folderMovedListener?.();
+          return;
+        }
         try {
-          if (sameNativeFileIdentity(identity, await readNativeFileIdentity(filePath))) return;
+          if (sameNativeFileIdentity(identity, await readNativeFileIdentity(filePath), filePath)) return;
         } catch (error) {
           return invalidateConnection(error);
         }
@@ -1440,12 +1833,12 @@ export async function createNativeDatabaseConnection(
       const openTrackedDatabase = async (expectedIdentity?: NativeFileIdentity): Promise<void> => {
         let before: NativeFileIdentity | undefined;
         try {
-          before = await readNativeFileIdentity(filePath);
+          before = await readNativeFileIdentity(filePath, true);
         } catch (error) {
           if (expectedIdentity) return invalidateConnection(error);
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         }
-        if (expectedIdentity && (!before || !sameNativeFileIdentity(expectedIdentity, before))) {
+        if (expectedIdentity && (!before || !sameNativeFileIdentity(expectedIdentity, before, filePath))) {
           return invalidateConnection();
         }
         // Pin the resolved spelling too: SQLite's sidecar paths must not follow
@@ -1459,16 +1852,108 @@ export async function createNativeDatabaseConnection(
             `[NativeWorker] Reading ${displayName} without a memory map: its filesystem could not be identified (${error instanceof Error ? error.message : String(error)}).`
           );
         }
-        walExistedBeforeOpen = fs.existsSync(`${openPath}-wal`);
-        openedPath = openPath;
-        await worker.call('open', [openPath, readOnly, mmapBytes]);
-        const after = await readNativeFileIdentity(filePath);
-        if (before && !sameNativeFileIdentity(before, after)) return invalidateConnection();
-        identity = after;
+        // The worker opens the database from inside the folder these checks
+        // read (natives/native-worker.js: enterDatabaseFolder), or refuses.
+        const seen = process.platform === 'win32' ? undefined : fs.statSync(path.dirname(openPath), { bigint: true });
+        const folder = seen && `${Number(seen.dev)}:${Number(seen.ino)}`;
+        // Held from here on, so that the folder these checks read is the one used.
+        let holding = seen && holdFolder(fs, path.dirname(openPath), `${seen.dev}:${seen.ino}`);
+        try {
+          // A document that follows its file opens it only in the folder it follows.
+          if (followedFolder !== undefined && folder !== undefined && folder !== asNativeFolder(followedFolder)) {
+            if (expectedIdentity) return invalidateConnection();
+            throw new Error(FOLDER_MOVED_DURING_OPEN);
+          }
+          // A read-only connection reads the files beside the database too.
+          refuseJournalPipe(openPath);
+          // Whose they are is judged by the worker: by its library's VFS where that
+          // replaces a refused file, else by its own check, which refuses as here.
+          if (readOnly) assertSidecarsUsable(openPath, true);
+          else assertJournalRecoverable(openPath, false, false, undefined, true);
+          if (nativeFolderIdentity(openPath) !== folder) return invalidateConnection();
+          // A -wal that the open of a worker stopped before this one made, and
+          // that is still that file, counts as made by this open.
+          const walPath = `${openPath}-wal`;
+          const handedOn = walsOfStoppedOpens.get(walPath);
+          walsOfStoppedOpens.delete(walPath);
+          walExistedBeforeOpen = fs.existsSync(walPath)
+            && (handedOn === undefined || walIdentity(walPath) !== handedOn);
+          openedPath = openPath;
+          const opened = await worker.call<{ file?: unknown; fileCheckError?: unknown; outputs?: unknown; outputsShared?: unknown } | undefined>(
+            // The private groups go as a plain array of numbers (privateGroupsForRuntime), which this
+            // extension's own request writer writes (nativeRequestFormat.ts).
+            'open', [openPath, readOnly, mmapBytes, queryPlanLibrary, folder, accountHasOwnGroup(fs), privateGroupsForRuntime(fs)]
+          );
+          engineOutputs = opened?.outputs === true;
+          engineOutputsShared = engineOutputs && opened?.outputsShared === true;
+          const after = await readNativeFileIdentity(filePath, true);
+          if (before && !sameNativeFileIdentity(before, after, filePath)) return invalidateConnection();
+          // The worker reports the file of the handle SQLite opened.
+          // Windows makes no record of a handle's file on some volumes, where the
+          // name, looked up before and after the open, is all there is.
+          if (typeof opened === 'object' && opened !== null && 'file' in opened && (opened.file !== null || process.platform !== 'win32')) {
+            if (!nativeOpenedFileIs(opened.file, after)) return invalidateConnection();
+            // Opened by its name inside that folder, which the worker holds.
+            if (seen) openedWithin ??= `${seen.dev}:${seen.ino}`;
+          } else if (opened?.file === null || typeof opened?.fileCheckError === 'string') {
+            if (!openedFileUncheckedReported) {
+              openedFileUncheckedReported = true;
+              outputChannel?.appendLine(
+                `[NativeWorker] The runtime library could not report the file of native connections: ${opened.fileCheckError ?? 'none was recorded'}`
+              );
+            }
+            if (!expectedIdentity && process.platform !== 'win32') {
+              const folder = path.dirname(openPath);
+              try {
+                openedByName = othersCanRenameIn(fs, folder);
+              } catch {
+                // Not known, so not trusted.
+                openedByName = folder;
+              }
+            }
+          }
+          identity = after;
+          const { dev, ino } = seen ?? fs.statSync(path.dirname(openPath), { bigint: true });
+          openedFolder ??= `${dev}:${ino}`;
+          openedIn?.close();
+          if (holding?.identity === openedFolder) [openedIn, holding] = [holding, undefined];
+          else openedIn = holdFolder(fs, path.dirname(openPath), openedFolder);
+        } finally {
+          holding?.close();
+        }
       };
 
-      const withCurrentFile = async <T>(operation: () => Promise<T>): Promise<T> => {
+      /**
+       * Where a save reads its copy of the file from: by its name, unless the
+       * folder now at the path is not the one it was opened from and other
+       * accounts can change it (`assertFolderKept`). On macOS it is then read
+       * through the folder it was opened from, by its device and number
+       * (`/.vol/<device>/<folder>/<name>`).
+       */
+      const copySource = (): string | undefined => {
+        if (process.platform !== 'darwin' || !openedFolder || !openedPath) return undefined;
+        if (movedWithFolder()) return openedIn!.inside(path.basename(openedPath));
+        try {
+          assertFolderKept(fs, path.dirname(openedPath), openedFolder, displayName, line => outputChannel?.appendLine(line));
+          return undefined;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+          if (!isFolderRefusal(error)) throw error;
+          const [device, folder] = openedFolder.split(':');
+          return `/.vol/${device}/${folder}/${path.basename(openedPath)}`;
+        }
+      };
+
+      const withCurrentFile = async <T>(operation: () => Promise<T>, inFolder = true): Promise<T> => {
         await assertCurrentFile();
+        if (inFolder && openedFolder && !movedWithFolder()) {
+          try {
+            openedFolder = assertFolderKept(fs, path.dirname(openedPath!), openedFolder, displayName, line => outputChannel?.appendLine(line));
+          } catch (error) {
+            folderListener?.(error as Error);
+            throw error;
+          }
+        }
         try {
           const result = await operation();
           // Do not publish a result if replacement occurred during asynchronous
@@ -1532,7 +2017,14 @@ export async function createNativeDatabaseConnection(
           // still need an exclusive lock, so a competing reader can block both
           // the original commit and cleanup. Only this owned outer transaction
           // may be aborted completely; nested savepoints preserve their caller.
-          await worker.call('run', ['ROLLBACK']);
+          try {
+            await worker.call('run', ['ROLLBACK']);
+          } catch (error) {
+            // SQLite ends the whole transaction itself when the deadline stops a
+            // write. This savepoint began it, so that is the state ROLLBACK gives.
+            const probe = await worker.call<{ transactionWasActive?: unknown }>('run', ['SELECT 1']);
+            if (probe?.transactionWasActive !== false) throw error;
+          }
           nativeSavepoints.clear();
         } else {
           await worker.call('run', [`ROLLBACK TO ${savepointName}`]);
@@ -1555,6 +2047,15 @@ export async function createNativeDatabaseConnection(
             cause: new AggregateError([operationError, rollbackErr], 'Native operation and savepoint cleanup both failed')
           }));
         }
+      };
+
+      /** The view's column names as SQLite reports them. */
+      const readNativeViewColumnNames = async (view: string): Promise<string[]> => {
+        const result = await callRead<NativeQueryResult>('query', [VIEW_COLUMN_NAMES_SQL, [view]]);
+        return (result.values ?? []).map(row => {
+          if (typeof row[0] !== 'string') throw new Error(`SQLite returned invalid view column metadata for ${view}`);
+          return row[0];
+        });
       };
 
       const findNativeViewDefinition = async (
@@ -1641,7 +2142,10 @@ export async function createNativeDatabaseConnection(
         let columnListSql: string | undefined;
         try {
           selectSql = extractViewSelectSql(createSql);
-          columnListSql = extractViewColumnListSql(createSql);
+          columnListSql = await viewColumnListToKeep(
+            extractViewColumnListSql(createSql),
+            () => readNativeViewColumnNames(view)
+          );
         } catch (err) {
           if (!allowUnparsed) throw err;
           selectSql = '';
@@ -1682,7 +2186,7 @@ export async function createNativeDatabaseConnection(
         return {
           storedSql,
           columnListSql: typeof storedSql === 'string'
-            ? extractViewColumnListSql(storedSql)
+            ? await viewColumnListToKeep(extractViewColumnListSql(storedSql), () => readNativeViewColumnNames(view))
             : undefined
         };
       };
@@ -1767,7 +2271,7 @@ export async function createNativeDatabaseConnection(
         table: string,
         columns: readonly string[],
         hasIntrinsicRowId: boolean = true
-      ): Promise<boolean> => {
+      ): Promise<UpdateProgramEffects> => {
         const result = await worker.call<NativeQueryBatchResult>('queryBatch', [[
           { sql: MAIN_TABLE_ROOT_PAGE_SQL, params: [table] },
           {
@@ -1790,16 +2294,22 @@ export async function createNativeDatabaseConnection(
         );
       };
 
+      /** Refuses triggers; for DELETE, returns whether a foreign-key action can change other rows. */
       const assertNativeMutationHasNoUntrackedPrograms = async (
         operation: 'INSERT' | 'DELETE',
         table: string,
         columns: readonly string[] = []
-      ): Promise<void> => {
+      ): Promise<boolean> => {
         const sql = operation === 'INSERT'
           ? buildInsertTriggerProbeSql(table, columns)
           : buildDeleteTriggerProbeSql(table);
         const result = await worker.call<NativeQueryResult>('query', [sql, []]);
-        assertNoUntrackedMutationPrograms(operation, table, result.values ?? []);
+        return assertNoUntrackedMutationPrograms(operation, table, result.values ?? []);
+      };
+
+      const readNativeTotalChanges = async (): Promise<number> => {
+        const result = await worker.call<NativeQueryResult>('query', ['SELECT total_changes()', []]);
+        return parseTotalChanges(result.values?.[0]?.[0]);
       };
 
       const readNativeUpdatedRowId = async (
@@ -2086,9 +2596,16 @@ export async function createNativeDatabaseConnection(
       const restoreNativeDroppedColumnValues = async (
         table: string,
         deletedColumns: NonNullable<ModificationEntry['deletedColumns']>,
-        identity: TableIdentity
+        identity: TableIdentity,
+        request: NativeRequest = sendNative
       ): Promise<void> => {
-        const batch: { sql: string; paramsList: CellValue[][] }[] = [];
+        // Cells of one statement shape share one prepared statement. The
+        // worker's deadline is checked every 1000 steps a statement takes,
+        // counted over all its rows; a statement prepared afresh for each row
+        // takes fewer, so a restore whose shapes alternate would never reach
+        // a check. Each write sets one cell of its own row and the table has
+        // no index or trigger while they run, so their order does not matter.
+        const shapes = new Map<string, CellValue[][]>();
         for (const column of deletedColumns) {
           const escapedColumn = escapeIdentifier(column.name);
           // Exact class and bytes when the history kept them; older history
@@ -2106,13 +2623,17 @@ export async function createNativeDatabaseConnection(
               `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${escapedColumn} = ${write.sql} ` +
               `WHERE ${predicate.sql}`;
             const params = [...write.params, ...predicate.params];
-            // Adjacent cells of one shape share a statement.
-            const last = batch[batch.length - 1];
-            if (last?.sql === sql) last.paramsList.push(params);
-            else batch.push({ sql, paramsList: [params] });
+            const rows = shapes.get(sql);
+            if (rows) rows.push(params);
+            else shapes.set(sql, [params]);
           });
         }
-        if (batch.length > 0) await worker.call('execBatch', [batch]);
+        // A bounded number of statements per request: before each one the
+        // caller's request checks what is left of the restore's deadline.
+        const batch = [...shapes].map(([sql, paramsList]) => ({ sql, paramsList }));
+        for (let start = 0; start < batch.length; start += NATIVE_RESTORE_STATEMENTS_PER_REQUEST) {
+          await request('execBatch', [batch.slice(start, start + NATIVE_RESTORE_STATEMENTS_PER_REQUEST)]);
+        }
       };
 
       const buildNativeCellLocator = (
@@ -2253,9 +2774,9 @@ export async function createNativeDatabaseConnection(
         return worker.call<T>('querySingle', [`${sql}\n${boundary}`, params, boundary]);
       };
 
-      const runNativeSingleStatement = async (sql: string, params?: CellValue[]): Promise<void> => {
+      const runNativeSingleStatement = async (sql: string, params?: CellValue[], request: NativeRequest = sendNative): Promise<void> => {
         const boundary = `/*sqlite_explorer_boundary_${crypto.randomUUID().replace(/-/g, '')}*/`;
-        await worker.call('runSingle', [`${sql}\n${boundary}`, sql, params, boundary]);
+        await request('runSingle', [`${sql}\n${boundary}`, sql, params, boundary]);
       };
 
       let nativeCellTextEncoding: CellTextEncoding | undefined;
@@ -2614,11 +3135,12 @@ export async function createNativeDatabaseConnection(
         const savepointName = createSavepointName('sp_update_pk_batch');
         await beginNativeSavepoint(savepointName);
         try {
-          const cascades = await assertNativeUpdateHasNoTargetTableTriggerWrites(
+          const { cascades, setsChildKeys } = await assertNativeUpdateHasNoTargetTableTriggerWrites(
             table,
             updates.map(update => update.column),
             false
           );
+          const changesBefore = setsChildKeys ? await readNativeTotalChanges() : 0;
           // A second metadata-only gate under the writer savepoint closes the
           // external-writer race after the pre-savepoint refusal.
           if (!isHistoryReplay && maxUndoSnapshotBytes !== undefined) {
@@ -2648,7 +3170,7 @@ export async function createNativeDatabaseConnection(
           }
 
           // Triggers are refused above. Without a key column or an ON UPDATE
-          // CASCADE, each UPDATE changes only its own row and keeps its key.
+          // action, each UPDATE changes only its own row and keeps its key.
           if (
             nativePrimaryKeyBatch.enabled
             && !cascades
@@ -2766,6 +3288,12 @@ export async function createNativeDatabaseConnection(
             }
           }
 
+          // Each row's UPDATE above changed exactly that row.
+          if (setsChildKeys) {
+            assertUpdateChangedOnlyItsRows(
+              table, changesBefore, await readNativeTotalChanges(), updatesByRow.size, updatesByRow.size
+            );
+          }
           await releaseNativeSavepoint(savepointName);
           return results;
         } catch (error) {
@@ -2791,6 +3319,61 @@ export async function createNativeDatabaseConnection(
           limit,
           queryTimeout
         ], queryTimeout + BOUNDED_QUERY_TRANSPORT_MARGIN_MS, signal);
+      };
+
+      /**
+       * A view preview's rows, read within the response limits as the
+       * WebAssembly engine reads them (buildNativePreviewQuery). Past them it
+       * throws the refusal the WebAssembly engine throws, or returns the rows
+       * WebAssembly would read up to it, padded with NULLs, where they alone
+       * pass the limit, for the host's guard to refuse with its own error.
+       */
+      const queryNativePreviewRows = async (
+        sql: string,
+        columns: string[],
+        limit: number,
+        signal?: AbortSignal
+      ): Promise<NativeQueryResult> => {
+        const encoding = await worker.call<NativeQueryResult>('query', ['PRAGMA encoding', []]);
+        const wide = normalizeCellTextEncoding(encoding.values[0]?.[0]) !== 'utf-8';
+        const preview = buildNativePreviewQuery(sql, columns.length, wide);
+        const boundary = () => `/*sqlite_explorer_boundary_${crypto.randomUUID().replace(/-/g, '')}*/`;
+        const valuesBoundary = boundary();
+        const sizesBoundary = boundary();
+        const answer = await worker.call<NativeQueryResult | NativePreviewRefusal>('queryBounded', [
+          `${preview.values.sql}\n${valuesBoundary}`,
+          preview.values.sql,
+          valuesBoundary,
+          preview.values.transportColumns,
+          preview.values.valueColumnCount,
+          limit,
+          queryTimeout,
+          {
+            sizes: {
+              markedSql: `${preview.sizes.sql}\n${sizesBoundary}`,
+              sql: preview.sizes.sql,
+              requiredSuffix: sizesBoundary,
+              column: preview.sizes.column
+            },
+            names: columns.map(name => Buffer.byteLength(name, 'utf8')),
+            aggregate: MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+            binary: MAX_WEBVIEW_BINARY_VALUE_BYTES,
+            // Room for the envelope of the worker's answer.
+            frame: MAX_NATIVE_WORKER_RESPONSE_BYTES - 64 * 1024,
+            wide,
+            withList: preview.withList
+          }
+        ], queryTimeout + BOUNDED_QUERY_TRANSPORT_MARGIN_MS, signal);
+        if (!('refused' in answer)) return answer;
+        const refusal = new WebviewPayloadLimitError({ surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse, ...answer.refused });
+        if (!answer.values || answer.rowCount === undefined) throw refusal;
+        const { rows: read } = normalizeIntegerRowsForTransport(answer.values, undefined, answer.exactIntegerTexts);
+        if (!passesResponseLimit({ headers: columns, rows: read })) throw refusal;
+        const values = answer.values.map(row => row.length < columns.length
+          ? [...row, ...new Array(columns.length - row.length).fill(null)]
+          : row);
+        while (values.length < answer.rowCount) values.push(new Array(columns.length).fill(null));
+        return { columns, values, exactIntegerTexts: answer.exactIntegerTexts } as NativeQueryResult;
       };
 
       const compileNativeView = async (view: string): Promise<void> => {
@@ -2854,24 +3437,27 @@ export async function createNativeDatabaseConnection(
         table: string,
         deletedColumns: NonNullable<ModificationEntry['deletedColumns']>
       ): Promise<void> => {
-        const batch: Array<{ sql: string; params?: CellValue[] }> = [];
+        const batch: Array<{ sql: string; params?: CellValue[]; paramsList?: CellValue[][] }> = [];
         for (const column of deletedColumns) {
-          validateSqlType(column.type);
+          // A column without a declared type is added back without one.
+          const type = column.type === '' ? '' : ` ${restoredColumnTypeSql(column.type)}`;
           batch.push({
             sql:
               `ALTER TABLE ${escapeMainIdentifier(table)} ADD COLUMN ` +
-              `${escapeIdentifier(column.name)} ${column.type}`
+              `${escapeIdentifier(column.name)}${type}`
           });
         }
         for (const column of deletedColumns) {
-          for (const { rowId, value } of column.data) {
-            batch.push({
-              sql:
-                `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${escapeIdentifier(column.name)} = ? ` +
-                'WHERE rowid = ?',
-              params: [value, validateRowId(rowId)]
-            });
-          }
+          // One statement for all of a column's rows: the worker's deadline
+          // counts its steps over every row (see restoreNativeDroppedColumnValues).
+          const paramsList = column.data.map(({ rowId, value }) => [value, validateRowId(rowId)]);
+          if (paramsList.length === 0) continue;
+          batch.push({
+            sql:
+              `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${escapeIdentifier(column.name)} = ? ` +
+              'WHERE rowid = ?',
+            paramsList
+          });
         }
         if (batch.length > 0) await worker.call('execBatch', [batch]);
       };
@@ -2889,9 +3475,21 @@ export async function createNativeDatabaseConnection(
         snapshot: NonNullable<ModificationEntry['columnDropSnapshot']>
       ): Promise<void> => {
         const stagingTable = `__sqlite_explorer_column_restore_${crypto.randomUUID().replace(/-/g, '')}`;
-        const plan = buildColumnDropRestorePlan(table, stagingTable, deletedColumns, snapshot);
+        // Schema text with bytes that are not UTF-8 is restored through text
+        // SQLite compiles, then written back as the file had it.
+        const storedText = columnDropKeepsStoredText(deletedColumns, snapshot)
+          ? columnDropStoredTextRestore(
+              table,
+              deletedColumns,
+              snapshot,
+              (await worker.call<NativeQueryResult>('query', [COLUMN_DROP_STORED_TEXT_BLOCK_SQL])).values?.[0]?.[0]
+            )
+          : undefined;
+        const restoreSnapshot = storedText?.snapshot ?? snapshot;
+        const restoreColumns = storedText?.deletedColumns ?? deletedColumns;
+        const plan = buildColumnDropRestorePlan(table, stagingTable, restoreColumns, restoreSnapshot);
         const readPragma = async (
-          pragma: 'foreign_keys' | 'legacy_alter_table'
+          pragma: 'foreign_keys' | 'legacy_alter_table' | 'ignore_check_constraints'
         ): Promise<number> => {
           const result = await worker.call<NativeQueryResult>('query', [`PRAGMA ${pragma}`]);
           const value = Number(result.values?.[0]?.[0]);
@@ -2901,7 +3499,7 @@ export async function createNativeDatabaseConnection(
           return value;
         };
         const setPragma = async (
-          pragma: 'foreign_keys' | 'legacy_alter_table',
+          pragma: 'foreign_keys' | 'legacy_alter_table' | 'ignore_check_constraints',
           value: number
         ): Promise<void> => {
           await worker.call('run', [`PRAGMA ${pragma} = ${value ? 'ON' : 'OFF'}`]);
@@ -2909,8 +3507,16 @@ export async function createNativeDatabaseConnection(
             throw new Error(`Unable to set PRAGMA ${pragma} for column-drop undo`);
           }
         };
+        // Every request of the restore that reads or writes rows, the index
+        // rebuild included, gets what remains of one edit statement limit.
+        let restoreDeadline = 0;
+        const request: NativeRequest = (method, args) => {
+          const remaining = restoreDeadline - Date.now();
+          if (remaining <= 0) throw new Error(`Query execution timed out after ${worker.writeTimeoutMs}ms`);
+          return worker.call(method, args, remaining + BOUNDED_QUERY_TRANSPORT_MARGIN_MS, undefined, remaining);
+        };
         const readBoundedForeignKeyViolations = async (): Promise<NativeQueryResult['values']> => {
-          const result = await worker.call<NativeQueryResult>('foreignKeyCheckBounded', [
+          const result = await request<NativeQueryResult>('foreignKeyCheckBounded', [
             table,
             COLUMN_DROP_FOREIGN_KEY_VIOLATION_LIMIT,
             COLUMN_DROP_FOREIGN_KEY_VIOLATION_BYTES_LIMIT,
@@ -2921,21 +3527,32 @@ export async function createNativeDatabaseConnection(
 
         const foreignKeysBefore = await readPragma('foreign_keys');
         const legacyAlterBefore = await readPragma('legacy_alter_table');
+        const ignoreChecksBefore = await readPragma('ignore_check_constraints');
         const restoreSavepoint = createSavepointName('sp_undo_column_drop');
         let savepointStarted = false;
+        let schemaRewritten = false;
         let operationError: unknown;
         try {
           if (foreignKeysBefore !== 0) await setPragma('foreign_keys', 0);
           if (legacyAlterBefore !== 1) await setPragma('legacy_alter_table', 1);
+          // The restore puts back the table's own earlier rows, as they were.
+          if (ignoreChecksBefore !== 1) await setPragma('ignore_check_constraints', 1);
 
           await beginNativeSavepoint(restoreSavepoint);
           savepointStarted = true;
+          restoreDeadline = Date.now() + worker.writeTimeoutMs;
           const foreignKeyBaseline = captureColumnDropForeignKeyBaseline(
             table,
             await readBoundedForeignKeyViolations()
           );
           const current = await readNativeColumnDropTableState(table);
           assertColumnDropTableStateCurrent(table, snapshot.after, current);
+          assertColumnDropTableTextExact(
+            table,
+            current,
+            (await worker.call<NativeQueryResult>('query', [COLUMN_DROP_TABLE_TEXT_SQL, [table, table]])).values ?? [],
+            'undo column drop'
+          );
           const collision = await worker.call<NativeQueryResult>('query', [
             'SELECT 1 FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE LIMIT 1',
             [stagingTable]
@@ -2961,24 +3578,31 @@ export async function createNativeDatabaseConnection(
             }
           }
 
-          for (const sql of plan.stageColumns) await worker.call('run', [sql]);
-          await restoreNativeDroppedColumnValues(table, deletedColumns, snapshot.before.identity);
-          for (const sql of plan.dropCurrentSchemaObjects) await worker.call('run', [sql]);
-          await worker.call('run', [plan.renameCurrentTable]);
-          await runNativeSingleStatement(plan.createOriginalTable);
-          await worker.call('run', [plan.copyRows]);
-          await worker.call('run', [plan.dropStagingTable]);
-          if (sequenceState) {
-            await worker.call('run', [
-              'DELETE FROM main.sqlite_sequence WHERE name = ?',
-              [table]
-            ]);
-            await worker.call('run', [
-              'INSERT INTO main.sqlite_sequence(name, seq) VALUES (?, ?)',
-              [table, sequenceState.value]
-            ]);
+          if (storedText) {
+            schemaRewritten = true;
+            for (const [sql, params] of storedText.enter) await request('run', [sql, params]);
           }
-          for (const sql of plan.restoreSchemaObjects) await runNativeSingleStatement(sql);
+          for (const sql of plan.stageColumns) await request('run', [sql]);
+          // The table's own triggers and indexes go before the values are
+          // staged, so no UPDATE trigger runs once per restored row.
+          for (const sql of plan.dropCurrentSchemaObjects) await request('run', [sql]);
+          await restoreNativeDroppedColumnValues(table, restoreColumns, restoreSnapshot.before.identity, request);
+          await request('run', [plan.renameCurrentTable]);
+          await runNativeSingleStatement(plan.createOriginalTable, undefined, request);
+          await request('run', [plan.copyRows]);
+          await request('run', [plan.dropStagingTable]);
+          if (sequenceState) {
+            await request('run', ['DELETE FROM main.sqlite_sequence WHERE name = ?', [table]]);
+            await request('run', ['INSERT INTO main.sqlite_sequence(name, seq) VALUES (?, ?)', [table, sequenceState.value]]);
+          }
+          for (const sql of plan.restoreSchemaObjects) await runNativeSingleStatement(sql, undefined, request);
+          if (storedText) {
+            for (const [sql, params] of storedText.leave) await request('run', [sql, params]);
+          }
+          const statisticsTablePresent = ((await worker.call<NativeQueryResult>('query', [STATISTICS_TABLE_SQL])).values?.length ?? 0) > 0;
+          for (const [sql, params] of columnDropStatisticsRestore(table, snapshot.before, statisticsTablePresent)) {
+            await request('run', [sql, params]);
+          }
 
           const restored = await readNativeColumnDropTableState(table);
           assertColumnDropTableStateCurrent(table, snapshot.before, restored);
@@ -2998,6 +3622,9 @@ export async function createNativeDatabaseConnection(
 
         let pragmaRestoreError: unknown;
         try {
+          // The schema as the rolled-back file has it.
+          if (operationError !== undefined && schemaRewritten) await worker.call('run', ['PRAGMA writable_schema = RESET']);
+          if (ignoreChecksBefore !== 1) await setPragma('ignore_check_constraints', ignoreChecksBefore);
           if (legacyAlterBefore !== 1) await setPragma('legacy_alter_table', legacyAlterBefore);
           if (foreignKeysBefore !== 0) await setPragma('foreign_keys', foreignKeysBefore);
         } catch (error) {
@@ -3086,16 +3713,28 @@ export async function createNativeDatabaseConnection(
         const savepointName = createSavepointName('sp_replay_cell_history');
         await beginNativeSavepoint(savepointName);
         try {
-          await assertNativeUpdateHasNoTargetTableTriggerWrites(
+          const { setsChildKeys } = await assertNativeUpdateHasNoTargetTableTriggerWrites(
             table,
             cells.map(cell => cell.columnName),
             identity.kind === 'rowid'
           );
+          const changesBefore = setsChildKeys ? await readNativeTotalChanges() : 0;
+          // Each row's UPDATE changes exactly that row (`expectedChanges` and
+          // the checks below).
+          const assertOnlyItsRows = async () => {
+            if (!setsChildKeys) return;
+            assertUpdateChangedOnlyItsRows(
+              table, changesBefore, await readNativeTotalChanges(), groups.length, groups.length
+            );
+          };
           // Stable, whole-value edits are independent rows. Keep the same
           // byte/storage checks and guarded writes, but amortize IPC in bounded
           // chunks. Identity moves and JSON merges still need ordered replay.
+          // A REAL -2^63 goes row by row, where the row may hold it as the
+          // INTEGER its column's affinity makes of it (isSmallestInt64Real).
           if (groups.length > 1 && cells.every(cell => cell.operation !== 'json_patch'
-            && (cell.newRowId === undefined || cell.newRowId === cell.rowId))) {
+            && (cell.newRowId === undefined || cell.newRowId === cell.rowId)
+            && !isSmallestInt64Real(cell.priorState) && !isSmallestInt64Real(cell.postState))) {
             // A rowid table's chunk is read in one statement each way, as
             // updateCellBatch reads; a primary-key row is read by its own
             // query. The history entry's own values keep each chunk's writes
@@ -3201,6 +3840,7 @@ export async function createNativeDatabaseConnection(
               await worker.call('execBatch', [batch, savepointName]);
               assertStates(await readRows(), true);
             }
+            await assertOnlyItsRows();
             await releaseNativeSavepoint(savepointName);
             return;
           }
@@ -3230,13 +3870,18 @@ export async function createNativeDatabaseConnection(
               `${table}.${cell.columnName}`,
               { textEncoding }
             ));
+            const guardStates = [...currentStates];
             const targetStates = rowCells.map((cell, index) => {
               const expected = direction === 'undo' ? cell.postState : cell.priorState;
               const recordedTarget = direction === 'undo' ? cell.priorState : cell.postState;
               const current = currentStates[index];
               if (cell.operation !== 'json_patch') {
                 if (!storedCellStatesEqual(current, expected)) {
-                  throw new CellHistoryConflictError(table, [cell.columnName]);
+                  if (!storedIntegerOfRecordedReal(expected, current)) {
+                    throw new CellHistoryConflictError(table, [cell.columnName]);
+                  }
+                  // Its guard holds the column to the affinity that makes them one value.
+                  guardStates[index] = expected;
                 }
                 return recordedTarget;
               }
@@ -3259,7 +3904,7 @@ export async function createNativeDatabaseConnection(
             });
 
             const writes = targetStates.map(state => buildStoredCellWrite(state));
-            const guards = currentStates.map((state, index) => buildStoredCellPredicate(
+            const guards = guardStates.map((state, index) => buildStoredCellPredicate(
               rowCells[index].columnName,
               state
             ));
@@ -3288,7 +3933,7 @@ export async function createNativeDatabaseConnection(
             if (!actualResult) {
               throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
             }
-            const exactTarget = targetStates.every((state, index) => storedCellStatesEqual(
+            const exactTarget = targetStates.every((state, index) => storedCellHoldsWrite(
               state,
               parseStoredCellState(
                 actualResult[index][0],
@@ -3301,6 +3946,7 @@ export async function createNativeDatabaseConnection(
               throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
             }
           }
+          await assertOnlyItsRows();
           await releaseNativeSavepoint(savepointName);
         } catch (error) {
           await safeRollbackSavepoint(savepointName, 'replayNativeCellHistory', error);
@@ -3388,8 +4034,8 @@ export async function createNativeDatabaseConnection(
 
       /**
        * Run generated history statements in order, `stride` queries per unit.
-       * Each unit gets QUERY_TIMEOUT, as one request per statement did; the
-       * worker may return a prefix, and the rest is sent again.
+       * Each unit gets the write deadline, as one request per statement did;
+       * the worker may return a prefix, and the rest is sent again.
        */
       const queryNativeBatch = async (
         queries: Array<{ sql: string; params: CellValue[] }>,
@@ -3409,8 +4055,8 @@ export async function createNativeDatabaseConnection(
           const pending = results.length === 0 ? shared : shared.slice(results.length);
           const batch = await worker.call<NativeQueryBatchResult>(
             'queryHistoryBatch',
-            [pending, stride, QUERY_TIMEOUT, NATIVE_HISTORY_REQUEST_BUDGET_MS, NATIVE_HISTORY_RESPONSE_BUDGET_BYTES, texts],
-            QUERY_TIMEOUT + NATIVE_HISTORY_REQUEST_BUDGET_MS + BOUNDED_QUERY_TRANSPORT_MARGIN_MS
+            [pending, stride, worker.writeTimeoutMs, NATIVE_HISTORY_REQUEST_BUDGET_MS, NATIVE_HISTORY_RESPONSE_BUDGET_BYTES, texts],
+            worker.writeTimeoutMs + NATIVE_HISTORY_REQUEST_BUDGET_MS + BOUNDED_QUERY_TRANSPORT_MARGIN_MS
           );
           const completed = batch?.results;
           if (
@@ -3753,10 +4399,15 @@ export async function createNativeDatabaseConnection(
         const savepointName = createSavepointName('sp_history_delete_rows');
         await beginNativeSavepoint(savepointName);
         try {
-          await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
+          // Keys between the rows of one history step are checked when its transaction
+          // ends. SQLite turns the setting off then; do not turn it off before, which
+          // drops the violations counted so far.
+          await worker.call('run', ['PRAGMA defer_foreign_keys = ON', []]);
+          const actions = await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
           // Rows whose snapshot holds a REAL zero are read before any delete:
-          // the check above refuses triggers and mutating foreign-key actions,
-          // so no delete here changes another row.
+          // the check above refuses triggers, and a foreign-key action that
+          // changes another row refuses the whole delete below, so no delete
+          // that is kept changes another row.
           const zeroReads = snapshots.flatMap((snapshot, index) => {
             const check = buildRealZeroCheck(states[index]);
             if (!check) return [];
@@ -3790,6 +4441,7 @@ export async function createNativeDatabaseConnection(
           // Deletes keep their order (undo removes imported children first).
           // SQLite refuses RETURNING on a DELETE from a virtual table, so
           // changes() checks each row.
+          const changesBefore = actions ? await readNativeTotalChanges() : 0;
           for (const group of groupConsecutive(deletes, approximateQueryBytes)) {
             const results = await queryNativeBatch(group.flatMap(item => [
               item,
@@ -3798,6 +4450,12 @@ export async function createNativeDatabaseConnection(
             for (let index = 1; index < results.length; index += 2) {
               if (Number(results[index].values?.[0]?.[0]) !== 1) throw new RowHistoryConflictError(table);
             }
+          }
+          // Each DELETE above removed exactly its own row.
+          if (actions) {
+            assertDeleteChangedOnlyItsRows(
+              table, changesBefore, await readNativeTotalChanges(), snapshots.length, snapshots.length
+            );
           }
           await releaseNativeSavepoint(savepointName);
         } catch (error) {
@@ -3819,6 +4477,10 @@ export async function createNativeDatabaseConnection(
         const savepointName = createSavepointName('sp_history_restore_rows');
         await beginNativeSavepoint(savepointName);
         try {
+          // Keys between the rows of one history step are checked when its transaction
+          // ends. SQLite turns the setting off then; do not turn it off before, which
+          // drops the violations counted so far.
+          await worker.call('run', ['PRAGMA defer_foreign_keys = ON', []]);
           const probedShapes = new Set<string>();
           for (const entry of prepared) {
             const columns = entry.states.map(state => state.column);
@@ -4401,7 +5063,8 @@ export async function createNativeDatabaseConnection(
 
           try {
             const rowIdAliasColumn = await readNativeRowIdAliasColumn(table);
-            await assertNativeUpdateHasNoTargetTableTriggerWrites(table, [column]);
+            const { setsChildKeys } = await assertNativeUpdateHasNoTargetTableTriggerWrites(table, [column]);
+            const changesBefore = setsChildKeys ? await readNativeTotalChanges() : 0;
             let sql: string;
             let params: CellValue[];
 
@@ -4456,6 +5119,9 @@ export async function createNativeDatabaseConnection(
               column,
               patch ?? value
             );
+            if (setsChildKeys) {
+              assertUpdateChangedOnlyItsRows(table, changesBefore, await readNativeTotalChanges(), changes, 1);
+            }
             await releaseNativeSavepoint(savepointName);
             return newRowId;
           } catch (error) {
@@ -4521,12 +5187,17 @@ export async function createNativeDatabaseConnection(
           const savepointName = createSavepointName('sp_replace_oversized_cell');
           await beginNativeSavepoint(savepointName);
           try {
-            await assertNativeUpdateHasNoTargetTableTriggerWrites(
+            const { setsChildKeys } = await assertNativeUpdateHasNoTargetTableTriggerWrites(
               table,
               [column],
               identity.kind === 'rowid'
             );
+            const changesBefore = setsChildKeys ? await readNativeTotalChanges() : 0;
             const newRowId = await updateAndResolveIdentity();
+            // Its one UPDATE changed exactly its own row.
+            if (setsChildKeys) {
+              assertUpdateChangedOnlyItsRows(table, changesBefore, await readNativeTotalChanges(), 1, 1);
+            }
             await releaseNativeSavepoint(savepointName);
             return newRowId;
           } catch (error) {
@@ -4658,7 +5329,7 @@ export async function createNativeDatabaseConnection(
             const savepointName = createSavepointName('sp_delete_pk_rows');
             await beginNativeSavepoint(savepointName);
             try {
-              await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
+              const actions = await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
               const insertableColumns = await getNativeInsertableColumnNames(table);
               const sizes = maxUndoSnapshotBytes !== undefined
                 ? await assertNativeDeleteSnapshotWithinBudget(
@@ -4728,11 +5399,24 @@ export async function createNativeDatabaseConnection(
                 }));
               }
               assertOneRowPerIdentity(table, rowIds, deletedRows.map(row => row.rowId));
+              const changesBefore = actions ? await readNativeTotalChanges() : 0;
+              let deletedDirectly = 0;
               for (const predicate of predicates) {
-                await worker.call('run', [
-                  `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-                  predicate.params
-                ]);
+                const sql = `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`;
+                if (!actions) {
+                  await worker.call('run', [sql, predicate.params]);
+                  continue;
+                }
+                const [, counted] = await queryNativeBatch([
+                  { sql, params: predicate.params },
+                  { sql: 'SELECT changes()', params: [] }
+                ], 2);
+                deletedDirectly += Number(counted.values?.[0]?.[0]);
+              }
+              if (actions) {
+                assertDeleteChangedOnlyItsRows(
+                  table, changesBefore, await readNativeTotalChanges(), deletedDirectly, deletedRows.length
+                );
               }
               await releaseNativeSavepoint(savepointName);
               return deletedRows;
@@ -4752,7 +5436,7 @@ export async function createNativeDatabaseConnection(
           const savepointName = createSavepointName('sp_delete_rowid_rows');
           await beginNativeSavepoint(savepointName);
           try {
-            await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
+            const actions = await assertNativeMutationHasNoUntrackedPrograms('DELETE', table);
             const insertableColumns = await getNativeInsertableColumnNames(table);
             const sizes = maxUndoSnapshotBytes !== undefined
               ? await assertNativeDeleteSnapshotWithinBudget(
@@ -4814,11 +5498,24 @@ export async function createNativeDatabaseConnection(
             if (deletedRows.length !== rowIds.length) {
               throw new Error(`Cannot delete from ${table}: one or more row identities no longer exist`);
             }
+            const changesBefore = actions ? await readNativeTotalChanges() : 0;
+            let deletedDirectly = 0;
             for (const predicate of predicates) {
-              await worker.call('run', [
-                `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-                predicate.params
-              ]);
+              const sql = `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`;
+              if (!actions) {
+                await worker.call('run', [sql, predicate.params]);
+                continue;
+              }
+              const [, counted] = await queryNativeBatch([
+                { sql, params: predicate.params },
+                { sql: 'SELECT changes()', params: [] }
+              ], 2);
+              deletedDirectly += Number(counted.values?.[0]?.[0]);
+            }
+            if (actions) {
+              assertDeleteChangedOnlyItsRows(
+                table, changesBefore, await readNativeTotalChanges(), deletedDirectly, deletedRows.length
+              );
             }
             await releaseNativeSavepoint(savepointName);
             return deletedRows;
@@ -5067,7 +5764,7 @@ export async function createNativeDatabaseConnection(
             // still active. Executing the raw body here would resolve ordinary
             // source names through TEMP first and could preview semantics that
             // the validated persistent view will never have.
-            result = await queryNativeBoundedStatement(
+            result = await queryNativePreviewRows(
               `SELECT * FROM ${escapeMainViewIdentifier(view)}`,
               columns,
               boundedLimit,
@@ -5630,10 +6327,32 @@ export async function createNativeDatabaseConnection(
 
           const tableNames = mapRowsByName<TableMetadata>(res.results[0], { identifier: 'name' });
           const identities = buildTableIdentityMap(res.results[3].values ?? []);
+          const { reasons: shadowReasons, fts3Candidates } = shadowTablesOf(res.results[3].values ?? []);
+          if (fts3Candidates.size > 0) {
+            // This build leaves FTS3 and FTS4 out, and SQLite then lists their
+            // shadow tables as ordinary tables. Only tables whose names make
+            // them one of a virtual table's get here.
+            const check = await findTablesWithMissingModules({
+              queryRows: async sql => (await callRead<NativeQueryResult>('query', [sql])).values ?? [],
+              compileStatements: async statements => {
+                const result = await worker.call<NativeCompileBatchResult>('compileBatch', [statements]);
+                if (!Array.isArray(result.errors)) {
+                  throw new Error('Native virtual-table module check returned invalid results');
+                }
+                return result.errors.map(error => error ?? undefined);
+              }
+            }, FTS3_MODULES);
+            addFts3ShadowReasons(
+              shadowReasons,
+              fts3Candidates,
+              check.checked ? new Set(check.tables.map(table => table.table)) : 'unchecked'
+            );
+          }
           const tables = tableNames.map(table => {
             const identity = identities.get(table.identifier);
             if (!identity) throw new Error(`Table not found: ${table.identifier}`);
-            return { ...table, identity };
+            const readOnlyReason = shadowReasons.get(table.identifier);
+            return { ...table, identity, ...(readOnlyReason ? { readOnlyReason } : {}) };
           });
           const views = mapRowsByName<ViewMetadata>(res.results[1], { identifier: 'name' });
           const indexes = mapRowsByName<IndexMetadata>(res.results[2], { identifier: 'name', parentTable: 'tbl_name' });
@@ -5742,9 +6461,11 @@ export async function createNativeDatabaseConnection(
          */
         writeToFile: async (
           targetPath: string,
-          signal?: AbortSignal
+          signal?: AbortSignal,
+          expected?: SaveDestination
         ): Promise<DatabaseWriteResult> => {
           signal?.throwIfAborted();
+          const source = copySource();
           let canonicalSource: string;
           let canonicalTarget: string;
           try {
@@ -5815,7 +6536,7 @@ export async function createNativeDatabaseConnection(
                 // fsync and target-generation validation have succeeded.
                 await worker.call(
                   'vacuumInto',
-                  [temporaryPath, queryTimeout],
+                  [temporaryPath, queryTimeout, ...(source === undefined ? [] : [source])],
                   queryTimeout + BOUNDED_QUERY_TRANSPORT_MARGIN_MS,
                   signal
                 );
@@ -5839,12 +6560,18 @@ export async function createNativeDatabaseConnection(
               undefined,
               undefined,
               // Staged: VACUUM INTO creates its own file.
-              true
+              true,
+              expected,
+              undefined,
+              // Where the worker can, it makes that file itself, through a
+              // descriptor of the directory made for it, and SQLite writes it
+              // through the file's own descriptor.
+              engineOutputs && process.platform !== 'win32' ? nativeEngineOutput(worker, engineOutputsShared) : undefined
             );
-            result = { requiresReopen: written.requiresReopen };
+            result = written;
             // The file now at the path, as the helper verified it: the snapshot
             // it renamed there, or this same file when it wrote into it.
-            savedIdentity = { canonicalPath: identity.canonicalPath, dev: written.installed.dev, ino: written.installed.ino };
+            savedIdentity = { ...identity, dev: written.installed.dev, ino: written.installed.ino };
             writeCompleted = true;
           } catch (error) {
             writeError = error;
@@ -5958,10 +6685,11 @@ export async function createNativeDatabaseConnection(
             );
           }
           const rowIdAliasColumn = await readNativeRowIdAliasColumn(table);
-          await assertNativeUpdateHasNoTargetTableTriggerWrites(
+          const { setsChildKeys } = await assertNativeUpdateHasNoTargetTableTriggerWrites(
             table,
             updates.map(update => update.column)
           );
+          const changesBefore = setsChildKeys ? await readNativeTotalChanges() : 0;
           if (
             rowIdAliasColumn !== undefined
             && updates.some(update => sqliteIdentifiersEqual(update.column, rowIdAliasColumn))
@@ -5973,6 +6701,12 @@ export async function createNativeDatabaseConnection(
               editLimitBytes,
               isHistoryReplay
             );
+            // Each cell's UPDATE there changed exactly its own row.
+            if (setsChildKeys) {
+              assertUpdateChangedOnlyItsRows(
+                table, changesBefore, await readNativeTotalChanges(), updates.length, updates.length
+              );
+            }
             await releaseNativeSavepoint(savepointName);
             return results;
           }
@@ -6087,8 +6821,29 @@ export async function createNativeDatabaseConnection(
             batchItems.push({ sql, paramsList });
           }
 
-          if (batchItems.length > 0) {
+          if (batchItems.length > 0 && !setsChildKeys) {
             await worker.call('execBatch', [batchItems]);
+          } else if (setsChildKeys) {
+            // Each UPDATE with its changes(), in order, within the request bounds.
+            const units = batchItems.flatMap(item => (item.paramsList ?? []).map(params => [
+              { sql: item.sql, params },
+              { sql: 'SELECT changes()', params: [] as CellValue[] }
+            ]));
+            let updatedDirectly = 0;
+            for (const group of groupConsecutive(
+              units,
+              unit => unit.reduce((bytes, query) => bytes + approximateQueryBytes(query), 0),
+              NATIVE_HISTORY_BATCH_BYTES,
+              Math.max(1, Math.floor(NATIVE_HISTORY_BATCH_ITEMS / 2))
+            )) {
+              const counted = await queryNativeBatch(group.flat(), 2);
+              for (let index = 1; index < counted.length; index += 2) {
+                updatedDirectly += Number(counted[index].values?.[0]?.[0]);
+              }
+            }
+            assertUpdateChangedOnlyItsRows(
+              table, changesBefore, await readNativeTotalChanges(), updatedDirectly, updates.length
+            );
           }
           const remainingRowIds = new Set<string>();
           for (const predicate of rowIdPredicates) {
@@ -6172,7 +6927,8 @@ export async function createNativeDatabaseConnection(
           if (typeof value !== 'function' || typeof property === 'symbol') return value;
           if (!guardedMethods.has(property)) {
             guardedMethods.set(property, (...args: unknown[]) => (
-              withCurrentFile(() => value.apply(target, args))
+              // A Save As reads the file as an open would.
+              withCurrentFile(() => value.apply(target, args), property !== 'writeToFile')
             ));
           }
           return guardedMethods.get(property);
@@ -6202,7 +6958,12 @@ export async function createNativeDatabaseConnection(
       return {
         databaseOps: operationsFacade,
         isReadOnly: readOnly,
+        file: `${identity!.dev}:${identity!.ino}`,
+        folder: openedWithin,
+        openedByName,
         onDidInvalidate: connectionInvalidationEmitter.event,
+        onFolderReplaced: (listener: (error: Error) => void) => { folderListener = listener; },
+        onFolderMoved: (listener: () => void) => { folderMovedListener = listener; },
         closeDatabase: async () => {
           if (closingChangesNothing()) await worker.call('close');
           else await worker.stopAndWait();

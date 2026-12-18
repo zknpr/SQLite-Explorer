@@ -104,6 +104,8 @@ interface PagedHarness {
     pagedSql: string[];
     /** hostIo activity recorded by the openPaged stub. */
     hostReads: Array<{ offset: number; length: number }>;
+    /** The limit (ms) of the deadline held while the rowid-span upper bound was read; undefined for none. */
+    upperBoundDeadlines: Array<number | undefined>;
     openPagedCalls: number;
     openPagedWritableCalls: number;
     lastResponseTransferCount: number;
@@ -123,6 +125,7 @@ async function createPagedHarness(options: {
     const responses: any[] = [];
     const pagedSql: string[] = [];
     const hostReads: Array<{ offset: number; length: number }> = [];
+    const upperBoundDeadlines: Array<number | undefined> = [];
     const readOnlyCapability = options.openPaged ?? 'absent';
     const writableCapability = options.openPagedWritable ?? 'absent';
     let openPagedCalls = 0;
@@ -156,6 +159,35 @@ async function createPagedHarness(options: {
                 database.run = (sql: string, ...rest: unknown[]) => {
                     pagedSql.push(sql);
                     return originalRun(sql, ...rest);
+                };
+                // The deadline handler's limit, read back with the clock held at
+                // each candidate limit past its registration.
+                let handler: (() => unknown) | undefined;
+                let registeredAt = 0;
+                const originalProgressHandler = database.progress_handler.bind(database);
+                database.progress_handler = (nOps: number | null, callback?: (() => unknown) | null) => {
+                    handler = typeof callback === 'function' ? callback : undefined;
+                    registeredAt = Date.now();
+                    return originalProgressHandler(nOps, callback);
+                };
+                const originalExec = database.exec.bind(database);
+                database.exec = (sql: string, ...rest: unknown[]) => {
+                    if (sql.includes('CAST(min(rowid) AS TEXT)')) {
+                        let limit: number | undefined;
+                        if (handler) {
+                            const now = Date.now;
+                            try {
+                                limit = [30_000, 60_000].find(candidate => {
+                                    Date.now = () => registeredAt + candidate;
+                                    return handler!() === true;
+                                }) ?? Number.POSITIVE_INFINITY;
+                            } finally {
+                                Date.now = now;
+                            }
+                        }
+                        upperBoundDeadlines.push(limit);
+                    }
+                    return originalExec(sql, ...rest);
                 };
                 return database;
             };
@@ -235,6 +267,7 @@ async function createPagedHarness(options: {
         invoke,
         pagedSql,
         hostReads,
+        upperBoundDeadlines,
         get openPagedCalls() { return openPagedCalls; },
         get openPagedWritableCalls() { return openPagedWritableCalls; },
         get lastResponseTransferCount() { return lastResponseTransferCount; }
@@ -848,6 +881,25 @@ describe('web demo worker File opens', () => {
             largeWithoutRowidCount.count >= 20000,
             'the demo must publish a safe upper bound for the large WITHOUT ROWID table'
         );
+    });
+
+    it('reads the rowid-span upper bound under the viewer\'s deadline', async () => {
+        const harness = await createPagedHarness({ openPaged: 'working' });
+        await harness.invoke(
+            'initializeDatabase',
+            'large.db',
+            initConfig({
+                file: new StubFile(gappyDbBytes, 'large.db'),
+                ...limitsAboveThreshold(gappyDbBytes),
+                pagedExactCountMaxFileBytes: 0
+            })
+        );
+        assert.deepStrictEqual(
+            { ...await harness.invoke('fetchTableCount', 'fixtures', {}) },
+            { count: 19999, isExact: false }
+        );
+        // The viewer gives up on a count after 60 s (RPC_TIMEOUT_MS).
+        assert.deepStrictEqual(harness.upperBoundDeadlines, [60_000]);
     });
 
     it('never rewrites counts on buffer storage', async () => {

@@ -56,6 +56,25 @@ export function getOversizedCellMetadata(rowIdx, colIdx) {
     return state.gridOversizedCells?.[rowIdx]?.[colIdx + getRowDataOffset()];
 }
 
+/**
+ * Why the grid leaves the selected table's rows and columns as they are, from
+ * the last schema load: a shadow table, which its virtual table keeps.
+ */
+export function getSelectedTableReadOnlyReason() {
+    if (state.selectedTableType !== 'table' || !state.selectedTable) return undefined;
+    return state.schemaCache?.tables?.find(table => table.name === state.selectedTable)?.readOnlyReason;
+}
+
+/**
+ * Why the selected object's rows and columns cannot be changed in the grid:
+ * a read-only document, a view, or a table its virtual table keeps.
+ */
+export function getTableMutationBlockReason() {
+    if (state.isReadOnly) return 'Document is read-only';
+    if (state.selectedTableType !== 'table') return 'Views are read-only';
+    return getSelectedTableReadOnlyReason();
+}
+
 export function getReadOnlyRowReason(rowIdx) {
     return state.gridReadOnlyRowReasons?.[rowIdx];
 }
@@ -126,6 +145,8 @@ export function getCellMutationBlockReason(
     colIdx,
     { allowOversizedReplacement = false } = {}
 ) {
+    const tableReason = getSelectedTableReadOnlyReason();
+    if (tableReason) return tableReason;
     const rowReason = getReadOnlyRowReason(rowIdx);
     if (rowReason) return rowReason;
     const column = state.tableColumns[colIdx];

@@ -18,11 +18,12 @@ const assetNames = [
   'sqlite-explorer-linux-x64-1.6.0.vsix',
   'sqlite-explorer-linux-arm64-1.6.0.vsix',
   'sqlite-explorer-win32-x64-1.6.0.vsix',
+  'sqlite-explorer-win32-arm64-1.6.0.vsix',
   'sqlite-explorer-1.6.0.vsix'
 ];
 
 describe('release asset selection', () => {
-  it('requires the exact five target packages plus universal in canonical order', async () => {
+  it('requires the exact target packages plus universal in canonical order', async () => {
     const { selectReleaseAssets } = await loadModule(
       '../../scripts/publish-common.mjs',
       'publish common module'
@@ -40,7 +41,7 @@ describe('release asset selection', () => {
     assert.deepStrictEqual(selected.map((asset: any) => asset.name), assetNames);
     assert.deepStrictEqual(
       selected.map((asset: any) => asset.variant.target),
-      ['darwin-x64', 'darwin-arm64', 'linux-x64', 'linux-arm64', 'win32-x64', null]
+      ['darwin-x64', 'darwin-arm64', 'linux-x64', 'linux-arm64', 'win32-x64', 'win32-arm64', null]
     );
   });
 
@@ -71,10 +72,10 @@ describe('release asset selection', () => {
         tagName: 'v1.6.0',
         assets: [
           ...assetNames.slice(1).map((name) => ({ name })),
-          { name: 'sqlite-explorer-win32-arm64-1.6.0.vsix' }
+          { name: 'sqlite-explorer-linux-armhf-1.6.0.vsix' }
         ]
       }, '1.6.0', 'sqlite-explorer'),
-      /exactly the six expected VSIX assets/
+      /exactly the 7 expected VSIX assets/
     );
   });
 });

@@ -32,6 +32,14 @@
  *   not modified: sqlite3IsReadOnly, which every INSERT, UPDATE and DELETE
  *   asks, refuses it as it refuses a system table.
  *
+ * One more change is not about math: COUNT(*) without a WHERE counts a
+ * b-tree page by page (sqlite3BtreeCount) and never calls the progress
+ * handler, through which the engine and the web demo end a statement past
+ * its deadline or when asked to stop. It now calls the handler every
+ * nProgressOps pages, as the VDBE calls it every nProgressOps instructions,
+ * and a handler that asks to stop ends the count with SQLITE_INTERRUPT, as it
+ * ends any other statement.
+ *
  * Every replacement must match exactly once, so a SQLite upgrade that moves
  * this code fails the build instead of dropping a change silently.
  */
@@ -199,6 +207,31 @@ const replacements = [
     '    if( !IsUniqueIndex(pIdx) ) continue;\n    if( pIdx->pPartIdxWhere ) continue;\n' +
     '    if( sqliteExplorerIndexUsesLibm(pParse, pIdx) ) continue;\n']
 ];
+
+// A count of a whole b-tree calls the progress handler every nProgressOps pages.
+replacements.push(
+  ['SQLITE_PRIVATE int sqlite3BtreeCount(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){\n' +
+    '  i64 nEntry = 0;                      /* Value to return in *pnEntry */\n' +
+    '  int rc;                              /* Return code */\n',
+  'SQLITE_PRIVATE int sqlite3BtreeCount(sqlite3 *db, BtCursor *pCur, i64 *pnEntry){\n' +
+    '  i64 nEntry = 0;                      /* Value to return in *pnEntry */\n' +
+    '  int rc;                              /* Return code */\n' +
+    '#ifndef SQLITE_OMIT_PROGRESS_CALLBACK\n' +
+    '  unsigned nSinceProgress = 0;         /* Pages read since the progress handler was called */\n' +
+    '#endif\n'],
+  ['  while( rc==SQLITE_OK && !AtomicLoad(&db->u1.isInterrupted) ){\n' +
+    '    int iIdx;                          /* Index of child node in parent */\n' +
+    '    MemPage *pPage;                    /* Current page of the b-tree */\n',
+  '  while( rc==SQLITE_OK && !AtomicLoad(&db->u1.isInterrupted) ){\n' +
+    '    int iIdx;                          /* Index of child node in parent */\n' +
+    '    MemPage *pPage;                    /* Current page of the b-tree */\n' +
+    '#ifndef SQLITE_OMIT_PROGRESS_CALLBACK\n' +
+    '    if( db->xProgress && db->nProgressOps>0 && ++nSinceProgress>=db->nProgressOps ){\n' +
+    '      nSinceProgress = 0;\n' +
+    '      if( db->xProgress(db->pProgressArg) ) return SQLITE_INTERRUPT;\n' +
+    '    }\n' +
+    '#endif\n']
+);
 
 /** The amalgamation with the changes above; throws when one no longer applies. */
 export function patchSqliteMath(source) {

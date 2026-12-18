@@ -62,6 +62,7 @@ it('keeps host-modal RPCs alive until their response in both transports', async 
             'saveFile',
             'selectFile',
             'exportTable',
+            'probeExportStop',
             'showInformationToast',
             'showWarningToast',
             'showErrorToast'
@@ -144,6 +145,12 @@ it('keeps every HostBridge method that opens a modal unbounded', async () => {
                     && node.name.getText(sourceFile) === 'modal'
                     && node.initializer.kind === ts.SyntaxKind.TrueKeyword
                 ) {
+                    opensModal = true;
+                    return;
+                }
+                // An edit the engine stopped at its time limit asks, in a modal
+                // dialog, whether to run it again (HostBridge#edit).
+                if (ts.isCallExpression(node) && node.expression.getText(sourceFile) === 'this.#edit') {
                     opensModal = true;
                     return;
                 }

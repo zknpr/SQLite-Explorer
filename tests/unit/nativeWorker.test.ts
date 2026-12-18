@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as v8 from 'node:v8';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import * as vscode from 'vscode';
 import { isNativeAvailable, NativeWorkerProcess } from '../../src/nativeWorker';
 import { InvocationTimeoutError } from '../../src/core/rpc';
@@ -57,6 +58,14 @@ function loadNativeWorkerFunction(
             ['error', 'fallback'],
             { MAX_NATIVE_ERROR_MESSAGE_LENGTH: 8192 }
         );
+    }
+    // The deadline of the request in progress, which runWithQueryDeadline
+    // sets and gives back: the worker keeps it beside the function.
+    if (
+        functionSource.includes('requestDeadlineAt')
+        && !Object.prototype.hasOwnProperty.call(resolvedDependencies, 'requestDeadlineAt')
+    ) {
+        resolvedDependencies.requestDeadlineAt = undefined;
     }
     if (
         functionName !== 'bindableParams'
@@ -664,6 +673,7 @@ describe('createNativeDatabaseConnection', () => {
         calls: RecordedNativeCall[];
         exportDatabase: () => Promise<Uint8Array>;
         dispose: () => void;
+        openedByName?: string;
     }> {
         const calls: RecordedNativeCall[] = [];
         const responder: RecordedNativeResponder = async call => {
@@ -696,7 +706,8 @@ describe('createNativeDatabaseConnection', () => {
             databaseOps: connection.databaseOps,
             calls,
             exportDatabase: () => bundle.workerMethods.exportDatabase() as Promise<Uint8Array>,
-            dispose: () => bundle.workerMethods[Symbol.dispose]()
+            dispose: () => bundle.workerMethods[Symbol.dispose](),
+            openedByName: connection.openedByName
         };
     }
 
@@ -714,7 +725,8 @@ describe('createNativeDatabaseConnection', () => {
         try {
             assert.deepStrictEqual(await connection.exportDatabase(), new Uint8Array([1, 2, 3]));
             assert.ok(path.isAbsolute(exportedPath));
-            assert.strictEqual(path.dirname(exportedPath).startsWith(os.tmpdir()), true);
+            // Spelled as the folder's own path, the one the runtime library opens it by.
+            assert.strictEqual(path.dirname(exportedPath).startsWith(fs.realpathSync.native(os.tmpdir())), true);
             assert.match(path.basename(path.dirname(exportedPath)), /^sqlite-explorer-export-/);
             assert.strictEqual(fs.existsSync(path.dirname(exportedPath)), false);
         } finally {
@@ -741,6 +753,264 @@ describe('createNativeDatabaseConnection', () => {
         } finally {
             connection.dispose();
         }
+    });
+
+    describe('the file a native open reports', () => {
+        const refused = /Failed to open database "TestDB": The database file was replaced/;
+
+        /**
+         * Open with `file` in the worker's reply; `identity` replaces the database file's dev and ino as Node reads them,
+         * and `onPlatform` is the platform from the reply on, when the host compares it.
+         */
+        async function openReporting(reply: Record<string, unknown>, identity?: { dev: bigint; ino: bigint }, outputChannel?: vscode.OutputChannel, onPlatform?: NodeJS.Platform) {
+            const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+            if (identity) {
+                const originalStat = fs.promises.stat;
+                mock.method(fs.promises, 'stat', async (...args: Parameters<typeof fs.promises.stat>) => {
+                    const stats = await originalStat(...args);
+                    if (!String(args[0]).endsWith('path.sqlite')) return stats;
+                    return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, identity);
+                });
+            }
+            try {
+                return await createRecordingConnection(call => {
+                    if (call.method !== 'open') return { result: { columns: [], values: [] } };
+                    if (onPlatform) Object.defineProperty(process, 'platform', { ...platform, value: onPlatform });
+                    return { result: { success: true, ...reply } };
+                }, outputChannel);
+            } finally {
+                Object.defineProperty(process, 'platform', platform);
+            }
+        }
+
+        function nodeIdentity(): string {
+            const stats = fs.statSync(path.join(tempDir, 'path.sqlite'), { bigint: true });
+            return `${BigInt.asUintN(64, stats.dev)}:${BigInt.asUintN(64, stats.ino)}`;
+        }
+
+        it('opens when the reported file is the one admitted by name', async () => {
+            fs.writeFileSync(path.join(tempDir, 'path.sqlite'), new Uint8Array());
+            const connection = await openReporting({ file: nodeIdentity() });
+            connection.dispose();
+        });
+
+        // Windows: no hard links made here; the case is macOS realpath(3)'s.
+        it('keeps a connection while the system names its file by a name in another folder', { skip: process.platform === 'win32' }, async () => {
+            const databasePath = path.join(tempDir, 'path.sqlite');
+            const other = path.join(tempDir, 'other');
+            const otherName = path.join(other, 'path.sqlite');
+            const realpath = fs.promises.realpath;
+            /** Opens the file, then answers realpath of its path with the other name, as macOS can for such a file. */
+            const openWithTwoNames = async () => {
+                fs.rmSync(other, { recursive: true, force: true });
+                fs.writeFileSync(databasePath, new Uint8Array());
+                fs.mkdirSync(other);
+                fs.linkSync(databasePath, otherName);
+                const connection = await openReporting({ file: nodeIdentity() });
+                mock.method(fs.promises, 'realpath', async (...args: Parameters<typeof fs.promises.realpath>) =>
+                    String(args[0]) === databasePath && fs.existsSync(otherName) ? otherName : realpath(...args));
+                return connection;
+            };
+            const kept = await openWithTwoNames();
+            try {
+                await kept.databaseOps.executeQuery('SELECT 1');
+                await kept.databaseOps.executeQuery('SELECT 1');
+            } finally {
+                kept.dispose();
+                mock.restoreAll();
+            }
+            // Its path comes to lead to the other name through a link: refused, as before.
+            const linked = await openWithTwoNames();
+            try {
+                fs.rmSync(databasePath);
+                fs.symlinkSync(otherName, databasePath);
+                await assert.rejects(linked.databaseOps.executeQuery('SELECT 1'), /The database file was replaced/);
+            } finally {
+                linked.dispose();
+                mock.restoreAll();
+            }
+            // Another file at its path: refused, as before.
+            fs.rmSync(databasePath);
+            const replaced = await openWithTwoNames();
+            try {
+                fs.rmSync(databasePath);
+                fs.writeFileSync(databasePath, new Uint8Array());
+                await assert.rejects(replaced.databaseOps.executeQuery('SELECT 1'), /The database file was replaced/);
+            } finally {
+                replaced.dispose();
+                mock.restoreAll();
+            }
+        });
+
+        it('accepts an open reply without a file field (control)', async () => {
+            const connection = await openReporting({});
+            connection.dispose();
+        });
+
+        it('logs the runtime library error once', async () => {
+            const lines: string[] = [];
+            const outputChannel = { appendLine: (line: string) => lines.push(line) } as unknown as vscode.OutputChannel;
+            const connection = await openReporting({ fileCheckError: 'library missing' }, undefined, outputChannel);
+            connection.dispose();
+            assert.strictEqual(lines.filter(line => line.includes('library missing')).length, 1);
+        });
+
+        /** Runs `step` with the database's folder open to every account, as it was afterwards. */
+        async function inSharedFolder<T>(step: () => Promise<T>): Promise<T> {
+            const mode = fs.statSync(tempDir).mode & 0o7777;
+            fs.chmodSync(tempDir, 0o777);
+            try {
+                return await step();
+            } finally {
+                fs.chmodSync(tempDir, mode);
+            }
+        }
+
+        // Windows: no folder is named there, and a mode does not say who may rename in a folder.
+        it('names a folder other accounts may rename in when the runtime library could not check the open', { skip: process.platform === 'win32' }, async () => {
+            const connection = await inSharedFolder(() => openReporting({ fileCheckError: 'library missing' }));
+            connection.dispose();
+            assert.strictEqual(connection.openedByName, tempDir);
+        });
+
+        it('names no folder for an open the runtime library checked, in a folder other accounts may rename in (control)', async () => {
+            fs.writeFileSync(path.join(tempDir, 'path.sqlite'), new Uint8Array());
+            const connection = await inSharedFolder(() => openReporting({ file: nodeIdentity() }));
+            connection.dispose();
+            assert.strictEqual(connection.openedByName, undefined);
+        });
+
+        it('names no folder where only this account may rename on the way to the file (control)', { skip: process.platform === 'win32' }, async () => {
+            const connection = await openReporting({ fileCheckError: 'library missing' });
+            connection.dispose();
+            assert.strictEqual(connection.openedByName, undefined);
+        });
+
+        for (const [label, file] of [
+            ['no record', null],
+            ['an empty record', ''],
+            ['a record without an inode', '12:'],
+            ['a signed record', '-1:5'],
+            ['a record with three parts', '1:2:3'],
+            ['a number', 5]
+        ] as const) {
+            it(`refuses an open whose worker reports ${label}`, async () => {
+                await assert.rejects(openReporting({ file }), refused);
+            });
+        }
+
+        it('refuses an open whose worker reports another file', async () => {
+            fs.writeFileSync(path.join(tempDir, 'path.sqlite'), new Uint8Array());
+            const [dev, ino] = nodeIdentity().split(':');
+            await assert.rejects(openReporting({ file: `${dev}:${BigInt(ino) + 1n}` }), refused);
+        });
+
+        it('compares numbers past 2^53 and numbers Node reads as negative exactly', async () => {
+            const identity = { dev: 2n ** 53n + 1n, ino: -5n };
+            const connection = await openReporting({ file: `${2n ** 53n + 1n}:${2n ** 64n - 5n}` }, identity);
+            connection.dispose();
+            mock.restoreAll();
+            // The same two numbers as doubles; the dev differs by one.
+            await assert.rejects(openReporting({ file: `${2n ** 53n}:${2n ** 64n - 5n}` }, identity), refused);
+        });
+
+        // On Windows a volume that does not report its serial number reads as device 0.
+        for (const [label, nodeDevice, reportedDevice] of [
+            ['Node reads the device as 0', 0n, 3405691582n],
+            ['the runtime reports the device as 0', 3405691582n, 0n]
+        ] as const) {
+            it(`decides on the file index on Windows when ${label}`, async () => {
+                const identity = { dev: nodeDevice, ino: 41n };
+                const connection = await openReporting({ file: `${reportedDevice}:41` }, identity, undefined, 'win32');
+                connection.dispose();
+                mock.restoreAll();
+                await assert.rejects(openReporting({ file: `${reportedDevice}:42` }, identity, undefined, 'win32'), refused);
+                mock.restoreAll();
+                // Control: elsewhere device 0 is a device number like any other.
+                await assert.rejects(openReporting({ file: `${reportedDevice}:41` }, identity, undefined, 'linux'), refused);
+            });
+        }
+
+        it('refuses on Windows two known devices that differ', async () => {
+            await assert.rejects(openReporting({ file: '8:41' }, { dev: 7n, ino: 41n }, undefined, 'win32'), refused);
+        });
+
+        it('opens on Windows when the worker reports no record, and says so once', async () => {
+            const lines: string[] = [];
+            const outputChannel = { appendLine: (line: string) => lines.push(line) } as unknown as vscode.OutputChannel;
+            const connection = await openReporting({ file: null }, { dev: 0n, ino: 41n }, outputChannel, 'win32');
+            connection.dispose();
+            assert.strictEqual(lines.filter(line => line.includes('none was recorded')).length, 1);
+            mock.restoreAll();
+            // Control: elsewhere no record is refused.
+            await assert.rejects(openReporting({ file: null }, { dev: 0n, ino: 41n }, undefined, 'linux'), refused);
+        });
+
+        describe('further connections the worker opens by path', () => {
+            const onDatabaseFile = loadNativeWorkerFunction('onDatabaseFile', ['file'], { databaseFile: '1:2' });
+
+            function fakeConnection() {
+                const connection = {
+                    statements: [] as string[],
+                    closed: false,
+                    all: async (sql: string) => { connection.statements.push(sql); return []; },
+                    close: () => { connection.closed = true; }
+                };
+                return connection;
+            }
+
+            it('are on the main connection\'s file only when their record names it', () => {
+                assert.strictEqual(onDatabaseFile('1:2'), true);
+                assert.strictEqual(onDatabaseFile('1:3'), false);
+                assert.strictEqual(onDatabaseFile(null), false);
+                // Control: the runtime library was not loaded.
+                assert.strictEqual(loadNativeWorkerFunction('onDatabaseFile', ['file'], { databaseFile: undefined })(null), true);
+                // The main connection's file has no record: only a further one with no record is on it.
+                const unrecorded = loadNativeWorkerFunction('onDatabaseFile', ['file'], { databaseFile: null });
+                assert.strictEqual(unrecorded(null), true);
+                assert.strictEqual(unrecorded('1:2'), false);
+            });
+
+            for (const [label, file] of [['no record', null], ['another file', '1:3'], ['the main file', '1:2']] as const) {
+                it(`admits a cell read session's connection by its record (${label})`, () => {
+                    const connection = fakeConnection();
+                    const open = loadNativeWorkerFunction('openReadOnlyOnDatabaseFile', ['path'], {
+                        onDatabaseFile, openRecordingFile: () => ({ connection, file }), Database: function () {}
+                    });
+                    if (file === '1:2') {
+                        assert.strictEqual(open('/database.sqlite'), connection);
+                        assert.strictEqual(connection.closed, false);
+                    } else {
+                        assert.throws(() => open('/database.sqlite'), /database file changed/);
+                        assert.strictEqual(connection.closed, true);
+                    }
+                });
+
+                it(`admits the second connection by its record (${label})`, async () => {
+                    const connection = fakeConnection();
+                    const open = loadNativeWorkerFunction('openAsyncDatabase', ['path'], {
+                        closeAsyncDatabase: async () => {},
+                        asyncCapabilityProbed: true,
+                        asyncCapabilitySupported: true,
+                        AsyncDatabase: function () {},
+                        openRecordingFile: () => ({ connection, file }),
+                        onDatabaseFile,
+                        LOCK_WAIT_MS: 600,
+                        probeAsyncDatabase: async () => true,
+                        asyncDb: undefined,
+                        console: { error: () => {} }
+                    });
+                    await open('/database.sqlite');
+                    if (file === '1:2') {
+                        assert.deepStrictEqual(connection.statements, ['PRAGMA busy_timeout = 600']);
+                        assert.strictEqual(connection.closed, false);
+                    } else {
+                        assert.deepStrictEqual(connection.statements, []);
+                        assert.strictEqual(connection.closed, true);
+                    }
+                });
+            }
+        });
     });
 
     it('routes generated export spool statements through one interruptible native connection', async () => {
@@ -1014,6 +1284,31 @@ describe('createNativeDatabaseConnection', () => {
         }
     });
 
+    it('raises the write deadline to a queryTimeout longer than the fixed one', async () => {
+        const queryTimeout = 45_000;
+        const connection = await createRecordingConnection(async call => {
+            if (isRowIdAliasMetadataCall(call)) return noRowIdAliasResponse();
+            if (isPostUpdateRowIdCall(call)) return updatedRowIdResponse(1);
+            const sql = String(call.args[0]);
+            if (call.method === 'query' && sql.startsWith('SELECT "type", "wr" FROM pragma.pragma_table_list')) {
+                return { result: { columns: ['type', 'wr'], values: [['table', 0]] } };
+            }
+            return { result: { changes: 1, lastInsertRowId: 1 } };
+        }, undefined, queryTimeout);
+        try {
+            connection.calls.length = 0;
+            await connection.databaseOps.updateCell('items', 1, 'name', 'two');
+            assert.ok(connection.calls.some(call => call.method === 'run' && /^UPDATE /.test(String(call.args[0]))));
+            // Reads get queryTimeout, and writes with the reads inside them get it too.
+            assert.deepStrictEqual(
+                connection.calls.filter(call => call.timeoutMs !== queryTimeout).map(call => call.method),
+                []
+            );
+        } finally {
+            connection.dispose();
+        }
+    });
+
     it('preserves typeless INTEGER cast flags in native primary-key cell locators', async () => {
         const metadata = { storageClass: 'blob', byteLength: 4 };
         const connection = await createRecordingConnection(call => {
@@ -1234,40 +1529,43 @@ describe('createNativeDatabaseConnection', () => {
         ['SET NULL', 'set-null'],
         ['SET DEFAULT', 'set-default']
     ] as const) {
-        it(`rejects a native ON UPDATE ${action} action before issuing the edit`, async () => {
-            const connection = await createRecordingConnection(
-                call => {
-                    if (isRowIdAliasMetadataCall(call)) return noRowIdAliasResponse();
-                    if (isPostUpdateRowIdCall(call)) return updatedRowIdResponse(2);
-                    return { result: { changes: 1, lastInsertRowId: 1 } };
-                },
-                undefined,
-                30000,
-                false,
-                () => foreignKeyUpdateGuardResponse(assignment)
-            );
-            try {
-                connection.calls.length = 0;
-                await assert.rejects(
-                    connection.databaseOps.updateCell(
-                        'native_fk_parent',
-                        1,
-                        'id',
-                        2
-                    ),
-                    /foreign-key.*UPDATE.*undo history|UPDATE.*foreign-key.*undo history/i
+        // One connection per test: each mocks spawn, and the mocks are restored after the test.
+        for (const [after, kept] of [[11, true], [12, false]] as const) {
+            it(`${kept ? 'keeps' : 'refuses'} a native ON UPDATE ${action} edit where total_changes() shows ${kept ? 'no row changed but its own' : 'another row changed'}`, async () => {
+                let totalReads = 0;
+                const connection = await createRecordingConnection(
+                    call => {
+                        if (isRowIdAliasMetadataCall(call)) return noRowIdAliasResponse();
+                        if (isPostUpdateRowIdCall(call)) return updatedRowIdResponse(2);
+                        if (call.method === 'query' && call.args[0] === 'SELECT total_changes()') {
+                            return { result: { columns: ['total_changes()'], values: [[totalReads++ === 0 ? 10 : after]] } };
+                        }
+                        return { result: { changes: 1, lastInsertRowId: 1 } };
+                    },
+                    undefined,
+                    30000,
+                    false,
+                    () => foreignKeyUpdateGuardResponse(assignment)
                 );
-                assert.strictEqual(
-                    connection.calls.some(call => (
-                        call.method === 'run'
-                        && /^UPDATE /.test(String(call.args[0]))
-                    )),
-                    false
-                );
-            } finally {
-                connection.dispose();
-            }
-        });
+                try {
+                    connection.calls.length = 0;
+                    const edit = connection.databaseOps.updateCell('native_fk_parent', 1, 'id', 2);
+                    if (kept) {
+                        assert.strictEqual(await edit, 2);
+                    } else {
+                        await assert.rejects(edit, /has dependent rows that a foreign-key action would change/);
+                    }
+                    const sql = connection.calls.map(call => String(call.args?.[0] ?? ''));
+                    const update = sql.findIndex(text => /^UPDATE /.test(text));
+                    const reads = sql.flatMap((text, index) => text === 'SELECT total_changes()' ? [index] : []);
+                    assert.strictEqual(reads.length, 2);
+                    assert.ok(reads[0] < update && update < reads[1]);
+                    assert.strictEqual(sql.some(text => /^ROLLBACK( TO |$)/.test(text)), !kept);
+                } finally {
+                    connection.dispose();
+                }
+            });
+        }
     }
 
     it('allows a native ON UPDATE CASCADE program that propagates the new parent key', async () => {
@@ -4185,6 +4483,29 @@ describe('NativeWorkerProcess', () => {
                 if (plan) (worker as any).handleMessage({ id: plan.id, error: 'test cleanup' });
                 await pending.catch(() => {});
             }
+            worker.stop();
+        }
+    });
+
+    it('gives a refusal of a file beside the database without the tag that names its request, which every other error keeps', async () => {
+        const worker = new NativeWorkerProcess('/fake/bin', '/fake/script');
+        (worker as any).process = { stdin: new PassThrough(), kill: () => {} };
+        const answered = (method: string, reply: Record<string, unknown>): Promise<any> => {
+            const outcome = worker.call(method, ['SELECT 1']).then(() => undefined, (error: unknown) => error);
+            (worker as any).handleMessage({ id: (worker as any).messageId, ...reply });
+            return outcome;
+        };
+        try {
+            const refusal = "SQLite Explorer does not use '/folder/a.db-wal', which SQLite would take as part of the database: it belongs to another account.";
+            const refused = await answered('open', { error: `[open] ${refusal}`, sidecar: true });
+            assert.strictEqual(refused.message, refusal);
+            assert.strictEqual(refused.code, 'ERR_JOURNAL_RECOVERY_REFUSED');
+            assert.strictEqual(refused.workerText, `[open] ${refusal}`);
+            const failed = await answered('query', { error: '[query] SQL logic error' });
+            assert.strictEqual(failed.message, '[query] SQL logic error');
+            assert.strictEqual(failed.code, undefined);
+            assert.strictEqual((worker as any).pendingRequests.size, 0);
+        } finally {
             worker.stop();
         }
     });

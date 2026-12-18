@@ -2,6 +2,10 @@ import './vscode_mock_setup';
 
 import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   connectWorkerPort,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -11,16 +15,29 @@ import {
 import { runReadSnapshot } from '../../src/core/operation-serializer';
 import type { DatabaseOperations } from '../../src/core/types';
 import type { DatabaseConnectionBundle } from '../../src/connectionTypes';
+import { checkBeforeReading } from '../../src/databaseFileSizeLimit';
+import { endingWait, noteLockHeld } from '../../src/heldLocks';
 
 // 1. Mock module cache before importing the module under test
 const moduleCache = require('module')._cache;
 
 let connectionFailed = false;
 let workerTerminated = false;
+/** Set: a worker asked to end does not, until `endStuckWorker`. */
+let workerEndsStuck = false;
+let stuckExits: (() => void)[] = [];
+const endStuckWorker = (): void => {
+  workerEndsStuck = false;
+  for (const exit of stuckExits.splice(0)) exit();
+};
+// What the extension host handed the last worker thread it made.
+let lastWorkerData: unknown;
 let wasmWorkerCreationCount = 0;
 let wasmWorkerTerminationCount = 0;
 let exposedWorkerMethods: string[] = [];
 let workerProxy: Record<string, (...args: any[]) => any> = {};
+/** Each edit the factory sent with the moment it stops waiting for it. */
+let editCallsWithHostWait: Array<{ method: string; at: number; afterMs: number }> = [];
 let workerTimeoutPolicy: ((methodName: string, parameters: readonly unknown[]) => number) | undefined;
 let pagedHostSaveCalls: unknown[][] = [];
 let nativeAvailable = false;
@@ -74,7 +91,20 @@ Module.prototype.require = function(id: string) {
                 .__pendingInvocations;
               return proxy;
             }
-            return workerProxy;
+            // The worker's endpoint runs an edit sent with the host's wait as
+            // the method it names (createWorkerEndpoint's withinHostWait).
+            return new Proxy({}, {
+              get: (_target, property) => {
+                if (property === 'withinHostWait' && !workerProxy.withinHostWait) {
+                  return (method: string, args: unknown[], at: number, afterMs: number) => {
+                    editCallsWithHostWait.push({ method, at, afterMs });
+                    return workerProxy[method](...args);
+                  };
+                }
+                return workerProxy[property as string];
+              },
+              has: (_target, property) => property in workerProxy
+            });
           },
           DEFAULT_INVOCATION_TIMEOUT_MS,
           rejectPendingInvocations,
@@ -98,15 +128,26 @@ Module.prototype.require = function(id: string) {
     if (id.endsWith('platform/threadPool')) {
         return {
           Worker: class Worker {
-            constructor() { wasmWorkerCreationCount++; }
+            #exits: (() => void)[] = [];
+            threadId = 7;
+            constructor(_script?: unknown, options?: { workerData?: unknown }) {
+              wasmWorkerCreationCount++;
+              lastWorkerData = options?.workerData;
+            }
             terminate() {
               workerTerminated = true;
+              // Node says 'exit' once a thread it ended has ended.
+              const exits = this.#exits.splice(0);
+              if (workerEndsStuck) stuckExits.push(...exits);
+              else for (const exit of exits) queueMicrotask(exit);
               wasmWorkerTerminationCount++;
             }
             // Node accepts postMessage after termination without replying.
             // Keep that transport behavior while exercising the real RPC code.
             postMessage(data: typeof postedWorkerMessages[number]) { postedWorkerMessages.push(data); }
             on(_event: string, handler: (data: unknown) => void) { workerMessageHandler = handler; }
+            // The extension host ends a worker's save children at its 'exit' (saveChildHost.ts).
+            once(event: string, listener: () => void) { if (event === 'exit') this.#exits.push(listener); }
             addEventListener() {}
           }
         };
@@ -130,6 +171,7 @@ Module.prototype.require = function(id: string) {
     }
     if (id.endsWith('pagedWritableSave')) {
         return {
+          JOURNAL_RECOVERY_REFUSED: 'ERR_JOURNAL_RECOVERY_REFUSED',
           writePagedWritableOverlayToFile: async (...args: unknown[]) => {
             pagedHostSaveCalls.push(args);
             return { requiresReopen: true };
@@ -242,6 +284,146 @@ describe('workerFactory error path tests', () => {
     }
   });
 
+  // A local database reached through a link: a URI for the link, and a
+  // workspace.fs.stat that reports what is on disk.
+  function linkedDatabase(t: { after(fn: () => void): void }) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'linked-wal-'));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(directory, 'sub'));
+    const target = path.join(directory, 'sub', 'real.sqlite');
+    fs.writeFileSync(target, Buffer.alloc(2048));
+    const link = path.join(directory, 'link.sqlite');
+    fs.symlinkSync(target, link);
+    mock.method(mockVscode.workspace.fs, 'stat', async (uri: { fsPath: string }) => {
+      try {
+        return { size: fs.statSync(uri.fsPath).size };
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ENOENT') {
+          throw Object.assign(new Error('not found'), { code: 'FileNotFound' });
+        }
+        throw error;
+      }
+    });
+    const uri = {
+      scheme: 'file',
+      fsPath: link,
+      path: link,
+      with({ path: nextPath }: { path: string }) {
+        return { ...this, path: nextPath, fsPath: nextPath };
+      }
+    } as any;
+    return { target, uri };
+  }
+
+  async function readOnlyModeRequested(uri: unknown): Promise<boolean | undefined> {
+    let requested: boolean | undefined;
+    workerProxy.initializeDatabase = async (_name, transferred) => {
+      requested = transferred.value.readOnlyMode;
+      return { isReadOnly: requested, storage: 'memory' };
+    };
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any);
+    try {
+      await bundle.establishConnection(uri, 'link.sqlite');
+    } finally {
+      bundle.workerMethods[Symbol.dispose]();
+    }
+    return requested;
+  }
+
+  const LINKS = process.platform === 'win32' ? 'links need extra rights on Windows' : false;
+
+  it('opens a linked local database read-only when the -wal beside the file the link leads to holds frames', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    fs.writeFileSync(`${target}-wal`, Buffer.alloc(32 + 24 + 4096));
+    assert.strictEqual(await readOnlyModeRequested(uri), true);
+  });
+
+  it('tells the worker when the frames are beside the file a link leads to and not beside the link', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    const told = async (at: unknown) => {
+      let besideTarget: unknown;
+      workerProxy.initializeDatabase = async (_name, transferred) => {
+        besideTarget = transferred.value.walFramesBesideTargetOnly;
+        return { isReadOnly: transferred.value.readOnlyMode, storage: 'paged' };
+      };
+      const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any);
+      try {
+        await bundle.establishConnection(at, 'link.sqlite');
+      } finally {
+        bundle.workerMethods[Symbol.dispose]();
+      }
+      return besideTarget;
+    };
+    fs.writeFileSync(`${target}-wal`, Buffer.alloc(32 + 24 + 4096));
+    assert.strictEqual(await told(uri), true);
+    // Control: frames beside the path as given, and no frames, as before.
+    assert.strictEqual(await told({ ...uri, fsPath: target, path: target }), false);
+    fs.writeFileSync(`${target}-wal`, Buffer.alloc(0));
+    assert.strictEqual(await told(uri), false);
+  });
+
+  it('refuses a linked local database over the size limit when the -wal beside the file the link leads to holds frames', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    fs.writeFileSync(`${target}-wal`, Buffer.alloc(32 + 24 + 4096));
+    maximumFileSizeBytes = 1024;
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any);
+    try {
+      await assert.rejects(() => bundle.establishConnection(uri, 'link.sqlite'), /uncheckpointed WAL data/);
+    } finally {
+      bundle.workerMethods[Symbol.dispose]();
+    }
+  });
+
+  it('refuses a local database over the size limit when the -wal beside its path holds frames, as before', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    fs.writeFileSync(`${target}-wal`, Buffer.alloc(32 + 24 + 4096));
+    maximumFileSizeBytes = 1024;
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any);
+    try {
+      await assert.rejects(() => bundle.establishConnection({ ...uri, fsPath: target, path: target }, 'real.sqlite'), /uncheckpointed WAL data/);
+    } finally {
+      bundle.workerMethods[Symbol.dispose]();
+    }
+  });
+
+  it('opens a local database read-only, naming its rollback journal, where a link or a pipe is at the journal\'s name', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+    const elsewhere = `${target}.elsewhere`;
+    fs.writeFileSync(elsewhere, '');
+    for (const [label, make] of [
+      ['a link', () => fs.symlinkSync(elsewhere, `${target}-journal`)],
+      ['a pipe', () => execFileSync('mkfifo', [`${target}-journal`])]
+    ] as const) {
+      fs.rmSync(`${target}-journal`, { force: true });
+      make();
+      warnings.mock.resetCalls();
+      outputLines.length = 0;
+      assert.strictEqual(await readOnlyModeRequested(uri), true, label);
+      assert.match(String(warnings.mock.calls.at(-1)?.arguments[0]), /opened read-only: the name of its rollback journal/, label);
+      assert.ok(outputLines.some(line => line.includes(`'${fs.realpathSync(target)}-journal' is not a regular file`)), label);
+    }
+    // Control: a link whose text is /dev/null, an empty file and no journal open writable, as before.
+    for (const make of [
+      () => fs.symlinkSync('/dev/null', `${target}-journal`),
+      () => fs.writeFileSync(`${target}-journal`, ''),
+      () => {}
+    ]) {
+      fs.rmSync(`${target}-journal`, { force: true });
+      make();
+      assert.strictEqual(await readOnlyModeRequested(uri), false);
+    }
+  });
+
+  it('opens a linked local database writable beside no -wal, an empty one or a header-only one, as before', { skip: LINKS }, async (t) => {
+    const { target, uri } = linkedDatabase(t);
+    assert.strictEqual(await readOnlyModeRequested(uri), false);
+    for (const wal of [Buffer.alloc(0), Buffer.alloc(32)]) {
+      fs.writeFileSync(`${target}-wal`, wal);
+      assert.strictEqual(await readOnlyModeRequested(uri), false);
+    }
+  });
+
   it('forwards Create Table options through the desktop WASM facade', async () => {
     const calls: unknown[][] = [];
     workerProxy.createTable = async (...args: unknown[]) => { calls.push(args); return {}; };
@@ -315,6 +497,190 @@ describe('workerFactory error path tests', () => {
       assert.strictEqual(workerTerminated, true);
       assert.strictEqual(maximumFileSizeBytes, 1024);
     } finally { bundle.workerMethods[Symbol.dispose](); }
+  });
+
+  it('opens read-only on WebAssembly, its engine as for edits and saying why, a database the native engine refuses for a file beside it', async () => {
+    nativeAvailable = true;
+    localFileWritable = true;
+    let nativeOpens = 0;
+    const refusal = Object.assign(
+      new Error("SQLite Explorer does not use '/test/db.sqlite-wal', which SQLite would take as part of the database: it belongs to another account."),
+      { code: 'ERR_JOURNAL_RECOVERY_REFUSED' }
+    );
+    const nativeError = new Error('Failed to open database "db.sqlite": refused', { cause: refusal });
+    nativeBundleFactory = async () => ({
+      workerMethods: { [Symbol.dispose]() {} },
+      establishConnection: async () => { nativeOpens++; throw nativeError; }
+    });
+    let requestedReadOnly: boolean | undefined;
+    workerProxy.initializeDatabase = async (_name, transferred) => {
+      requestedReadOnly = transferred.value.readOnlyMode;
+      return { isReadOnly: requestedReadOnly, storage: 'memory' };
+    };
+    const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extension' });
+    try {
+      const connected = await bundle.establishConnection(testDbUri(), 'db.sqlite');
+      assert.strictEqual(nativeOpens, 1);
+      assert.strictEqual(wasmWorkerCreationCount, 1);
+      assert.strictEqual(requestedReadOnly, false);
+      assert.strictEqual(connected.isReadOnly, true);
+      assert.strictEqual(connected.besideRefused, true);
+      assert.deepStrictEqual(outputLines.filter(line => /falling back to WASM/.test(line)), []);
+      assert.ok(outputLines.some(line => line.includes(refusal.message)));
+      // The log is refused and holds nothing: another program has the database open.
+      assert.deepStrictEqual(warnings.mock.calls.map(call => call.arguments[0]), ['{0} is opened read-only: SQLite Explorer does not use a file beside it that SQLite would take as part of the database (the output channel says why). If a program has the database open, close it, then reopen the database here. Save As makes a copy that can be edited.']);
+    } finally { bundle.workerMethods[Symbol.dispose](); }
+  });
+
+  it('writes down why the native engine refused a file beside a database that WebAssembly opens read-only for a reason of its own, and says that reason alone', async () => {
+    nativeAvailable = true;
+    localFileWritable = true;
+    const refusal = Object.assign(
+      new Error("SQLite Explorer does not use '/test/db.sqlite-wal', which SQLite would take as part of the database: it belongs to another account."),
+      { code: 'ERR_JOURNAL_RECOVERY_REFUSED' }
+    );
+    nativeBundleFactory = async () => ({
+      workerMethods: { [Symbol.dispose]() {} },
+      establishConnection: async () => { throw new Error('Failed to open database "db.sqlite": refused', { cause: refusal }); }
+    });
+    // The worker opens the file read-only, as it does page-on-demand.
+    workerProxy.initializeDatabase = async () => ({ isReadOnly: true, storage: 'paged' });
+    const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extension' });
+    try {
+      const connected = await bundle.establishConnection(testDbUri(), 'db.sqlite');
+      assert.strictEqual(connected.isReadOnly, true);
+      assert.strictEqual(connected.besideRefused, undefined);
+      assert.ok(outputLines.some(line => line.includes(refusal.message)));
+      assert.ok(warnings.mock.calls.every(call => !/does not use a file beside it/.test(String(call.arguments[0]))));
+      assert.match(String(warnings.mock.calls.at(-1)?.arguments[0]), /page-on-demand as read-only/);
+    } finally { bundle.workerMethods[Symbol.dispose](); }
+  });
+
+  // The native engine's refusal of a file beside the database, as natives/native-worker.js words it.
+  const refusalOf = (name: string, reason: string) => Object.assign(
+    new Error(`SQLite Explorer does not use '${name}', which SQLite would take as part of the database: ${reason}`),
+    { code: 'ERR_JOURNAL_RECOVERY_REFUSED' }
+  );
+  const WRITERS_REASON = "it can be changed by accounts that cannot change the database. Give it the same permissions as the database and none inherited from its folder (or ask its owner to), then open the database again.";
+  const WIDER_REASON = "it can be changed by accounts that cannot change the database. Give it the same permissions as the database and none inherited from its folder (or ask its owner to), or use Save As to a folder only you can change.";
+  const OWNER_REASON = "it belongs to another account, which the database's owner and permissions do not let change the database. Ask the person who uses that account about it, or copy the database file alone into a folder of your own and open the copy.";
+  const FRAMES_NOTICE = {
+    permissions: "{0} is opened read-only, without the changes still in its write-ahead log: SQLite Explorer does not use '{1}' (the output channel says why). If a program has the database open, close it, then reopen the database here. If none has, open the database once with the program that wrote it, or give '{1}' the same permissions as the database and none inherited from its folder, then reopen it here.",
+    named: "{0} is opened read-only, without the changes still in its write-ahead log: SQLite Explorer does not use '{1}' (the output channel says why). If a program has the database open, close it, then reopen the database here. If none has, open the database once with the program that wrote it, then reopen it here.",
+    unnamed: '{0} is opened read-only, without the changes still in its write-ahead log: SQLite Explorer does not use a file beside it that SQLite would take as part of the database (the output channel says why). If a program has the database open, close it, then reopen the database here. If none has, open the database once with the program that wrote it, then reopen it here.'
+  };
+  const WAL_NOTICE = '{0} has WAL changes the WebAssembly SQLite backend cannot read, so it is opened read-only and the data shown may be incomplete. Run "PRAGMA wal_checkpoint(TRUNCATE)" on the database (or close the program writing to it), then reopen it.';
+  const BESIDE_NOTICE = '{0} is opened read-only: SQLite Explorer does not use a file beside it that SQLite would take as part of the database (the output channel says why). Save As makes a copy that can be edited.';
+  const HELD_NOTICE = '{0} is opened read-only: SQLite Explorer does not use a file beside it that SQLite would take as part of the database (the output channel says why). If a program has the database open, close it, then reopen the database here. Save As makes a copy that can be edited.';
+
+  /**
+   * Opens db.sqlite, whose -wal is `walBytes` long, on WebAssembly once the
+   * native engine refused `refusal`, or on WebAssembly alone without one:
+   * what the open returned, the notices shown, and the arguments of a text.
+   */
+  async function openBeside(refusal: Error | undefined, walBytes: number) {
+    nativeAvailable = refusal !== undefined;
+    localFileWritable = true;
+    nativeBundleFactory = async () => ({
+      workerMethods: { [Symbol.dispose]() {} },
+      establishConnection: async () => { throw new Error('Failed to open database "db.sqlite": refused', { cause: refusal }); }
+    });
+    mock.method(mockVscode.workspace.fs, 'stat', async (uri: { path: string }) => ({ size: uri.path.endsWith('-wal') ? walBytes : 2048 }));
+    workerProxy.initializeDatabase = async (_name, transferred) => ({ isReadOnly: transferred.value.readOnlyMode, storage: 'memory' });
+    const texts = mock.method(mockVscode.l10n, 't', (key: string) => key);
+    const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extension' });
+    try {
+      const connected = await bundle.establishConnection(testDbUri(), 'db.sqlite');
+      return {
+        connected,
+        shown: warnings.mock.calls.map(call => String(call.arguments[0])),
+        argumentsOf: (key: string) => texts.mock.calls.find(call => call.arguments[0] === key)?.arguments.slice(1)
+      };
+    } finally { bundle.workerMethods[Symbol.dispose](); }
+  }
+
+  for (const [reason, notice] of [[WRITERS_REASON, FRAMES_NOTICE.permissions], [WIDER_REASON, FRAMES_NOTICE.permissions], [OWNER_REASON, FRAMES_NOTICE.named]] as const) {
+    it(`says how to open for edits, without the advice to checkpoint, a database whose log holds changes once the native engine refused its log for ${reason === OWNER_REASON ? 'its owner' : 'the accounts that can change it'}`, async () => {
+      const refusal = refusalOf('/test/db.sqlite-wal', reason);
+      const { connected, shown, argumentsOf } = await openBeside(refusal, 4096);
+      assert.deepStrictEqual(shown, [notice]);
+      assert.deepStrictEqual(argumentsOf(notice), ['db.sqlite', 'db.sqlite-wal']);
+      assert.ok(outputLines.some(line => line.includes(refusal.message)));
+      assert.deepStrictEqual(outputLines.filter(line => /wal_checkpoint/.test(line)), []);
+      assert.strictEqual(connected.isReadOnly, true);
+      assert.strictEqual(connected.besideRefused, undefined);
+      assert.strictEqual(connected.walFramesUnread, true);
+    });
+  }
+
+  it('says how to open for edits a database whose log holds changes once the native engine refused a file beside it it does not name', async () => {
+    const refusal = Object.assign(new Error('The files beside the database could not be checked.'), { code: 'ERR_JOURNAL_RECOVERY_REFUSED' });
+    const { connected, shown, argumentsOf } = await openBeside(refusal, 4096);
+    assert.deepStrictEqual(shown, [FRAMES_NOTICE.unnamed]);
+    assert.deepStrictEqual(argumentsOf(FRAMES_NOTICE.unnamed), ['db.sqlite']);
+    assert.strictEqual(connected.walFramesUnread, true);
+  });
+
+  for (const suffix of ['-wal', '-shm']) {
+    it(`says to close the program that has it open, for a database the native engine refused its ${suffix} beside and whose log holds no changes`, async () => {
+      const { connected, shown } = await openBeside(refusalOf(`/test/db.sqlite${suffix}`, OWNER_REASON), 0);
+      assert.deepStrictEqual(shown, [HELD_NOTICE]);
+      assert.strictEqual(connected.isReadOnly, true);
+      assert.strictEqual(connected.besideRefused, true);
+      assert.strictEqual(connected.walFramesUnread, undefined);
+    });
+  }
+
+  it('keeps its notice for a database the native engine refused its rollback journal beside', async () => {
+    const { connected, shown } = await openBeside(refusalOf('/test/db.sqlite-journal', OWNER_REASON), 0);
+    assert.strictEqual(connected.besideRefused, true);
+    assert.strictEqual(connected.walFramesUnread, undefined);
+    assert.deepStrictEqual(shown, [BESIDE_NOTICE]);
+  });
+
+  it('keeps the notice of a WebAssembly open whose log holds changes, and marks the document as one without them', async () => {
+    const { connected, shown } = await openBeside(undefined, 4096);
+    assert.deepStrictEqual(shown, [WAL_NOTICE]);
+    assert.strictEqual(connected.isReadOnly, true);
+    assert.strictEqual(connected.walFramesUnread, true);
+  });
+
+  for (const walBytes of [0, 32]) {
+    it(`opens for edits, unmarked and with no notice, a WebAssembly database whose log is ${walBytes} bytes long`, async () => {
+      const { connected, shown } = await openBeside(undefined, walBytes);
+      assert.strictEqual(connected.isReadOnly, false);
+      assert.strictEqual(connected.walFramesUnread, undefined);
+      assert.deepStrictEqual(shown, []);
+    });
+  }
+
+  it('refuses a database past the size limit whose log holds changes, once the native engine refused its log, with how to open it and not with the advice to checkpoint', async () => {
+    maximumFileSizeBytes = 1024;
+    const refusal = refusalOf('/test/db.sqlite-wal', WRITERS_REASON);
+    await assert.rejects(openBeside(refusal, 4096), (error: Error) => {
+      assert.ok(error.message.startsWith(refusal.message), error.message);
+      assert.match(error.message, /If a program has the database open, close it, then reopen the database here\. If none has, open the database once with the program that wrote it, or give 'db\.sqlite-wal' the same permissions as the database and none inherited from its folder, then reopen it here\.$/);
+      assert.doesNotMatch(error.message, /wal_checkpoint/);
+      return true;
+    });
+  });
+
+  it('refuses a WebAssembly database past the size limit whose log holds changes with the advice to checkpoint, as before', async () => {
+    maximumFileSizeBytes = 1024;
+    await assert.rejects(openBeside(undefined, 4096), /Run "PRAGMA wal_checkpoint\(TRUNCATE\)" on the database \(or close the program writing to it\), then reopen it\.$/);
+  });
+
+  it('words the refusals whose remedy is to give the file the database\'s permissions as the notice expects', () => {
+    const host = fs.readFileSync(path.resolve(__dirname, '../../src/pagedWritableSave.ts'), 'utf8');
+    const worker = fs.readFileSync(path.resolve(__dirname, '../../natives/native-worker.js'), 'utf8');
+    const quoted = (text: string) => `'${text.replace(/'/g, "\\'")}'`;
+    assert.ok(host.includes(`export const WRITERS_REASON = ${quoted(WRITERS_REASON)};`));
+    assert.ok(host.includes(`export const WIDER_REASON = ${quoted(WIDER_REASON)};`));
+    assert.ok(worker.includes(`const WRITERS_REASON = ${quoted(WRITERS_REASON)};`));
+    assert.ok(worker.includes(`const OWNER_REASON = ${quoted(OWNER_REASON)};`));
   });
 
   it('does not create an unused WASM worker when the native connection succeeds', async () => {
@@ -469,6 +835,33 @@ describe('workerFactory error path tests', () => {
       }
     });
 
+    it('opens the database read-only on WebAssembly, as a refusal at the open does, where the check meets a refusal of a file beside it', async () => {
+      const refusal = Object.assign(
+        new Error("SQLite Explorer does not use '/test/db.sqlite-wal', which SQLite would take as part of the database: it belongs to another account."),
+        { code: 'ERR_JOURNAL_RECOVERY_REFUSED' }
+      );
+      checkResult = async () => { throw refusal; };
+      let requestedReadOnly: boolean | undefined;
+      workerProxy.initializeDatabase = async (_name, transferred) => {
+        requestedReadOnly = transferred.value.readOnlyMode;
+        return { isReadOnly: requestedReadOnly, storage: 'memory' };
+      };
+      const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+      const { bundle, connection, engine } = await open();
+      try {
+        assert.strictEqual(engine, 'wasm');
+        assert.strictEqual(moduleChecks, 1);
+        assert.strictEqual(nativeDisposals, 1);
+        assert.strictEqual(requestedReadOnly, false);
+        assert.strictEqual(connection.isReadOnly, true);
+        assert.strictEqual(connection.besideRefused, true);
+        assert.deepStrictEqual(outputLines.filter(line => /could not check the schema/.test(line)), []);
+        assert.ok(outputLines.some(line => line.includes(refusal.message)));
+          // The log is refused and holds nothing: another program has the database open.
+      assert.deepStrictEqual(warnings.mock.calls.map(call => call.arguments[0]), ['{0} is opened read-only: SQLite Explorer does not use a file beside it that SQLite would take as part of the database (the output channel says why). If a program has the database open, close it, then reopen the database here. Save As makes a copy that can be edited.']);
+      } finally { bundle.workerMethods[Symbol.dispose](); }
+    });
+
     it('never checks or moves under the forced native test backend', async () => {
       workerFactory.setDesktopTestDatabaseBackend('native');
       try {
@@ -494,6 +887,245 @@ describe('workerFactory error path tests', () => {
       assert.strictEqual(native.engine, 'native');
       assert.strictEqual(moduleChecks, 0);
     });
+  });
+
+  describe('a native open that could not be checked by the file it reached', () => {
+    let nativeDisposals = 0;
+    let moduleChecks = 0;
+    let openedByName: string | undefined;
+    // The file the native connection reports having open.
+    let nativeFile: string | undefined;
+    // The files' own sizes, for a test whose files are on disk.
+    let sizesOnDisk = false;
+
+    beforeEach(() => {
+      nativeAvailable = true;
+      nativeDisposals = 0;
+      moduleChecks = 0;
+      sizesOnDisk = false;
+      nativeFile = undefined;
+      workerProxy.runQuery = async () => [];
+      nativeBundleFactory = async () => ({
+        workerMethods: { [Symbol.dispose]: () => { nativeDisposals++; } },
+        establishConnection: async () => ({
+          databaseOps: { engineKind: Promise.resolve('native') },
+          isReadOnly: false,
+          openedByName,
+          file: nativeFile,
+          findTablesWithMissingModules: async () => { moduleChecks++; return { checked: true, tables: [] }; }
+        })
+      });
+      mock.method(mockVscode.workspace.fs, 'stat', async (uri: { path: string }) =>
+        (sizesOnDisk ? { size: fs.statSync(uri.path).size } : { size: uri.path.endsWith('-wal') ? 0 : 2048 }));
+    });
+
+    const open = async (backupEngine?: 'native' | 'wasm', uri = testDbUri()) => {
+      const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extension' });
+      const connection = await bundle.establishConnection(uri, 'docs.db', false, false, backupEngine);
+      return { bundle, engine: await connection.databaseOps.engineKind };
+    };
+    const said = (): string[] => outputLines.filter(line => line.startsWith('[SQLite Explorer] docs.db: '));
+
+    it('opens it with WASM where other accounts may rename on the way to it, and retires native once', async () => {
+      openedByName = '/shared/folder';
+      const { bundle, engine } = await open();
+      assert.strictEqual(engine, 'wasm');
+      assert.strictEqual(nativeDisposals, 1);
+      assert.strictEqual(wasmWorkerCreationCount, 1);
+      assert.deepStrictEqual(said(), [
+        '[SQLite Explorer] docs.db: the native engine could not confirm which file it opened, and other accounts may rename in '
+        + '\'/shared/folder\'; opening it with the WebAssembly engine.'
+      ]);
+      bundle.workerMethods[Symbol.dispose]();
+      assert.strictEqual(nativeDisposals, 1);
+    });
+
+    it('keeps native where no other account may rename on the way to it', async () => {
+      openedByName = undefined;
+      const { bundle, engine } = await open();
+      try {
+        assert.strictEqual(engine, 'native');
+        assert.strictEqual(wasmWorkerCreationCount, 0);
+        assert.strictEqual(moduleChecks, 1);
+        assert.deepStrictEqual(said(), []);
+      } finally { bundle.workerMethods[Symbol.dispose](); }
+    });
+
+    it('keeps native, and says why, where the WASM engine cannot take the file', async () => {
+      openedByName = '/shared/folder';
+      maximumFileSizeBytes = 1024;
+      const { bundle, engine } = await open();
+      try {
+        assert.strictEqual(engine, 'native');
+        assert.strictEqual(nativeDisposals, 0);
+        assert.strictEqual(wasmWorkerCreationCount, 0);
+        assert.match(said()[0] ?? '', /could not confirm which file it opened.*larger than sqliteExplorer\.maxFileSize.*, so the file stays on the native engine\.$/);
+      } finally { bundle.workerMethods[Symbol.dispose](); }
+    });
+
+    it('opens on WASM only the file the native engine was checked to have open, reading it once more where it read another', async (t) => {
+      openedByName = '/shared/folder';
+      nativeFile = '7:1';
+      const initializeDatabase = workerProxy.initializeDatabase;
+      t.after(() => { workerProxy.initializeDatabase = initializeDatabase; });
+      for (const [reads, expected] of [
+        [['7:1'], 'wasm'],
+        [['7:2', '7:1'], 'wasm'],
+        [['7:2', '7:2'], 'refused']
+      ] as const) {
+        const files = [...reads];
+        let initializations = 0;
+        workerProxy.initializeDatabase = async () => ({ isReadOnly: false, storage: 'memory', file: files[initializations++] });
+        outputLines.length = 0;
+        nativeDisposals = 0;
+        wasmWorkerCreationCount = 0;
+        if (expected === 'refused') {
+          const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extension' });
+          try {
+            await assert.rejects(bundle.establishConnection(testDbUri(), 'docs.db'), /was replaced by another file while it was being opened\. Open it again\./);
+            assert.strictEqual(nativeDisposals, 1, 'native is not kept in its place');
+          } finally { bundle.workerMethods[Symbol.dispose](); }
+        } else {
+          const { bundle, engine } = await open();
+          try {
+            assert.strictEqual(engine, expected, reads.join());
+            assert.strictEqual(nativeDisposals, 1);
+          } finally { bundle.workerMethods[Symbol.dispose](); }
+        }
+        assert.strictEqual(initializations, reads.length, reads.join());
+      }
+    });
+
+    it('keeps a library-checked native connection where the WASM engine read another file for a table native lacks', async (t) => {
+      openedByName = undefined;
+      nativeFile = '7:1';
+      nativeBundleFactory = async () => ({
+        workerMethods: { [Symbol.dispose]: () => { nativeDisposals++; } },
+        establishConnection: async () => ({
+          databaseOps: { engineKind: Promise.resolve('native') },
+          isReadOnly: false,
+          file: nativeFile,
+          findTablesWithMissingModules: async () => ({ checked: true, tables: [{ table: 'docs', module: 'fts4' }] })
+        })
+      });
+      const initializeDatabase = workerProxy.initializeDatabase;
+      t.after(() => { workerProxy.initializeDatabase = initializeDatabase; });
+      for (const [reads, expected] of [[['7:2', '7:2'], 'native'], [['7:1'], 'wasm']] as const) {
+        const files = [...reads];
+        let initializations = 0;
+        workerProxy.initializeDatabase = async () => ({ isReadOnly: false, storage: 'memory', file: files[initializations++] });
+        outputLines.length = 0;
+        nativeDisposals = 0;
+        const { bundle, engine } = await open();
+        try {
+          assert.strictEqual(engine, expected, reads.join());
+          assert.strictEqual(nativeDisposals, expected === 'wasm' ? 1 : 0);
+          assert.strictEqual(initializations, reads.length);
+          if (expected === 'native') {
+            assert.match(said().join(' | '), /could not open the file the native engine has open .*so the file stays on the native engine and those tables will not open\./);
+          }
+        } finally { bundle.workerMethods[Symbol.dispose](); }
+      }
+    });
+
+    it('keeps a native hot-exit backup on native', async () => {
+      openedByName = '/shared/folder';
+      const { bundle, engine } = await open('native');
+      bundle.workerMethods[Symbol.dispose]();
+      assert.strictEqual(engine, 'native');
+      assert.strictEqual(wasmWorkerCreationCount, 0);
+    });
+
+    /** A -wal as SQLite wrote it beside a database whose row 1 is only in it: its first frame holds that row. */
+    const writtenWal = (directory: string): { database: Buffer; wal: Buffer } => {
+      const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+      const source = path.join(directory, 'source.db');
+      const db = new DatabaseSync(source);
+      try {
+        db.exec('PRAGMA journal_mode=WAL; CREATE TABLE t(x); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES (1);');
+        return { database: fs.readFileSync(source), wal: fs.readFileSync(`${source}-wal`) };
+      } finally {
+        db.close();
+      }
+    };
+
+    /** The same -wal with checksums whose words are read big-endian, as SQLite writes them on such a machine. */
+    const bigEndianSums = (wal: Buffer): Buffer => {
+      const out = Buffer.from(wal);
+      const sum = (bytes: Buffer, start: [number, number]): [number, number] => {
+        let [s1, s2] = start;
+        for (let at = 0; at < bytes.length; at += 8) {
+          s1 = (s1 + bytes.readUInt32BE(at) + s2) >>> 0;
+          s2 = (s2 + bytes.readUInt32BE(at + 4) + s1) >>> 0;
+        }
+        return [s1, s2];
+      };
+      out.writeUInt32BE(0x377f0683, 0);
+      let running = sum(out.subarray(0, 24), [0, 0]);
+      out.writeUInt32BE(running[0], 24);
+      out.writeUInt32BE(running[1], 28);
+      const pageSize = out.readUInt32BE(8);
+      for (let frame = 32; frame + 24 + pageSize <= out.length; frame += 24 + pageSize) {
+        running = sum(out.subarray(frame + 24, frame + 24 + pageSize), sum(out.subarray(frame, frame + 8), running));
+        out.writeUInt32BE(running[0], frame + 16);
+        out.writeUInt32BE(running[1], frame + 20);
+      }
+      return out;
+    };
+
+    /** Whether SQLite reads row 1 from `wal` beside `database` (on a copy of both). */
+    const sqliteReadsFrame = (directory: string, database: Buffer, wal: Buffer): boolean => {
+      const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+      const copy = path.join(directory, `check-${Math.random().toString(36).slice(2)}.db`);
+      fs.writeFileSync(copy, database);
+      fs.writeFileSync(`${copy}-wal`, wal);
+      const db = new DatabaseSync(copy);
+      try {
+        return (db.prepare('SELECT count(*) AS n FROM t').get() as { n: number }).n === 1;
+      } finally {
+        db.close();
+      }
+    };
+
+    for (const [label, makeWal, reads] of [
+      ['33 bytes that are not a -wal', () => Buffer.alloc(33, 0x41), false],
+      ['a -wal SQLite wrote', (wal: Buffer) => wal, true],
+      ['a -wal whose checksums read their words big-endian', bigEndianSums, true],
+      ['a -wal SQLite wrote, with a byte of its first page changed', (wal: Buffer) => { const out = Buffer.from(wal); out[32 + 24 + 100] ^= 0xff; return out; }, false]
+    ] as const) {
+      it(`decides by whether SQLite would read the -wal beside it: ${label}`, async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wal-beside-'));
+        try {
+          openedByName = directory;
+          sizesOnDisk = true;
+          const { database, wal } = writtenWal(directory);
+          const besideIt = Buffer.from(makeWal(wal));
+          assert.strictEqual(sqliteReadsFrame(directory, database, besideIt), reads, 'what SQLite itself reads');
+          const target = path.join(directory, 'docs.db');
+          fs.writeFileSync(target, database);
+          fs.writeFileSync(`${target}-wal`, besideIt);
+          const uri = { scheme: 'file', fsPath: target, path: target, with({ path: next }: { path: string }) { return { ...this, path: next, fsPath: next }; } } as any;
+
+          const { bundle, engine } = await open(undefined, uri);
+          try {
+            assert.strictEqual(engine, reads ? 'native' : 'wasm');
+            assert.strictEqual(nativeDisposals, reads ? 0 : 1);
+            if (reads) {
+              assert.deepStrictEqual(said().length, 1);
+              assert.match(said()[0], /could not confirm which file it opened.*Its -wal file holds changes the WebAssembly engine cannot read, so the file stays on the native engine\.$/);
+            } else {
+              assert.ok(said().some(line => /could not confirm which file it opened.*; opening it with the WebAssembly engine\.$/.test(line)), said().join(' | '));
+              // The WebAssembly open goes by the -wal's size, as before: it opens the file read-only and says why.
+              assert.ok(said().some(line => /uncheckpointed WAL data found next to the database\..*opens read-only/.test(line)), said().join(' | '));
+            }
+          } finally {
+            bundle.workerMethods[Symbol.dispose]();
+          }
+        } finally {
+          fs.rmSync(directory, { recursive: true, force: true });
+        }
+      });
+    }
   });
 
   it('serializes the desktop worker-backed WASM facade as one operation queue', async () => {
@@ -531,6 +1163,129 @@ describe('workerFactory error path tests', () => {
       assert.strictEqual(err.message, 'Connection failed');
       assert.strictEqual(workerTerminated, true, 'terminateWorker should be called to prevent memory leaks');
     }
+  });
+
+  describe('ending its worker thread', { skip: process.platform === 'win32' ? 'POSIX only' : false }, () => {
+    /**
+     * A database, the connection's worker thread made (its thread a stand-in),
+     * and a thread given what the extension host handed that worker, which
+     * holds what the worker would hold.
+     */
+    const withWorker = async (run: (it: { database: string; bundle: any; ask: (route: string) => Promise<unknown> }) => Promise<void>): Promise<void> => {
+      connectionFailed = true;
+      const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sqlite-explorer-ended-'));
+      const database = path.join(directory, 'a.db');
+      execFileSync(process.execPath, ['-e', 'const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]); db.exec("CREATE TABLE t(x)"); db.close();', database]);
+      const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any, null as any);
+      const { Worker } = require('node:worker_threads') as typeof import('node:worker_threads');
+      const keeper = new Worker(path.join(__dirname, 'helpers', 'held-locks-worker.ts'), { workerData: lastWorkerData });
+      const ask = (route: string): Promise<unknown> => new Promise((resolve, reject) => {
+        keeper.once('message', resolve);
+        keeper.once('error', reject);
+        keeper.postMessage({ route, database, snapshot: '' });
+      });
+      try {
+        await run({ database, bundle, ask });
+      } finally {
+        await keeper.terminate();
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    };
+    const lockElsewhere = (database: string) => {
+      const found = fs.statSync(database, { bigint: true });
+      return noteLockHeld({ dev: found.dev, ino: found.ino });
+    };
+    /** Its connection fails, which ends its worker thread; then whether it was ended within 200 ms, and once the other lock is let go. */
+    const endedOnlyOnceLetGo = async (bundle: any, other: { release(): void }): Promise<void> => {
+      await assert.rejects(bundle.establishConnection(testDbUri(), 'test.sqlite'), /Connection failed/);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.strictEqual(workerTerminated, false, 'ended while another thread held a lock');
+      other.release();
+      for (let tries = 0; tries < 100 && !workerTerminated; tries++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.strictEqual(workerTerminated, true);
+    };
+
+    it('waits while it keeps a descriptor of a file another thread holds a lock on', async () => {
+      await withWorker(async ({ database, bundle, ask }) => {
+        const other = lockElsewhere(database);
+        assert.deepStrictEqual(await ask('keep'), { done: true });
+        await endedOnlyOnceLetGo(bundle, other);
+      });
+    });
+
+    it('waits while it holds a document\'s file open that another thread holds a lock on', async () => {
+      await withWorker(async ({ database, bundle, ask }) => {
+        assert.deepStrictEqual(await ask('open'), { done: true });
+        await endedOnlyOnceLetGo(bundle, lockElsewhere(database));
+      });
+    });
+
+    it('waits while it keeps a second name of a database another thread holds a lock on', async () => {
+      await withWorker(async ({ database, bundle, ask }) => {
+        assert.deepStrictEqual(await ask('second'), { done: true });
+        await endedOnlyOnceLetGo(bundle, lockElsewhere(database));
+      });
+    });
+
+    it('does not end it, however long it waits, while another thread holds a lock', async (t) => {
+      await withWorker(async ({ database, bundle, ask }) => {
+        const other = lockElsewhere(database);
+        assert.deepStrictEqual(await ask('keep'), { done: true });
+        await assert.rejects(bundle.establishConnection(testDbUri(), 'test.sqlite'), /Connection failed/);
+        // Two minutes on this thread's clock.
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+        try {
+          t.mock.timers.setTime(Date.now() + 120_000);
+          await new Promise(resolve => setTimeout(resolve, 200));
+          assert.strictEqual(workerTerminated, false, 'ended while another thread held a lock');
+        } finally {
+          t.mock.timers.reset();
+        }
+        other.release();
+        for (let tries = 0; tries < 100 && !workerTerminated; tries++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.strictEqual(workerTerminated, true);
+      });
+    });
+
+    it('ends it at once where what it keeps guards only its own lock, which ends with it', async () => {
+      await withWorker(async ({ bundle, ask }) => {
+        assert.deepStrictEqual(await ask('hold'), { done: true });
+        await assert.rejects(bundle.establishConnection(testDbUri(), 'test.sqlite'), /Connection failed/);
+        assert.strictEqual(workerTerminated, true);
+      });
+    });
+
+    for (const stuck of [true, false]) {
+      it(stuck
+        ? 'says once, naming it, that it has not ended in the time a lock waits for its end'
+        : 'says nothing of one that ends in that time', async () => {
+        const before = endingWait.ms;
+        endingWait.ms = 50;
+        workerEndsStuck = stuck;
+        try {
+          connectionFailed = true;
+          const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any, null as any);
+          outputLines.length = 0;
+          await assert.rejects(bundle.establishConnection(testDbUri(), 'test.sqlite'), /Connection failed/);
+          assert.strictEqual(workerTerminated, true);
+          await new Promise(resolve => setTimeout(resolve, 200));
+          assert.deepStrictEqual(outputLines.filter(line => /has not ended/.test(line)), stuck
+            ? ['[SQLite Explorer] Worker thread 7 has not ended 0.05 s after it was asked to: a call of it that cannot be cut short is still running, and a lock taken in this process meanwhile is refused.']
+            : []);
+        } finally {
+          endingWait.ms = before;
+          endStuckWorker();
+        }
+      });
+    }
+
+    it('ends it at once where it holds a file open that no other thread holds a lock on', async () => {
+      await withWorker(async ({ bundle, ask }) => {
+        assert.deepStrictEqual(await ask('open'), { done: true });
+        await assert.rejects(bundle.establishConnection(testDbUri(), 'test.sqlite'), /Connection failed/);
+        assert.strictEqual(workerTerminated, true);
+      });
+    });
   });
 
   it('rejects new worker calls after disposal without waiting for an RPC timeout', async () => {
@@ -671,7 +1426,7 @@ describe('workerFactory error path tests', () => {
             (error as any).code = 'FileNotFound';
             throw error;
           }
-          return { size: 1 };
+          return { type: mockVscode.FileType.File, size: 1 };
         },
         readFile: async () => new Uint8Array(3)
       },
@@ -689,6 +1444,388 @@ describe('workerFactory error path tests', () => {
     );
     assert.strictEqual(initializeCalls, 0, 'oversized bytes must not cross into sql.js');
     assert.strictEqual(workerTerminated, true);
+  });
+
+  it('refuses a provider link that leads to neither a file nor a folder before reading it', async () => {
+    let readCalls = 0;
+    const remoteUri = {
+      scheme: 'vscode-vfs',
+      authority: 'provider',
+      path: '/repo/linked.sqlite',
+      fsPath: '',
+      toString: () => 'vscode-vfs://provider/repo/linked.sqlite',
+      with({ path }: { path: string }) {
+        return { ...this, path, toString: () => `vscode-vfs://provider${path}` };
+      }
+    } as any;
+    Object.defineProperty(mockVscode.workspace, 'fs', {
+      value: {
+        stat: async (uri: any) => {
+          if (uri.path.endsWith('-wal')) {
+            const error = new Error('not found');
+            (error as any).code = 'FileNotFound';
+            throw error;
+          }
+          return { type: mockVscode.FileType.SymbolicLink, size: 0 };
+        },
+        readFile: async (uri: any) => {
+          if (uri.path === '/repo/linked.sqlite') readCalls++;
+          return new Uint8Array(0);
+        }
+      },
+      writable: true,
+      configurable: true
+    });
+
+    const bundle = await workerFactory.createDatabaseConnection(
+      { scheme: 'file', fsPath: '/test/extensionPath' } as any,
+      null as any
+    );
+    await assert.rejects(
+      () => bundle.establishConnection(remoteUri, 'linked.sqlite'),
+      /link that does not lead to a file/
+    );
+    assert.strictEqual(readCalls, 0);
+    assert.strictEqual(workerTerminated, true);
+  });
+
+  it('reads a provider link to a file as before, and refuses without reading a link that leads to no file, an entry typed Unknown and an untyped stat', async () => {
+    const { File, SymbolicLink, Unknown } = mockVscode.FileType;
+    for (const [stat, opens] of [
+      [{ type: File | SymbolicLink, size: 0 }, true],
+      [{ type: SymbolicLink, size: 24 }, false],
+      [{ type: Unknown, size: 0 }, false],
+      [{ size: 0 }, false]
+    ] as Array<[object, boolean]>) {
+      let readCalls = 0;
+      const remoteUri = {
+        scheme: 'vscode-vfs',
+        authority: 'provider',
+        path: '/repo/read.sqlite',
+        fsPath: '',
+        toString: () => 'vscode-vfs://provider/repo/read.sqlite',
+        with({ path }: { path: string }) {
+          return { ...this, path, toString: () => `vscode-vfs://provider${path}` };
+        }
+      } as any;
+      Object.defineProperty(mockVscode.workspace, 'fs', {
+        value: {
+          stat: async (uri: any) => {
+            if (uri.path.endsWith('-wal')) {
+              const error = new Error('not found');
+              (error as any).code = 'FileNotFound';
+              throw error;
+            }
+            return stat;
+          },
+          // A provider that lists nothing as a file in any folder up to the root.
+          readDirectory: async (uri: any) => uri.path === '/' ? [['repo', Unknown]] : [['read.sqlite', Unknown]],
+          readFile: async (uri: any) => {
+            if (uri.path === '/repo/read.sqlite') readCalls++;
+            return new Uint8Array(0);
+          }
+        },
+        writable: true,
+        configurable: true
+      });
+
+      const bundle = await workerFactory.createDatabaseConnection(
+        { scheme: 'file', fsPath: '/test/extensionPath' } as any,
+        null as any
+      );
+      const outcome = await bundle.establishConnection(remoteUri, 'read.sqlite').then(() => 'opened', (error: Error) => error.message);
+      assert.strictEqual(outcome, opens ? 'opened' : "'read.sqlite' is not a file, so it cannot be opened as a database.", JSON.stringify(stat));
+      assert.strictEqual(readCalls, opens ? 1 : 0, JSON.stringify(stat));
+    }
+  });
+
+  /** A remote workspace entry at `entryPath` whose stat is `stat`, and how often its bytes were read. */
+  async function establishRemoteEntry(entryPath: string, stat: object, forceReadOnly?: boolean): Promise<{ outcome: unknown; readCalls: number; connection?: any }> {
+    let readCalls = 0;
+    const remoteUri = {
+      scheme: 'vscode-remote',
+      authority: 'ssh-remote+host',
+      path: entryPath,
+      fsPath: '',
+      toString: () => `vscode-remote://ssh-remote+host${entryPath}`,
+      with({ path }: { path: string }) {
+        return { ...this, path, toString: () => `vscode-remote://ssh-remote+host${path}` };
+      }
+    } as any;
+    Object.defineProperty(mockVscode.workspace, 'fs', {
+      value: {
+        stat: async (uri: any) => {
+          if (uri.path.endsWith('-wal')) {
+            const error = new Error('not found');
+            (error as any).code = 'FileNotFound';
+            throw error;
+          }
+          return stat;
+        },
+        readFile: async (uri: any) => {
+          if (uri.path === entryPath) readCalls++;
+          return new Uint8Array(0);
+        }
+      },
+      writable: true,
+      configurable: true
+    });
+    const bundle = await workerFactory.createDatabaseConnection(
+      { scheme: 'file', fsPath: '/test/extensionPath' } as any,
+      null as any
+    );
+    let outcome: unknown = 'opened';
+    let connection: any;
+    try {
+      connection = await bundle.establishConnection(remoteUri, 'remote.sqlite', forceReadOnly);
+    } catch (error) {
+      outcome = error;
+    }
+    return { outcome, readCalls, connection };
+  }
+
+  it('refuses a remote workspace entry that is neither a file, a folder nor a link before reading it', async () => {
+    for (const size of [0, 5]) {
+      const { outcome, readCalls } = await establishRemoteEntry('/repo/special.sqlite', { type: mockVscode.FileType.Unknown, size });
+      assert.match(String((outcome as Error)?.message), /it is not a file/, `size ${size}`);
+      assert.strictEqual(readCalls, 0, `size ${size}`);
+    }
+  });
+
+  it('refuses a remote workspace link that leads to neither a file nor a folder, whatever size it reports, before reading it', async () => {
+    const outcomes = [];
+    for (const size of [24, 0]) {
+      const { outcome, readCalls } = await establishRemoteEntry('/repo/linked.sqlite', { type: mockVscode.FileType.SymbolicLink, size });
+      outcomes.push({ size, readCalls, message: (outcome as Error)?.message });
+    }
+    assert.deepStrictEqual(outcomes.map(({ size, readCalls }) => [size, readCalls]), [[24, 0], [0, 0]]);
+    for (const { message } of outcomes) assert.match(String(message), /link that does not lead to a file/);
+  });
+
+  it('reads a remote workspace file, a link to one and an untyped stat as before', async () => {
+    const { File, SymbolicLink } = mockVscode.FileType;
+    for (const stat of [
+      { type: File, size: 0 },
+      { type: File | SymbolicLink, size: 0 },
+      { size: 0 }
+    ]) {
+      const { outcome, readCalls } = await establishRemoteEntry('/repo/read.sqlite', stat);
+      assert.strictEqual(outcome, 'opened', JSON.stringify(stat));
+      assert.strictEqual(readCalls, 1, JSON.stringify(stat));
+    }
+  });
+
+  it('opens read-only, for Save As to another file, a remote entry its file system marks as a link, with its engine open for edits', async () => {
+    const { File, SymbolicLink } = mockVscode.FileType;
+    const warnings = mock.method(mockVscode.window, 'showWarningMessage', async () => undefined);
+    const opened = [];
+    // VS Code's disk provider types a linked file File | SymbolicLink; a plain
+    // file and a stat with no type are the controls. A link opened read-only
+    // for another reason (here the reopen after a backup failed to replay)
+    // gets no note that offers Save As, which only the flag allows.
+    for (const [stat, forceReadOnly] of [
+      [{ type: File | SymbolicLink, size: 0 }, undefined], [{ type: File, size: 0 }, undefined], [{ size: 0 }, undefined],
+      [{ type: File | SymbolicLink, size: 0 }, true]
+    ] as const) {
+      let readOnlyMode: unknown;
+      workerProxy.initializeDatabase = async (_name, transferred) => {
+        readOnlyMode = transferred.value.readOnlyMode;
+        return { isReadOnly: readOnlyMode === true };
+      };
+      warnings.mock.resetCalls();
+      outputLines.length = 0;
+      const { outcome, connection } = await establishRemoteEntry('/repo/linked.sqlite', stat, forceReadOnly);
+      assert.strictEqual(outcome, 'opened', JSON.stringify(stat));
+      opened.push([
+        JSON.stringify(stat), readOnlyMode, connection.isReadOnly, connection.throughLink,
+        warnings.mock.calls.map(call => /reached through a link.*opened read-only.*Save As makes a copy that can be edited/s.test(String(call.arguments[0]))),
+        outputLines.filter(line => line.includes('remote.sqlite') && line.includes('reached through a link')).length
+      ]);
+    }
+    assert.deepStrictEqual(opened, [
+      [JSON.stringify({ type: File | SymbolicLink, size: 0 }), false, true, true, [true], 1],
+      [JSON.stringify({ type: File, size: 0 }), false, false, undefined, [], 0],
+      [JSON.stringify({ size: 0 }), false, false, undefined, [], 0],
+      [JSON.stringify({ type: File | SymbolicLink, size: 0 }), true, true, undefined, [], 0]
+    ]);
+  });
+
+  /**
+   * Opens `/repo/<name>` of a provider, with the entry's stat `stat`.
+   * `listing` is what `/repo` lists, or a listing per folder; `answer` is
+   * what the user picks when asked.
+   */
+  async function establishProviderEntry(
+    name: string,
+    stat: object,
+    listing: [string, number][] | Record<string, [string, number][]> | undefined,
+    answer: string | undefined
+  ): Promise<{ outcome: unknown; readCalls: number; asked: number; listed: number; noted: number }> {
+    let readCalls = 0;
+    let asked = 0;
+    let listed = 0;
+    let noted = 0;
+    const entryPath = `/repo/${name}`;
+    const listings = Array.isArray(listing)
+      ? { '/repo': listing, '/': [['repo', mockVscode.FileType.Directory]] as [string, number][] }
+      : listing;
+    const providerUri = {
+      scheme: 'vscode-vfs',
+      authority: 'provider',
+      path: entryPath,
+      fsPath: '',
+      toString: () => `vscode-vfs://provider${entryPath}`,
+      with({ path }: { path: string }) {
+        return { ...this, path, toString: () => `vscode-vfs://provider${path}` };
+      }
+    } as any;
+    Object.defineProperty(mockVscode.workspace, 'fs', {
+      value: {
+        stat: async (uri: any) => {
+          if (uri.path.endsWith('-wal')) {
+            const error = new Error('not found');
+            (error as any).code = 'FileNotFound';
+            throw error;
+          }
+          return stat;
+        },
+        ...(listings === undefined ? {} : {
+          readDirectory: async (uri: any) => {
+            listed++;
+            const entries = listings[uri.path];
+            if (!entries) throw Object.assign(new Error('not found'), { code: 'FileNotFound' });
+            return entries;
+          }
+        }),
+        readFile: async (uri: any) => {
+          if (uri.path === entryPath) readCalls++;
+          return new Uint8Array(0);
+        }
+      },
+      writable: true,
+      configurable: true
+    });
+    mock.method(mockVscode.window, 'showWarningMessage', async (_message: string, options: { modal?: boolean }) => {
+      // A note that asks nothing, such as the one a read-only open shows.
+      if (options?.modal !== true) {
+        noted++;
+        return undefined;
+      }
+      asked++;
+      return answer;
+    });
+    const bundle = await workerFactory.createDatabaseConnection(
+      { scheme: 'file', fsPath: '/test/extensionPath' } as any,
+      null as any
+    );
+    let outcome: unknown = 'opened';
+    try {
+      await bundle.establishConnection(providerUri, name);
+    } catch (error) {
+      outcome = error;
+    }
+    mock.restoreAll();
+    return { outcome, readCalls, asked, listed, noted };
+  }
+
+  it('refuses, without asking, listing or reading, an entry its provider types as neither a file nor a folder, wherever it is', async () => {
+    const { Directory, File, SymbolicLink, Unknown } = mockVscode.FileType;
+    const deep: Record<string, [string, number][]> = {};
+    let folder = '/repo';
+    for (let level = 0; level < 40; level++) {
+      deep[folder] = [['d', Directory]];
+      folder += '/d';
+    }
+    deep[folder] = [['entry.sqlite', Unknown]];
+    const cases: Array<[string, string, object, [string, number][] | Record<string, [string, number][]>]> = [
+      ['beside files its provider types', 'special.sqlite', { type: Unknown, size: 0 }, [['special.sqlite', Unknown], ['other.sqlite', File]]],
+      ['a link typed by its own entry', 'linked.sqlite', { type: SymbolicLink, size: 5 }, [['linked.sqlite', SymbolicLink], ['other.sqlite', File]]],
+      ['alone below a folder with a file', 'nested/alone.sqlite', { type: Unknown, size: 0 }, {
+        '/repo/nested': [['alone.sqlite', Unknown]],
+        '/repo': [['nested', Directory], ['README.md', File]]
+      }],
+      ['in a folder that cannot be listed', 'locked/entry.sqlite', { type: Unknown, size: 0 }, { '/repo': [['locked', Directory]], '/': [['repo', Directory]] }],
+      ['40 folders down', `${'d/'.repeat(40)}entry.sqlite`, { type: Unknown, size: 0 }, deep],
+      ['where no folder up to the root lists a file', 'nested/unlisted.sqlite', { type: Unknown, size: 0 }, {
+        '/repo/nested': [['unlisted.sqlite', Unknown]],
+        '/repo': [['nested', Directory]],
+        '/': [['repo', Directory]]
+      }],
+      ['with no type in its stat', 'untyped.sqlite', { size: 0 }, [['untyped.sqlite', Unknown], ['other.sqlite', Unknown]]]
+    ];
+    for (const [label, name, stat, listing] of cases) {
+      const { outcome, readCalls, asked, listed, noted } = await establishProviderEntry(name, stat, listing, 'Open Anyway');
+      const leaf = name.slice(name.lastIndexOf('/') + 1);
+      assert.strictEqual(String((outcome as Error)?.message), `'${leaf}' is not a file, so it cannot be opened as a database.`, label);
+      assert.deepStrictEqual([asked, listed, readCalls, noted], [0, 0, 0, 0], label);
+    }
+  });
+
+  it('refuses at the check, without asking or listing, entries of a provider that follows links that it types as neither a file nor a folder', async () => {
+    const { Directory, File, SymbolicLink, Unknown } = mockVscode.FileType;
+    const providerUri = (at: string): any => ({
+      scheme: 'sshfs', authority: 'host', path: at, fsPath: '',
+      toString: () => `sshfs://host${at}`,
+      with({ path: next }: { path: string }) { return providerUri(next); }
+    });
+    const levels = Array.from({ length: 33 }, (_, index) => `d${index}`);
+    const deepListings: Record<string, [string, number][] | 'refused'> = { '/home/u/repo': [['d0', Directory], ['README.md', File]] };
+    let deepPath = '/home/u/repo';
+    levels.forEach((level, index) => {
+      deepPath += `/${level}`;
+      deepListings[deepPath] = levels[index + 1] ? [[levels[index + 1], Directory]] : [['x.sqlite', Unknown]];
+    });
+    const nothingTyped: Record<string, [string, number][] | 'refused'> = {};
+    let nothingPath = '';
+    for (const part of ['home', 'u', 'repo', 'a', 'b', 'c']) {
+      nothingTyped[nothingPath || '/'] = [[part, Unknown]];
+      nothingPath += `/${part}`;
+    }
+    nothingTyped[nothingPath] = [['x.sqlite', Unknown]];
+    const cases: Array<[string, string, object, Record<string, [string, number][] | 'refused'>]> = [
+      ['two folders below a folder with a file', '/home/u/repo/a/x.sqlite', { type: Unknown, size: 0 }, {
+        '/home/u/repo/a': [['x.sqlite', Unknown]], '/home/u/repo': [['a', Directory], ['README.md', File]]
+      }],
+      ['33 single folders down', `${deepPath}/x.sqlite`, { type: Unknown, size: 0 }, deepListings],
+      ['in a folder that cannot be listed', '/home/u/repo/locked/x.sqlite', { type: Unknown, size: 0 }, {
+        '/home/u/repo/locked': 'refused', '/home/u/repo': [['locked', Directory], ['README.md', File]]
+      }],
+      ['a link typed by its own entry', '/home/u/repo/data.sqlite', { type: SymbolicLink, size: 8192 }, {
+        '/home/u/repo': [['data.sqlite', SymbolicLink], ['README.md', File]]
+      }],
+      ['on a provider whose folders list no file', `${nothingPath}/x.sqlite`, { type: Unknown, size: 0 }, nothingTyped]
+    ];
+    for (const [label, at, stat, listings] of cases) {
+      let listed = 0;
+      Object.defineProperty(mockVscode.workspace, 'fs', {
+        value: {
+          readDirectory: async (uri: any) => {
+            listed++;
+            const entries = listings[uri.path];
+            if (!entries || entries === 'refused') throw Object.assign(new Error('refused'), { code: 'NoPermissions' });
+            return entries;
+          }
+        },
+        writable: true,
+        configurable: true
+      });
+      const asked = mock.method(mockVscode.window, 'showWarningMessage', async () => 'Open Anyway');
+      assert.throws(() => checkBeforeReading(providerUri(at), stat as any, 'opened as a database'), {
+        message: `'${at.slice(at.lastIndexOf('/') + 1)}' is not a file, so it cannot be opened as a database.`
+      }, label);
+      assert.deepStrictEqual([asked.mock.callCount(), listed], [0, 0], label);
+      mock.restoreAll();
+    }
+  });
+
+  it('reads an entry its provider types as a file, or as a link to one, without asking; a link with a note that it is read-only', async () => {
+    const { File, SymbolicLink, Unknown } = mockVscode.FileType;
+    for (const [type, noted] of [[File, 0], [File | SymbolicLink, 1]]) {
+      const listing: [string, number][] = [['typed.sqlite', type], ['other.sqlite', Unknown]];
+      const entry = await establishProviderEntry('typed.sqlite', { type, size: 0 }, listing, undefined);
+      assert.strictEqual(entry.outcome, 'opened', String(type));
+      assert.deepStrictEqual([entry.asked, entry.readCalls, entry.noted], [0, 1, noted], String(type));
+    }
   });
 
   it('routes writable paged saves through the host streamer without a worker full-image path', async () => {
@@ -732,6 +1869,40 @@ describe('workerFactory error path tests', () => {
     assert.strictEqual(pagedHostSaveCalls[0][2], '/test/save-as.sqlite');
     assert.strictEqual(pagedHostSaveCalls[0][3], snapshot, 'transferred buffers must be consumed directly');
     assert.strictEqual(pagedHostSaveCalls[0][6], signal);
+  });
+
+  it('hands a Save As destination to the worker and to the paged writer', async () => {
+    const expected = { path: '/test/save-as.sqlite', folder: '1:2' };
+    const received: unknown[] = [];
+    workerProxy = {
+      initializeDatabase: async () => ({ isReadOnly: false }),
+      writeToFile: async (...args: unknown[]) => {
+        // After what the extension host knows of the runtime.
+        received.push(args[3]);
+        return { requiresReopen: false };
+      }
+    };
+    const extensionUri = { scheme: 'file', fsPath: '/test/extensionPath' } as any;
+    let bundle = await workerFactory.createDatabaseConnection(extensionUri, null as any);
+    let { databaseOps } = await bundle.establishConnection(testDbUri(), 'test.sqlite');
+    await databaseOps.writeToFile('/test/save-as.sqlite', new AbortController().signal, expected);
+    await databaseOps.writeToFile('/test/save-as.sqlite', undefined, expected);
+    assert.deepStrictEqual(received, [expected, expected]);
+
+    const snapshot = {
+      chunkSize: 4, logicalSize: 4, baseLimit: 4, dirtyBytes: 0,
+      baseIdentity: { dev: 1n, ino: 2n, size: 4n, mtimeNs: 3n, mode: 0o600n },
+      runs: []
+    };
+    workerProxy = {
+      initializeDatabase: async () => ({ isReadOnly: false, storage: 'paged' }),
+      exportPagedWritableOverlay: async () => snapshot
+    };
+    bundle = await workerFactory.createDatabaseConnection(extensionUri, null as any);
+    ({ databaseOps } = await bundle.establishConnection(testDbUri(), 'test.sqlite'));
+    await databaseOps.writeToFile('/test/save-as.sqlite', new AbortController().signal, expected);
+    assert.strictEqual(pagedHostSaveCalls.length, 1);
+    assert.strictEqual(pagedHostSaveCalls[0][8], expected);
   });
 
   it('stops a paged save cancelled during overlay export before host reconstruction', async () => {
@@ -921,8 +2092,15 @@ describe('workerFactory error path tests', () => {
           ? undefined
           : structuredClone(transmittedSignal);
         (clonedSignal as any)?.throwIfAborted();
+      },
+      // The restore reads and sets foreign keys around its replay.
+      runQuery: async (sql: string) => {
+        const set = /^PRAGMA foreign_keys = (ON|OFF)$/.exec(sql);
+        if (set) foreignKeys = set[1] === 'ON' ? 1 : 0;
+        return set ? [] : [{ headers: ['foreign_keys'], rows: [[foreignKeys]] }];
       }
     };
+    let foreignKeys = 1;
 
     const extensionUri = { scheme: 'file', fsPath: '/test/extensionPath' } as any;
     const fileUri = testDbUri();
@@ -1457,6 +2635,7 @@ describe('workerFactory error path tests', () => {
   // The worker stops a read at queryTimeout (WasmDatabaseEngine's progress
   // handler); the host must wait at least that long, plus a margin, so the
   // worker's own error arrives before the transport gives up.
+  const columnDropEntry = { modificationType: 'column_drop', deletedColumns: [{ name: 'c', type: '', data: [] }] };
   const READ_METHODS = [
     'executeReadQuery', 'previewViewDefinition', 'fetchTableData', 'fetchTableCount',
     'fetchSchema', 'getTableInfo', 'getPragmas', 'readQueryRows'
@@ -1468,8 +2647,9 @@ describe('workerFactory error path tests', () => {
     const bundle: DatabaseConnectionBundle = await workerFactory.createDatabaseConnection(mockVscode.Uri.file('/test/extension'));
     try {
       const opening = bundle.establishConnection(testDbUri(), 'test.sqlite');
-      for (let turn = 0; turn < 100 && !postedWorkerMessages.some(message => message.methodName === 'initializeDatabase'); turn++) {
-        await new Promise<void>(resolve => setImmediate(resolve));
+      // establishConnection awaits fs.promises.realpath (statWalSize) before it posts: a thread-pool call, not a number of turns.
+      for (const end = Date.now() + 5_000; Date.now() < end && !postedWorkerMessages.some(message => message.methodName === 'initializeDatabase');) {
+        await new Promise<void>(resolve => setTimeout(resolve, 1));
       }
       const initialize = postedWorkerMessages.find(message => message.methodName === 'initializeDatabase');
       assert.ok(initialize, 'establishConnection did not initialize the worker');
@@ -1510,13 +2690,17 @@ describe('workerFactory error path tests', () => {
       const policy = workerTimeoutPolicy!;
       for (const method of READ_METHODS) assert.strictEqual(policy(method, []), 602_000, method);
       assert.strictEqual(policy('runQuery', ['  select count(*) FROM items']), 602_000);
-      // Writes, saves and history keep their limits.
-      assert.strictEqual(policy('runQuery', ['INSERT INTO items VALUES (1)']), DEFAULT_INVOCATION_TIMEOUT_MS);
-      assert.strictEqual(policy('runQuery', ['SAVEPOINT snapshot']), DEFAULT_INVOCATION_TIMEOUT_MS);
-      assert.strictEqual(policy('writeToFile', ['/test/db.sqlite']), DEFAULT_INVOCATION_TIMEOUT_MS);
-      assert.strictEqual(policy('updateCellBatch', ['items', []]), DEFAULT_INVOCATION_TIMEOUT_MS);
-      assert.strictEqual(policy('undoModification', [{ affectedRowIds: [1, 2, 3] }]), 3 * DEFAULT_INVOCATION_TIMEOUT_MS);
-      assert.strictEqual(policy('insertRowsWithHistory', ['items', [{}, {}]]), 2 * DEFAULT_INVOCATION_TIMEOUT_MS);
+      // Writes, saves and history wait as long: the engine gives an edit
+      // statement max(30 s, queryTimeout).
+      assert.strictEqual(policy('runQuery', ['INSERT INTO items VALUES (1)']), 602_000);
+      assert.strictEqual(policy('runQuery', ['SAVEPOINT snapshot']), 602_000);
+      assert.strictEqual(policy('writeToFile', ['/test/db.sqlite']), 602_000);
+      assert.strictEqual(policy('updateCellBatch', ['items', []]), 602_000);
+      assert.strictEqual(policy('undoModification', [{ affectedRowIds: [1, 2, 3] }]), 602_000);
+      assert.strictEqual(policy('insertRowsWithHistory', ['items', [{}, {}]]), 602_000);
+      // A column-drop undo runs inside one edit limit, here 600 s; the host
+      // waits the margin longer.
+      assert.strictEqual(policy('undoModification', [columnDropEntry]), 602_000);
     } finally {
       mock.timers.reset();
       bundle.workerMethods[Symbol.dispose]();
@@ -1526,5 +2710,59 @@ describe('workerFactory error path tests', () => {
   it('keeps reads at the 60 s transport limit when queryTimeout is shorter', async () => {
     const timeoutPolicy = await establishTimeoutPolicy();
     for (const method of READ_METHODS) assert.strictEqual(timeoutPolicy(method, []), DEFAULT_INVOCATION_TIMEOUT_MS, method);
+    // A column-drop undo runs inside one 30 s edit limit.
+    assert.strictEqual(timeoutPolicy('undoModification', [columnDropEntry]), DEFAULT_INVOCATION_TIMEOUT_MS);
+  });
+
+  it('sends an edit with the moment the host stops waiting for it, and one run again without the limit as a withoutEditLimit call that carries the Cancel and waits a day', async () => {
+    editCallsWithHostWait = [];
+    const { editLimitScope, NO_EDIT_LIMIT_MS } = await import('../../src/core/edit-limit');
+    const direct: unknown[][] = [];
+    const lifted: unknown[][] = [];
+    workerProxy = {
+      initializeDatabase: async () => ({ isReadOnly: false }),
+      undoModification: async (...args: unknown[]) => { direct.push(args); },
+      withoutEditLimit: async (...args: unknown[]) => { lifted.push(args); }
+    };
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'file', fsPath: '/test/extensionPath' } as any, null as any);
+    try {
+      const { databaseOps } = await bundle.establishConnection(testDbUri(), 'test.sqlite');
+      const entry = { label: 'Delete Column', modificationType: 'column_drop' };
+      const sentAt = Date.now();
+      await databaseOps.undoModification(entry as never);
+      assert.deepStrictEqual(direct, [[entry]]);
+      assert.deepStrictEqual(lifted, []);
+      // The worker stops it when the host would stop waiting for it, and the
+      // host waits the margin longer, for its rollback and answer.
+      const waitMs = workerTimeoutPolicy!('undoModification', [entry]);
+      assert.deepStrictEqual(editCallsWithHostWait.map(({ method, afterMs }) => [method, afterMs]), [['undoModification', waitMs]]);
+      assert.ok(editCallsWithHostWait[0].at >= sentAt + waitMs && editCallsWithHostWait[0].at <= Date.now() + waitMs);
+      assert.strictEqual(workerTimeoutPolicy!('withinHostWait', ['undoModification', [entry], editCallsWithHostWait[0].at, waitMs]), waitMs + 2000);
+
+      const controller = new AbortController();
+      await editLimitScope!.run({ timeoutMs: NO_EDIT_LIMIT_MS, signal: controller.signal }, () => databaseOps.undoModification(entry as never));
+      assert.strictEqual(direct.length, 1, 'the call is not made the usual way');
+      assert.strictEqual(lifted.length, 1);
+      const [method, args, flag] = lifted[0] as [string, unknown[], Int32Array];
+      assert.strictEqual(method, 'undoModification');
+      assert.deepStrictEqual(args, [entry]);
+      assert.ok(flag instanceof Int32Array && flag.buffer instanceof SharedArrayBuffer);
+      assert.strictEqual(Atomics.load(flag, 0), 0);
+      controller.abort();
+      // The flag no longer follows the signal once the call has ended.
+      assert.strictEqual(Atomics.load(flag, 0), 0);
+      assert.strictEqual(workerTimeoutPolicy!('withoutEditLimit', ['undoModification', [entry]]), NO_EDIT_LIMIT_MS + 2000);
+    } finally {
+      bundle.workerMethods[Symbol.dispose]();
+    }
+  });
+
+  it('gives writes and history a queryTimeout longer than the transport limit', async () => {
+    queryTimeoutMs = 90_000;
+    const timeoutPolicy = await establishTimeoutPolicy();
+    assert.strictEqual(timeoutPolicy('updateCellBatch', ['items', []]), 92_000);
+    assert.strictEqual(timeoutPolicy('runQuery', ['INSERT INTO items VALUES (1)']), 92_000);
+    assert.strictEqual(timeoutPolicy('undoModification', [{ affectedRowIds: [1, 2, 3] }]), 3 * 92_000);
+    assert.strictEqual(timeoutPolicy('undoModification', [{ affectedRowIds: Array.from({ length: 50 }, (_, i) => i) }]), 10 * DEFAULT_INVOCATION_TIMEOUT_MS);
   });
 });

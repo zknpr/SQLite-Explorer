@@ -80,13 +80,15 @@ export function getMaximumFileSizeBytes(): number {
 }
 
 /**
- * Retrieve query timeout from user configuration.
+ * Retrieve query timeout from user configuration. It is also the deadline of
+ * every edit and undo statement, so only the user's settings set it: the
+ * setting is application-scoped, and only its user value is read.
  *
  * @returns Query timeout in milliseconds
  */
 export function getQueryTimeout(): number {
   const config = vsc.workspace.getConfiguration(ConfigurationSection);
-  const configuredValue = config.get<unknown>('queryTimeout', DEFAULT_QUERY_TIMEOUT_MS);
+  const configuredValue = config.inspect<unknown>('queryTimeout')?.globalValue ?? DEFAULT_QUERY_TIMEOUT_MS;
   // Settings can be hand-edited or supplied by another configuration provider,
   // so do not let an invalid runtime value turn every query deadline into NaN.
   if (typeof configuredValue !== 'number' || !Number.isFinite(configuredValue)) {
@@ -95,13 +97,15 @@ export function getQueryTimeout(): number {
   return Math.min(MAX_QUERY_TIMEOUT_MS, Math.max(MIN_QUERY_TIMEOUT_MS, configuredValue));
 }
 
-/** Retrieve the hard server-side ceiling for inline TEXT/BLOB grid values. */
+/**
+ * Retrieve the hard server-side ceiling for inline TEXT/BLOB grid values.
+ * Only the user's settings set it: the setting is application-scoped, and only
+ * its user value is read.
+ */
 export function getMaxInlineCellBytes(): number {
   const config = vsc.workspace.getConfiguration(ConfigurationSection);
-  const configuredValue = config.get<unknown>(
-    'maxInlineCellBytes',
-    DEFAULT_MAX_INLINE_CELL_BYTES
-  );
+  const configuredValue = config.inspect<unknown>('maxInlineCellBytes')?.globalValue
+    ?? DEFAULT_MAX_INLINE_CELL_BYTES;
   if (typeof configuredValue !== 'number' || !Number.isFinite(configuredValue)) {
     return DEFAULT_MAX_INLINE_CELL_BYTES;
   }

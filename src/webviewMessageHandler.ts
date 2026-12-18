@@ -11,6 +11,7 @@ import {
   fromCellEditRpcErrorData,
   toCellEditRpcErrorData
 } from './core/cell-edit-policy';
+import { FOLDER_REPLACED, FOLDER_REPLACED_SHORT } from './folderAccess';
 import type { HostBridge } from './hostBridge';
 
 interface WebviewRpcInvokeMessage {
@@ -111,6 +112,8 @@ function describeRpcFailure(error: unknown) {
   } catch {
     // Malformed rejection values must not prevent the terminal response.
   }
+  // A request refused for the database's folder: the notification has the rest.
+  if (message.includes(FOLDER_REPLACED)) message = FOLDER_REPLACED_SHORT;
   if (message.length > MAX_WEBVIEW_RPC_ERROR_MESSAGE_LENGTH) {
     const originalLength = message.length;
     message = message.slice(0, MAX_WEBVIEW_RPC_ERROR_MESSAGE_LENGTH)
