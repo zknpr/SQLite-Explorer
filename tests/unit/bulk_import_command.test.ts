@@ -282,6 +282,19 @@ it('import command reads an Excel-format export back as the values exported', as
     });
 });
 
+it('import command keeps every U+200C of a CSV file without a byte order mark', async () => {
+    const values = ['s;\u200C=1', 'x\n\u200C-3', 'a\t\u200C+b'];
+    const source = 'id,value\n' + values.map((value, index) => `${index + 1},"${value}"`).join('\n') + '\n';
+    await runWizard('wasm', {
+        source,
+        verify: async ({ ops, errors, edits }) => {
+            assert.deepEqual(errors, []);
+            assert.equal(edits.length, 1);
+            assert.deepEqual((await ops.executeQuery('SELECT value FROM items ORDER BY id'))[0].rows, values.map(value => [value]));
+        }
+    });
+});
+
 for (const change of ['truncated', 'overwritten with restored mtime'] as const) {
     it(`import command rejects a source ${change} while reading`, async () => {
         await runWizard('wasm', {

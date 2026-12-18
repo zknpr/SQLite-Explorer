@@ -22,6 +22,12 @@ it('parses quoted CSV and maps exact text without implicit null or number conver
     }
 });
 
+it('takes the Excel format\'s U+200C out only of a CSV file that starts with a byte order mark', () => {
+    const csv = 'value\r\n"s;\u200C=1"\r\n';
+    assert.equal(parseImport(csv, 'csv').rows[0].value, 's;\u200C=1');
+    assert.equal(parseImport('\ufeff' + csv, 'csv').rows[0].value, 's;=1');
+});
+
 it('imports a CSV export back with every row when the last has one empty field', async () => {
     // A trailing newline ends the last record, as RFC 4180 allows, so the
     // exporter writes "" for a record of one empty field.

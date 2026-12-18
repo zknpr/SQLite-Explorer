@@ -38,7 +38,9 @@ const readSource: (uri: vscode.Uri) => Promise<string> = import.meta.env?.VSCODE
             || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
             throw new Error('The source file changed while reading. Retry the import.');
         }
-        return new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length));
+        // The byte order mark is kept for parseImport, which tells the Excel
+        // format by it.
+        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length));
     } finally { await file.close(); }
 };
 
