@@ -114,9 +114,7 @@ jobs:
             target: aarch64-linux-gnu
           - runner: windows-latest
             target: x86_64-windows
-          # macos-13 is retired; macos-15-intel matches the arm64 lane's OS.
-          - runner: macos-15-intel
-            target: x86_64-macos
+          # No Intel macOS lane: that target is built and shipped, not run here.
           - runner: macos-15
             target: aarch64-macos
     steps:

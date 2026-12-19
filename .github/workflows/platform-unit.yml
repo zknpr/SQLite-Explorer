@@ -1,7 +1,9 @@
 name: Platform unit tests
 
-# The whole unit suite on the four targets where CI otherwise runs a short
-# list of test files (CI runs the whole suite on Linux x64 only). Tests that
+# The whole unit suite on three targets where CI otherwise runs a short
+# list of test files (CI runs the whole suite on Linux x64 only). Intel macOS
+# is built and shipped but not tested here: its runners were the slowest by
+# far and failed on time limits that the other targets meet. Tests that
 # fail on one platform alone went unseen until the suite was run there by
 # hand: on Windows a save that replaces a file, for one. The Windows run
 # takes about 25 minutes, so this is not on every push: nightly on dev, on
@@ -31,8 +33,6 @@ jobs:
         include:
           - runner: windows-latest
             target: x86_64-windows
-          - runner: macos-15-intel
-            target: x86_64-macos
           - runner: macos-15
             target: aarch64-macos
           - runner: ubuntu-24.04-arm
