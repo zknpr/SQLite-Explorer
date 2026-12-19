@@ -1677,6 +1677,15 @@ static void keep_faked(const struct stat *stats, int fd, const char *path){
     close(keeper);
     return;
   }
+  {
+    /* Above the numbers SQLite opens files at, so that a keeper never takes
+    ** the number of a file SQLite has just closed. */
+    int high = fcntl(keeper, F_DUPFD_CLOEXEC, 768);
+    if( high>=0 ){
+      close(keeper);
+      keeper = high;
+    }
+  }
   faked_kept[faked_kept_count].device = stats->st_dev;
   faked_kept[faked_kept_count].inode = stats->st_ino;
   faked_kept_count++;
