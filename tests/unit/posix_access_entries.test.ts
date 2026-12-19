@@ -138,30 +138,34 @@ describe('the access-control entries of a file that a save replaces, with the pr
 
   it('gives a save whose old file\'s entries are read and cannot be set the mode an export takes, which lets in no account an entry kept out', async () => {
     const before = accessEntryTools.use;
+    // Accounts and groups other than this process's own: a CI runner's account can be 1001, and it is in group 4.
+    const mine = [process.getuid?.() ?? -1, process.getgid?.() ?? -1, ...(process.getgroups?.() ?? [])];
+    const other = (id: number): number => { let free = id; while (mine.includes(free)) free += 1000; return free; };
+    const [first, second, third, group, secondGroup] = [other(1001), other(1002), other(1003), other(4), other(2001)];
     try {
       await withScratchDirectory(async (directory) => {
         const given = await files(directory);
-        const listed = () => ({ [given.target.path]: ['user::rw-', 'user:1001:---', 'group::r--', 'mask::r--', 'other::r--'], snapshot: ['user::rw-', 'group::r--', 'other::r--'] });
+        const listed = () => ({ [given.target.path]: ['user::rw-', `user:${first}:---`, 'group::r--', 'mask::r--', 'other::r--'], snapshot: ['user::rw-', 'group::r--', 'other::r--'] });
         // Linux's rule: an account in a group that an entry names gets what that entry gives.
         accessEntryTools.use = { ...model(listed(), { byDescriptor: true, refuse: () => true }), anyGroupAllows: true };
         const log: string[] = [];
         const left = keepAccessEntries(fs, given.target, given.snapshot, () => false, (message) => { log.push(message); });
         assert.ok(typeof left === 'object' && left !== null, String(left));
-        // Account 1001 had nothing; other accounts, which it is among, get no more than that.
+        // That account had nothing; other accounts, which it is among, get no more than that.
         assert.strictEqual(left.other, 0);
         assert.ok(left.group === 0 || left.group === 4, String(left.group));
         assert.deepStrictEqual(log, []);
         // An entry only the new file has (its folder's) is held to what the old file gave everyone, by the mask.
-        accessEntryTools.use = { ...model({ [given.target.path]: ['user::rw-', 'group::r--', 'other::---'], snapshot: ['user::rw-', 'user:1002:rwx', 'group::r--', 'mask::rwx', 'other::---'] }, { byDescriptor: true, refuse: () => true }), anyGroupAllows: true };
+        accessEntryTools.use = { ...model({ [given.target.path]: ['user::rw-', 'group::r--', 'other::---'], snapshot: ['user::rw-', `user:${second}:rwx`, 'group::r--', 'mask::rwx', 'other::---'] }, { byDescriptor: true, refuse: () => true }), anyGroupAllows: true };
         const quiet: string[] = [];
         assert.strictEqual(keepAccessEntries(fs, given.target, given.snapshot, () => false, (message) => { quiet.push(message); }), 0);
         assert.deepStrictEqual(quiet, []);
         // The folder's entry names an account the old file refused, or one that may be in a group the old file refused:
         // the mask lets none of the new file's entries give more than the least the old file gave.
         for (const [old, made] of [
-          [['user::rw-', 'user:1001:---', 'group::r--', 'mask::r--', 'other::r--'], ['user::rw-', 'user:1001:rwx', 'group::r--', 'mask::rwx', 'other::r--']],
-          [['user::rw-', 'group::r--', 'group:4:---', 'mask::r--', 'other::r--'], ['user::rw-', 'user:1003:rw-', 'group::r--', 'mask::rw-', 'other::r--']],
-          [['user::rw-', 'group::r--', 'other::r--'], ['user::rw-', 'group:2001:rw-', 'group::r--', 'mask::rw-', 'other::r--']]
+          [['user::rw-', `user:${first}:---`, 'group::r--', 'mask::r--', 'other::r--'], ['user::rw-', `user:${first}:rwx`, 'group::r--', 'mask::rwx', 'other::r--']],
+          [['user::rw-', 'group::r--', `group:${group}:---`, 'mask::r--', 'other::r--'], ['user::rw-', `user:${third}:rw-`, 'group::r--', 'mask::rw-', 'other::r--']],
+          [['user::rw-', 'group::r--', 'other::r--'], ['user::rw-', `group:${secondGroup}:rw-`, 'group::r--', 'mask::rw-', 'other::r--']]
         ]) {
           accessEntryTools.use = { ...model({ [given.target.path]: old, snapshot: made }, { byDescriptor: true, refuse: () => true }), anyGroupAllows: true };
           const answer = keepAccessEntries(fs, given.target, given.snapshot, () => false, () => {});
@@ -3289,12 +3293,21 @@ describe('what a directory hands down, read through the bundled runtime where ge
       }) as typeof childProcess.spawnSync);
       return asked;
     };
+    // As the save tells GNU's ls: the first ls there, by the first line of its version.
+    const hostLsIsGnu = (): boolean => {
+      for (const program of ['/usr/bin/ls', '/bin/ls']) {
+        const version = childProcess.spawnSync(program, ['--version'], { encoding: 'utf8' });
+        if ((version.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') continue;
+        return version.status === 0 && /^ls \(GNU coreutils\)/.test(version.stdout ?? '');
+      }
+      return false;
+    };
     const cases: Array<[string, { getfacl: boolean; ls: 'gnu' | 'busybox' | 'none' }, boolean, boolean]> = [
       // An Alpine host: BusyBox, no acl package, no runtime for musl.
       ['busybox ls, no getfacl, no runtime', { getfacl: false, ls: 'busybox' }, false, true],
       ['no ls, no getfacl, no runtime', { getfacl: false, ls: 'none' }, false, true],
-      // Any reader present.
-      ['GNU ls, no getfacl, no runtime', { getfacl: false, ls: 'gnu' }, false, false],
+      // Any reader present: the host's ls, where it is GNU's (a CI runner's need not be).
+      ['the host\'s ls, no getfacl, no runtime', { getfacl: false, ls: 'gnu' }, false, !hostLsIsGnu()],
       ['getfacl, busybox ls, no runtime', { getfacl: true, ls: 'busybox' }, false, false],
       ...(runtime !== null && fs.existsSync(runtime) ? [['the runtime, busybox ls, no getfacl', { getfacl: false, ls: 'busybox' }, true, false] as [string, { getfacl: boolean; ls: 'gnu' | 'busybox' | 'none' }, boolean, boolean]] : [])
     ];

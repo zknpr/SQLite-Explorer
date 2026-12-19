@@ -911,8 +911,10 @@ describe('Excel-format text cells', () => {
             imported.rows.map(row => row['a;-b']),
             values.map(value => startsAsFormula(value) ? `'${value}` : value)
         );
-        // The U+200C the Excel format writes is read back as no character.
-        assert.deepStrictEqual(parseImport(`v\ns;${J}-u`, 'csv').rows, [{ v: 's;-u' }]);
+        // The U+200C the Excel format writes is read back as no character, in a
+        // file that starts with the byte order mark only the Excel format writes.
+        assert.deepStrictEqual(parseImport(`\ufeffv\ns;${J}-u`, 'csv').rows, [{ v: 's;-u' }]);
+        assert.deepStrictEqual(parseImport(`v\ns;${J}-u`, 'csv').rows, [{ v: `s;${J}-u` }]);
     });
 });
 

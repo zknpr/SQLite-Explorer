@@ -152,10 +152,16 @@ export async function onDiskImage(kind: string, owners: boolean | undefined, tes
       try {
         execFileSync('/usr/bin/hdiutil', ['detach', '-quiet', root], { stdio: 'ignore' });
       } catch {
-        try {
-          execFileSync('/usr/bin/hdiutil', ['detach', '-quiet', '-force', root], { stdio: 'ignore' });
-        } catch (error) {
-          detached = error;
+        // A busy volume (Spotlight, a CI runner's own watchers) can refuse even a forced detach for a moment.
+        for (let attempt = 0; attempt < 5; attempt++) {
+          try {
+            execFileSync('/usr/bin/hdiutil', ['detach', '-quiet', '-force', root], { stdio: 'ignore' });
+            detached = undefined;
+            break;
+          } catch (error) {
+            detached = error;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+          }
         }
       }
     }

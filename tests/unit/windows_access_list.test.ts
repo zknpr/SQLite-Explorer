@@ -337,8 +337,8 @@ async function snapshotSave(
 // The route is chosen by the list alone, so it can be taken on every platform:
 // the model answers as Windows would, and the save's files are real.
 describe('a save that writes into its target', () => {
-    const setup = () => {
-        const directory = scratch();
+    const setup = (base?: string) => {
+        const directory = base === undefined ? scratch() : fs.mkdtempSync(path.join(base, 'windows-access-list-'));
         const target = path.join(directory, 'a.db');
         database(target, 'old');
         return { directory, target: fs.realpathSync(target) };
@@ -537,7 +537,9 @@ describe('a save that writes into its target', () => {
         const binary = runtimeWriteLock.binary;
         runtimeWriteLock.binary = null;
         t.after(() => { runtimeWriteLock.binary = binary; });
-        const { directory, target } = setup();
+        // On the temporary folder's drive: a copy in this process makes its journal there, and
+        // on another drive (a CI runner's checkout) it is refused first, with a message of its own.
+        const { directory, target } = setup(os.tmpdir());
         try {
             const theirs = path.join(directory, 'theirs.db');
             database(theirs, 'theirs');
