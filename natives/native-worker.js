@@ -299,6 +299,12 @@ const stdinReader = usesLegacyStdio ? null : tjs.stdin.getReader();
 let db = null;
 let databasePath = null;
 let databaseReadOnly = false;
+/**
+ * The file the main connection's handle is on, as the runtime recorded it at
+ * the open ("device:inode", on Windows "serial:index"): undefined when the
+ * runtime library could not be loaded, null when it recorded none.
+ */
+let databaseFile;
 
 /** Optional second connection used only for bounded reads outside transactions. */
 let asyncDb = null;
@@ -339,6 +345,471 @@ function loadRuntimeLibrary(db, library) {
     errors.likeAnyError = error instanceof Error ? error.message : String(error);
   }
   if (errors.cellPackError || errors.likeAnyError) unreportedRuntimeErrors.set(db, errors);
+}
+
+/**
+ * SQLite takes the files it keeps beside a database (its rollback journal,
+ * write-ahead log and that log's index) as part of the database: it plays a
+ * journal back into it, reads a log's pages as its pages and copies them in,
+ * and writes the database's pages into whichever file is at those names. Such
+ * a file is used only when its owner could write the database itself: this
+ * account, the database's owner or root, or any account where the database's
+ * mode lets its group or everyone write it. A journal that another connection
+ * is still writing (SQLite does not find it needs recovering, and it has begun
+ * with its header) is used too. A name that is also another file's is never
+ * used. Not checked here on Windows, where this runtime reports no owner:
+ * there the runtime library's VFS holds the rule on the file SQLite opens
+ * (register_beside_vfs in src/runtime/query-plan.c), and the open meets it at
+ * once (besideRefusalAtOpen). The host keeps the
+ * same rule (assertSidecarsUsable in src/pagedWritableSave.ts), and so does
+ * natives/write-lock.js. Checked before the open and before each request,
+ * as SQLite looks those files up again at each transaction.
+ * Resolves to the refusal's message, or null.
+ */
+const SIDECAR_SUFFIXES = ['-journal', '-wal', '-shm'];
+const SIDECARS_UNCHECKED = /\.exe$/i.test(String(tjs.exePath));
+let ownAccount;
+
+/**
+ * The database is opened by its bare name from inside its folder, held as
+ * this process's working folder from the open on, and so is every further
+ * connection to it (the second connection, cell read sessions). The runtime
+ * library's VFS opens, looks up and removes a file named by that folder's
+ * path by its bare name (register_folder_vfs in src/runtime/query-plan.c), so
+ * SQLite finds the files it keeps beside the database in that folder at every
+ * transaction, even after its path leads to another folder. The folder is entered by its path once, and its identity
+ * is then read from the folder held, never from the path again; where the
+ * host gives the folder it expects (the one its checks before the open
+ * read), another one is refused. Not on Windows,
+ * which keeps the path. Without the runtime library the bare name is made
+ * whole from the path. One database at a time: an open moves to
+ * the new database's folder, and a close leaves the folder.
+ */
+const STARTING_FOLDER = tjs.cwd;
+let databaseName = null;
+
+function enterDatabaseFolder(path, expectedFolder) {
+  return (async () => {
+    const slash = path.lastIndexOf('/');
+    if (SIDECARS_UNCHECKED || slash < 0 || slash === path.length - 1) return { name: path };
+    tjs.chdir(path.slice(0, slash) || '/');
+    const held = await tjs.stat('.');
+    const folder = `${held.dev}:${held.ino}`;
+    if (typeof expectedFolder === 'string' && expectedFolder !== folder) {
+      leaveDatabaseFolder();
+      throw new Error(`The database file '${path}' is in a folder that changed while it was being opened; nothing was opened. Reload Database to open it again.`);
+    }
+    return { name: path.slice(slash + 1), folder };
+  })();
+}
+
+/**
+ * Whether `path` now leads to a file of another path (Windows): its final
+ * path, as the system gives it for the file it opens, is not `path` itself,
+ * compared without the extended-length prefix and the case of its letters.
+ * False where it cannot be resolved.
+ */
+async function leadsElsewhere(path) {
+  let found;
+  try {
+    found = await tjs.realPath(path);
+  } catch {
+    return false;
+  }
+  const plain = text => String(text).replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').toLowerCase();
+  return plain(found) !== plain(path);
+}
+
+function leaveDatabaseFolder() {
+  if (SIDECARS_UNCHECKED) return;
+  try { tjs.chdir(STARTING_FOLDER); } catch { try { tjs.chdir('/'); } catch { /* stays */ } }
+}
+
+/**
+ * Whether the runtime library's VFS is the one judge of the file beside the
+ * database with `suffix`: it judges that kind on each open SQLite makes and
+ * replaces one it refuses that holds nothing SQLite would recover
+ * (sqlite_explorer_beside_judges names it), so this script leaves it to the
+ * VFS and checks by name only the kinds it does not name. Not on Windows,
+ * where nothing is checked here.
+ */
+function besideJudgedByLibrary(suffix) {
+  return !SIDECARS_UNCHECKED && Boolean(openedFileReader) && judgedBeside.includes(suffix);
+}
+
+function sidecarRefusal(sqliteName, shownPath = sqliteName) {
+  return (async () => {
+    if (SIDECARS_UNCHECKED) return null;
+    const checked = SIDECAR_SUFFIXES.filter(suffix => !besideJudgedByLibrary(suffix));
+    if (checked.length === 0) return null;
+    // Asked all at once: each is a trip through the runtime's thread pool,
+    // and this runs before every request. By the name SQLite opens.
+    const [database, ...beside] = await Promise.all([
+      tjs.stat(sqliteName),
+      ...checked.map(suffix => tjs.lstat(sqliteName + suffix))
+    ].map(asked => asked.catch(() => null)));
+    if (!database) return null;
+    if (ownAccount === undefined) {
+      try {
+        ownAccount = tjs.system.userInfo.userId;
+      } catch {
+        // No account entry for this id: the process's own folder in /proc has its id.
+        ownAccount = await tjs.lstat('/proc/self').then(stats => stats.uid, () => null);
+      }
+    }
+    let rules;
+    // Asked only when a file there needs them.
+    const besideRules = async () => (rules ??= await readBesideRules(sqliteName));
+    for (const [index, suffix] of checked.entries()) {
+      const stats = beside[index];
+      if (!stats || (stats.mode & 0o170000) !== 0o100000) continue;
+      // Where this account's id cannot be read its own files cannot be told
+      // from others', so the owner is not compared.
+      const answer = ownAccount === null || stats.uid === ownAccount || stats.uid === database.uid || stats.uid === 0
+        ? true
+        : await ownerMayChange(sqliteName, stats.uid);
+      const ownerMay = answer === true
+        || (suffix === '-journal' && await journalBeingWritten(sqliteName, sqliteName + suffix, stats));
+      if (!ownerMay) return besideMessage(shownPath + suffix, answer === null ? UNCHECKED_REASON : OWNER_REASON);
+      if (stats.nlink > 1 && ((await besideRules()) & 1)) return besideMessage(shownPath + suffix, SECOND_NAME_REASON);
+    }
+    return null;
+  })();
+}
+
+/*
+ * Why a file beside the database is not used, as the host words it
+ * (assertSidecarsUsable in src/pagedWritableSave.ts) and natives/write-lock.js
+ * too. None of them has the file removed: a journal or a log can hold the
+ * only copy of what was last written. The copy of the database left out a
+ * file of another account, and takes along one that is this account's.
+ */
+const OWNER_REASON = 'it belongs to another account, which the database\'s owner and permissions do not let change the database. Ask the person who uses that account about it, or copy the database file alone into a folder of your own and open the copy.';
+const SECOND_NAME_REASON = 'it is also the name of another file, in a folder where other accounts can add files. Copy the database together with that file into a folder of your own and open the copy.';
+const NOT_FILE_REASON = 'it is not a regular file. Copy the database file alone into a folder of your own and open the copy.';
+const LINK_REASON = 'it is a link, which SQLite does not open. Copy the database file alone into a folder of your own and open the copy.';
+const UNCHECKED_REASON = 'SQLite Explorer could not check it. Try again, or copy the database file alone into a folder of your own and open the copy.';
+const HELD_FILE_REASON = 'it is a database, or the log index of one, that SQLite Explorer already has open. Copy the database file alone into a folder of your own and open the copy.';
+const WRITERS_REASON = 'it can be changed by accounts that cannot change the database. Give it the same permissions as the database and none inherited from its folder (or ask its owner to), then open the database again.';
+const besideMessage = (name, reason) => `SQLite Explorer does not use '${name}', which SQLite would take as part of the database: ${reason}`;
+
+/**
+ * What decides about the files beside the database at `sqliteName` (by its
+ * bare name, in the folder held): 1 when other accounts can add names to its
+ * folder. From the runtime library (sqlite_explorer_beside_rules, which also
+ * reads access lists on macOS) or, without it, from owners and modes.
+ */
+async function readBesideRules(sqliteName) {
+  if (openedFileReader) {
+    try {
+      return Number(executeQuery(openedFileReader, 'SELECT sqlite_explorer_beside_rules(?)', [sqliteName]).values[0]?.[0]) || 0;
+    } catch {
+      // Not answered: as without the library.
+    }
+  }
+  const slash = sqliteName.lastIndexOf('/');
+  const folder = await tjs.stat(slash < 0 ? '.' : sqliteName.slice(0, slash) || '/').catch(() => null);
+  const othersAddNames = !folder || (folder.uid !== ownAccount && folder.uid !== 0) || (folder.mode & 0o022) !== 0;
+  return othersAddNames ? 1 : 0;
+}
+
+/**
+ * Whether the account `uid` may change the database at `sqliteName` (by its
+ * bare name, in the folder held), as the runtime library judges the owner of
+ * a file beside it (sqlite_explorer_owner_may: by the first class of the
+ * database's rights that applies to that account, its access list first).
+ * Null without the library, or where it gives no answer: nothing here reads
+ * the database's access list, so no other account's file is used, and the
+ * refusal says it could not be checked.
+ */
+async function ownerMayChange(sqliteName, uid) {
+  if (openedFileReader) {
+    try {
+      const value = executeQuery(openedFileReader, 'SELECT sqlite_explorer_owner_may(?, CAST(? AS INTEGER))', [sqliteName, uid]).values[0]?.[0];
+      const may = value === null || value === undefined ? NaN : Number(value);
+      if (may === 0 || may === 1) return may === 1;
+    } catch {
+      // Not answered: as without the library.
+    }
+  }
+  return null;
+}
+
+function forgetBesideRefusal() {
+  if (!openedFileReader) return;
+  try {
+    executeQuery(openedFileReader, 'SELECT sqlite_explorer_refused_file()', []);
+  } catch {
+    // Nothing noted is the same.
+  }
+}
+
+/**
+ * Where the runtime library's VFS refuses a file beside the database
+ * (folder_open in src/runtime/query-plan.c), the statement fails with
+ * SQLITE_CANTOPEN; this words that refusal, or a
+ * link at such a name, which SQLite does not open. Null when it recorded none.
+ */
+function refusedBesideMessage(error) {
+  let cantOpen = false;
+  forEachWrappedError(error, candidate => { if ((Number(candidate?.errno) & 0xff) === 14) cantOpen = true; });
+  if (!cantOpen || !openedFileReader) return null;
+  let refused;
+  try {
+    refused = executeQuery(openedFileReader, 'SELECT sqlite_explorer_refused_file()', []).values[0]?.[0];
+  } catch {
+    return null;
+  }
+  const match = typeof refused === 'string' ? /^([1-68]) (.*)$/s.exec(refused) : null;
+  if (!match) return null;
+  return besideMessage(match[2], [OWNER_REASON, SECOND_NAME_REASON, NOT_FILE_REASON, LINK_REASON, UNCHECKED_REASON, HELD_FILE_REASON, null, WRITERS_REASON][Number(match[1]) - 1]);
+}
+
+/**
+ * Windows, where this script reads no owner of a file (SIDECARS_UNCHECKED)
+ * and the host cannot either: the runtime library's check of the files
+ * beside the database (register_beside_vfs in src/runtime/query-plan.c) is
+ * met at the open, by one read of the database that does not wait. Only its
+ * refusal counts; any other failure is met again by the request that reads
+ * next. The refusal's message, or null.
+ */
+function besideRefusalAtOpen(connection) {
+  forgetBesideRefusal();
+  try {
+    executeQuery(connection, 'PRAGMA schema_version', []);
+    return null;
+  } catch (error) {
+    return refusedBesideMessage(error);
+  }
+}
+
+/**
+ * Whether the journal at `name`, the regular file `seen` (its lstat), belongs
+ * to a transaction another connection is writing: it starts with its header,
+ * and SQLite does not refuse a read-only connection's read for a journal that
+ * needs recovering. Its first byte is read through the runtime library
+ * (sqlite_explorer_peek), which opens the name without following a link and
+ * without waiting, and only where that open finds the file `seen`; without
+ * the library, no.
+ */
+function journalBeingWritten(sqliteName, name, seen) {
+  return (async () => {
+    if (!openedFileReader) return false;
+    let look;
+    try {
+      look = executeQuery(openedFileReader, 'SELECT sqlite_explorer_peek(?, 0, 1)', [name]).values[0]?.[0];
+    } catch {
+      return false;
+    }
+    if (!startsAsJournal(look, seen)) return false;
+    let probe;
+    try {
+      probe = new Database(sqliteName, { readOnly: true });
+      probe.exec('PRAGMA schema_version');
+      return true;
+    } catch (error) {
+      // SQLITE_READONLY: the journal needs recovering, which no read-only connection does.
+      return (error?.errno & 0xff) !== 8;
+    } finally {
+      try { probe?.close(); } catch { /* not opened */ }
+    }
+  })();
+}
+
+/**
+ * Whether a look of one byte (sqlite_explorer_peek) found the regular file
+ * `seen` (its lstat: device and number) and its first byte is not 0.
+ */
+function startsAsJournal(look, seen) {
+  const found = typeof look === 'string' ? /^file ([0-9]+):([0-9]+) [0-9]+ ([0-9a-f]{2})$/.exec(look) : null;
+  return found !== null && found[1] === String(seen?.dev) && found[2] === String(seen?.ino) && found[3] !== '00';
+}
+
+/**
+ * A connection to no file on which the runtime library returns, once, what it
+ * recorded about the file of the last connection opened since
+ * (sqlite3_sqliteexplorerfile_init in src/runtime/query-plan.c). Loaded at
+ * the first open; false when loading failed.
+ */
+let openedFileReader;
+let openedFileReaderError;
+/** Whether that library makes a save's copy through its directory's descriptor (makeOutput). */
+let outputsReady = false;
+/** Whether it also makes one in a folder other files are in (makeOutput's `shared`). */
+let outputsShared = false;
+/** Whether that library names a file it made beside the database without the database's list. */
+let listMissedReadable = false;
+/** Whether that library names a file it made beside the database without the database's group or with what its folder hands down. */
+let rightsMissedReadable = false;
+/** Whether that library names the files beside the database its VFS replaced. */
+let replacedReadable = false;
+/** The suffixes of the files beside a database that library's VFS judges (sqlite_explorer_beside_judges). */
+let judgedBeside = [];
+
+/**
+ * The whole name of the last file SQLite made beside the database without
+ * the database's access list, where the database has one past its mode and
+ * a step of giving it failed (open_beside in src/runtime/query-plan.c); null
+ * where none was made since the last call. The host says so once.
+ */
+function besideListMissed() {
+  if (!openedFileReader || !listMissedReadable) return null;
+  try {
+    const name = executeQuery(openedFileReader, 'SELECT sqlite_explorer_beside_list_missed()', []).values[0]?.[0];
+    return typeof name === 'string' ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The whole name of the last file SQLite made beside the database whose
+ * rights could not be made the database's, a tab, and what it has instead
+ * (open_beside in src/runtime/query-plan.c): its group gets nothing, or it
+ * keeps what its folder hands down. Null where none was made since the last
+ * call. The host says so once.
+ */
+function besideRightsMissed() {
+  if (!openedFileReader || !rightsMissedReadable) return null;
+  try {
+    const text = executeQuery(openedFileReader, 'SELECT sqlite_explorer_beside_rights_missed()', []).values[0]?.[0];
+    return typeof text === 'string' && text.includes('\t') ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The files beside the database the runtime library's VFS replaced instead of
+ * refusing since the last call, one line each, the whole name and the owner
+ * tab-separated (sqlite_explorer_beside_replaced in src/runtime/query-plan.c);
+ * null where none was. The host says each one.
+ */
+function besideReplaced() {
+  if (!openedFileReader || !replacedReadable) return null;
+  try {
+    const text = executeQuery(openedFileReader, 'SELECT sqlite_explorer_beside_replaced()', []).values[0]?.[0];
+    return typeof text === 'string' ? text.split('\n') : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The suffixes of the kinds sqlite_explorer_beside_judges names, as
+ * `answer` gives it ("journal,wal" or "journal,wal,shm"); none where it
+ * gives no answer, as from a library without it. Also in natives/write-lock.js.
+ */
+function judgedKinds(answer) {
+  try {
+    const kinds = answer();
+    return typeof kinds === 'string'
+      ? kinds.split(',').map(kind => `-${kind}`).filter(suffix => ['-journal', '-wal', '-shm'].includes(suffix))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function prepareOpenedFileReader(library) {
+  if (openedFileReader !== undefined || typeof library !== 'string') return;
+  let reader;
+  try {
+    reader = new Database(':memory:');
+    reader.loadExtension(library, 'sqlite3_sqliteexplorerfile_init');
+    openedFileReader = reader;
+    try {
+      // 0 where it can, NULL where its VFS's calls are not in use.
+      const ready = executeQuery(reader, "SELECT sqlite_explorer_output_done('')", []).values[0]?.[0];
+      outputsReady = ready !== null && ready !== undefined && Number(ready) === 0;
+      // A library with the seventh argument refuses this one by its own message.
+      if (outputsReady) {
+        try {
+          executeQuery(reader, "SELECT sqlite_explorer_output_make('', '', '', '', '', 0, 2)", []);
+        } catch (error) {
+          outputsShared = /whether other files are in the folder/.test(String(error?.message ?? error));
+        }
+      }
+    } catch {
+      // A library without the folder VFS has no such function.
+      outputsReady = false;
+    }
+    try {
+      executeQuery(reader, 'SELECT sqlite_explorer_beside_list_missed()', []);
+      listMissedReadable = true;
+    } catch {
+      // A library that gives the files beside a database no list.
+      listMissedReadable = false;
+    }
+    try {
+      executeQuery(reader, 'SELECT sqlite_explorer_beside_rights_missed()', []);
+      rightsMissedReadable = true;
+    } catch {
+      // A library that gives the files beside a database only its list.
+      rightsMissedReadable = false;
+    }
+    try {
+      executeQuery(reader, 'SELECT sqlite_explorer_beside_replaced()', []);
+      replacedReadable = true;
+    } catch {
+      // A library that replaces no file beside a database.
+      replacedReadable = false;
+    }
+    judgedBeside = judgedKinds(() => executeQuery(reader, 'SELECT sqlite_explorer_beside_judges()', []).values[0]?.[0]);
+  } catch (error) {
+    try { reader?.close(); } catch { /* the reader is not used */ }
+    openedFileReader = false;
+    openedFileReaderError = describeNativeError(error, 'Unknown runtime library error');
+  }
+}
+
+/** The record since the last call: "device:inode", or null. */
+function takeOpenedFile() {
+  const value = executeQuery(openedFileReader, 'SELECT sqlite_explorer_opened_file()', []).values[0]?.[0];
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * The ids of private groups as the runtime library takes them: decimal ids
+ * joined by commas, at most 4,096 whole numbers from 0 to 4294967295, from a
+ * plain array. Anything else gives none.
+ */
+function privateGroupsText(ids) {
+  return Array.isArray(ids) && ids.length <= 4096 && ids.every((each) => Number.isInteger(each) && each >= 0 && each <= 4294967295) ? ids.join(',') : '';
+}
+
+/**
+ * Open a connection with `open` and return it with the file its handle is
+ * on: undefined without the runtime library, null when none was recorded.
+ */
+function openRecordingFile(open) {
+  if (!openedFileReader) return { connection: open(), file: undefined };
+  takeOpenedFile();
+  const connection = open();
+  try {
+    return { connection, file: takeOpenedFile() };
+  } catch (error) {
+    try { Promise.resolve(connection.close()).catch(() => {}); } catch { /* the error below is reported */ }
+    throw error;
+  }
+}
+
+/**
+ * Whether a further connection opened by path is on the main connection's
+ * file. Where the main connection's file has no record (Windows makes none on
+ * some volumes, and the host then goes by the name), a further one with no
+ * record is taken as well.
+ */
+function onDatabaseFile(file) {
+  return databaseFile === undefined || file === databaseFile;
+}
+
+/** A read-only connection by path, refused unless it is on the main connection's file. */
+function openReadOnlyOnDatabaseFile(path) {
+  const { connection, file } = openRecordingFile(() => new Database(path, { readOnly: true }));
+  if (onDatabaseFile(file)) return connection;
+  connection.close();
+  throw new Error('The database file changed while it was open');
 }
 
 /** TEMP export spools owned by the interruptible secondary connection. */
@@ -624,6 +1095,22 @@ function shouldUseAsyncDatabase(database, asyncDatabase) {
   return Boolean(asyncDatabase) && isExplicitlyOutsideTransaction(database);
 }
 
+/**
+ * When the request in progress must end. SQLite's progress handler checks the
+ * deadline every 1000 steps of one statement; a batch of statements that each
+ * take fewer checks this between them (checkRequestDeadline).
+ */
+let requestDeadlineAt;
+
+/** Stop a batch between statements once its request deadline has passed. */
+function checkRequestDeadline() {
+  if (requestDeadlineAt !== undefined && Date.now() >= requestDeadlineAt) {
+    const error = new Error('interrupted');
+    error.errno = 9;
+    throw error;
+  }
+}
+
 /** Keep every synchronous SQLite step inside the host request deadline. */
 function runWithQueryDeadline(database, timeoutMs, operation) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -640,11 +1127,16 @@ function runWithQueryDeadline(database, timeoutMs, operation) {
   }
 
   database.setQueryDeadline(timeoutMs);
+  // A deadline set inside another request's keeps the earlier of the two and
+  // gives the outer one back when it ends.
+  const outerDeadlineAt = requestDeadlineAt;
+  requestDeadlineAt = Math.min(outerDeadlineAt ?? Infinity, Date.now() + timeoutMs);
   let cleared = false;
   const finish = (operationError) => {
     let cleanupError;
     if (!cleared) {
       cleared = true;
+      requestDeadlineAt = outerDeadlineAt;
       try {
         database.clearQueryDeadline();
       } catch (error) {
@@ -761,6 +1253,39 @@ function runVacuumInto(asyncDatabase, database, snapshotPath, signal) {
   return new Promise(resolve => resolve(asyncDatabase.vacuumInto(snapshotPath, { signal })));
 }
 
+/**
+ * VACUUM INTO from a read-only connection opened at `sourcePath`, another
+ * name of the main connection's file (macOS: `/.vol/<device>/<folder>/<name>`),
+ * which the host gives when the folder at the file's own name is not the one
+ * it was opened from. Refused unless the connection is on the main
+ * connection's file, and when that name cannot be opened: the copy is then
+ * not made at all.
+ */
+async function vacuumFromPath(sourcePath, snapshotPath, signal) {
+  if (typeof sourcePath !== 'string' || !sourcePath.startsWith('/.vol/')) {
+    throw new Error('A native snapshot source must be a path by folder number');
+  }
+  if (typeof AsyncDatabase !== 'function') {
+    throw new Error('Interruptible native database snapshots are unavailable in this runtime');
+  }
+  let opened;
+  try {
+    opened = openRecordingFile(() => new AsyncDatabase(sourcePath, { readOnly: true }));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`[native-worker] ${sourcePath} could not be opened: ${reason}`);
+    throw new Error(`The database could not be read from the folder it was opened from (${reason}), and it is not read from the folder now at its path.`);
+  }
+  const { connection, file } = opened;
+  try {
+    if (!onDatabaseFile(file)) throw new Error('The database file changed while it was open');
+    await connection.all(`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`, []);
+    return await runVacuumInto(connection, db, snapshotPath, signal);
+  } finally {
+    await connection.close();
+  }
+}
+
 /** Abort one active async operation without affecting queued or future work. */
 function cancelOperation(correlationId) {
   const operation = activeOperations.get(correlationId);
@@ -802,7 +1327,13 @@ function openAsyncDatabase(path) {
 
     let candidate;
     try {
-      candidate = new AsyncDatabase(path, { readOnly: true });
+      let file;
+      ({ connection: candidate, file } = openRecordingFile(() => new AsyncDatabase(path, { readOnly: true })));
+      if (!onDatabaseFile(file)) {
+        await candidate.close();
+        console.error('[native-worker] The second connection is not on the database file; using sync fallback');
+        return;
+      }
       // Before the probe: its first statement reads the schema, and a
       // refusal there turns this connection off until the worker restarts.
       await candidate.all(`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`, []);
@@ -837,9 +1368,10 @@ function openAsyncDatabase(path) {
  * not, so [28, 2.5] arrives here as two floats, and txiki binds a float as
  * REAL. `| 0` gives an int32 value txiki's integer tag, which binds INTEGER:
  * sql.js's rule (`num === (num | 0)`), so both engines store the same class.
- * Every bind of message parameters goes through here. -0 stays a float, as
- * before: txiki binds it as REAL -0.0, which cell history writes back and
- * compares exactly, where sql.js binds INTEGER 0.
+ * Every bind of message parameters goes through here. That rule takes -0 too,
+ * which sql.js binds as INTEGER 0: from SQLite 3.55 a REAL -0.0 keeps its
+ * class in an INTEGER or NUMERIC column, and a STRICT INTEGER column refuses
+ * it. Cell history writes a REAL -0.0 back as the literal -0.0, not a bound -0.
  *
  * txiki also refuses a BigInt in the int32 range, which QuickJS tags apart
  * from larger ones. WebAssembly history reads every INTEGER as a BigInt, and
@@ -851,7 +1383,7 @@ function bindableParams(params) {
     const value = params[index];
     if (typeof value === 'number') {
       const integer = value | 0;
-      if (integer === value && (integer !== 0 || 1 / value > 0)) params[index] = integer;
+      if (integer === value) params[index] = integer;
     } else if (typeof value === 'bigint' && value >= -2147483648n && value <= 2147483647n) {
       params[index] = Number(value) | 0;
     }
@@ -1582,6 +2114,7 @@ function abandonMainConnectionAfterCellReadCleanupFailure(connection, errors) {
     if (db === connection) {
       db = null;
       databasePath = null;
+      databaseName = null;
     }
   }
 }
@@ -2003,6 +2536,223 @@ function executeBoundedQueryAsync(asyncDatabase, validationDb, requestId, marked
   })();
 }
 
+/**
+ * A view preview's rows within the host's response limits, counted as the
+ * WebAssembly engine counts them (PreviewResponseBudget in
+ * WasmDatabaseEngine.ts): the column names, then each TEXT and BLOB in order,
+ * up to the value that passes the limit on one BLOB or on the whole response.
+ * The statements come from buildNativePreviewQuery in nativeWorker.ts. Its
+ * values statement leaves out (as NULL) a value no response carries, lists the
+ * stored size of each value of a row (TEXT positive, BLOB negative) where the
+ * row has room for that list, and stops with "integer overflow" at a row
+ * larger than twice the limit or once the rows up to one pass twice it; its
+ * sizes statement lists the sizes alone and makes no value here.
+ *
+ * The values are read first, once, where the list has room. Where they stop,
+ * or the list has no room, the sizes are read, and then only the rows those
+ * sizes let WebAssembly read; where those rows stop too or show less than the
+ * sizes did (a view that gives other rows each time it is read), the refusal
+ * the sizes showed stands. Within the limits the rows are returned as before.
+ * Past them the answer is `refused`, with the values WebAssembly reads up to
+ * that value where each of them was read, and `rowCount`, the rows the
+ * statement gave, so the host can tell whether those values alone pass its
+ * limit. An answer larger than one response of this worker carries
+ * (`budget.frame`) is never sent: it is refused with its own size.
+ */
+async function readPreviewWithinBudget(read, valuesQuery, limit, timeoutMs, budget) {
+  validatePreviewBudget(budget);
+  const startedAt = Date.now();
+  const left = () => Math.max(1, timeoutMs - (Date.now() - startedAt));
+  const width = budget.names.length;
+  const readValues = async rowLimit => {
+    const compacted = await read(...valuesQuery, rowLimit, left());
+    const rows = {
+      columns: compacted.columns.slice(0, width),
+      values: compacted.values.map(row => row.slice(0, width)),
+      rowCount: compacted.values.length
+    };
+    if (compacted.exactIntegerTexts) rows.exactIntegerTexts = compacted.exactIntegerTexts;
+    return { rows, sizes: budget.withList ? compacted.values.map(row => row[width]) : undefined };
+  };
+  let stopped;
+  if (budget.withList) {
+    try {
+      const { rows, sizes } = await readValues(limit);
+      return previewAnswer(rows, sizes, rows.rowCount, budget, false);
+    } catch (error) {
+      if (!isPreviewStop(error)) throw error;
+      stopped = error;
+    }
+  }
+  const listed = await read(
+    budget.sizes.markedSql,
+    budget.sizes.sql,
+    budget.sizes.requiredSuffix,
+    [budget.sizes.column],
+    undefined,
+    limit,
+    left()
+  );
+  const planned = listed.values.map(row => row[0]);
+  const plan = walkPreview(null, planned, budget);
+  if (!plan.refused) {
+    // Where the values stopped and the sizes did not, the view gave other rows.
+    if (stopped) throw stopped;
+    if (planned.length === 0) return { columns: valuesQuery[3].slice(0, width), values: [], rowCount: 0 };
+    let again;
+    try {
+      again = await readValues(planned.length);
+    } catch (error) {
+      if (isPreviewStop(error)) throw new Error(PREVIEW_ROWS_CHANGED);
+      throw error;
+    }
+    if (again.rows.rowCount !== planned.length) throw new Error(PREVIEW_ROWS_CHANGED);
+    return previewAnswer(again.rows, planned, planned.length, budget, true);
+  }
+  if (!plan.readThrough) return { refused: plan.refused };
+  const rowLimit = plan.readThrough[0] + 1;
+  let through;
+  try {
+    through = await readValues(rowLimit);
+  } catch (error) {
+    if (isPreviewStop(error)) return { refused: plan.refused };
+    throw error;
+  }
+  const answer = previewAnswer(
+    through.rows,
+    through.sizes ?? planned.slice(0, rowLimit),
+    planned.length,
+    budget,
+    !budget.withList
+  );
+  return 'refused' in answer ? answer : { refused: plan.refused };
+}
+
+const PREVIEW_ROWS_CHANGED = 'The view gave other rows when its preview read it again';
+
+/** The error the preview's values statement stops with (and SQLite's own for an integer that overflows). */
+function isPreviewStop(error) {
+  return /integer overflow/.test(String(error?.message ?? error));
+}
+
+/**
+ * The answer for `rows` counted with `sizes`: the rows, or the refusal with
+ * the values WebAssembly reads up to it. `fromPlan`: the sizes came from the
+ * sizes statement, not from the rows' own list.
+ */
+function previewAnswer(rows, sizes, rowCount, budget, fromPlan) {
+  const walked = walkPreview(rows.values, sizes, budget);
+  if (!walked.refused) {
+    // The values statement leaves out only what passes a limit.
+    if (walked.leftOut) {
+      throw new Error(fromPlan ? PREVIEW_ROWS_CHANGED : 'The view preview left out a value within the response limits');
+    }
+    const frame = previewFrameBytes(rows, budget.frame);
+    return frame > budget.frame
+      ? { refused: { kind: 'aggregate-payload', actualBytes: frame, limitBytes: budget.aggregate } }
+      : rows;
+  }
+  const { refused, readThrough, leftOut } = walked;
+  if (!readThrough || leftOut) return { refused };
+  const [row, count] = readThrough;
+  const kept = rows.values.slice(0, row);
+  kept.push(rows.values[row].slice(0, count));
+  let exactIntegerTexts;
+  for (const [rowKey, texts] of Object.entries(rows.exactIntegerTexts ?? {})) {
+    const rowIndex = Number(rowKey);
+    if (rowIndex > row) continue;
+    for (const [columnKey, text] of Object.entries(texts)) {
+      if (rowIndex === row && Number(columnKey) >= count) continue;
+      exactIntegerTexts ??= {};
+      exactIntegerTexts[rowIndex] ??= {};
+      exactIntegerTexts[rowIndex][columnKey] = text;
+    }
+  }
+  const answer = { refused, columns: rows.columns, values: kept, rowCount };
+  if (exactIntegerTexts) answer.exactIntegerTexts = exactIntegerTexts;
+  return previewFrameBytes(answer, budget.frame) > budget.frame ? { refused } : answer;
+}
+
+/**
+ * Count a preview's names, then its values row by row, as
+ * PreviewResponseBudget does: the refusal, and where it was met, the row and
+ * how many of its values WebAssembly reads (all up to that one, and that one
+ * too unless no response carries it alone). `values` is null for the sizes
+ * alone, which in a UTF-16 database count TEXT at half its stored size, the
+ * least its UTF-8 size can be, so that count never stops before WebAssembly
+ * does. `leftOut`: a value left out (NULL) where WebAssembly reads it.
+ */
+function walkPreview(values, sizes, budget) {
+  const { aggregate, binary } = budget;
+  let total = 0;
+  let refused;
+  let readThrough;
+  let leftOut = false;
+  const refuse = (kind, actualBytes, limitBytes) => {
+    refused ??= { kind, actualBytes, limitBytes };
+  };
+  for (const bytes of budget.names) {
+    if (refused) break;
+    total += bytes;
+    if (total > aggregate) refuse('aggregate-payload', total, aggregate);
+  }
+  const rowCount = values ? Math.min(values.length, sizes.length) : sizes.length;
+  for (let row = 0; row < rowCount && !refused; row++) {
+    const listed = typeof sizes[row] === 'string' ? sizes[row].split(',') : [];
+    if (listed.length !== budget.names.length) throw new Error('The view preview listed the sizes of another row');
+    for (let column = 0; column < listed.length && !refused; column++) {
+      const size = Number(listed[column]);
+      if (!Number.isSafeInteger(size)) throw new Error('The view preview listed a size that is not a number');
+      if (size === 0) continue;
+      const text = size > 0;
+      const value = values ? values[row][column] : undefined;
+      let bytes = Math.abs(size);
+      // TEXT as WebAssembly counts it, in UTF-8.
+      if (text && budget.wide) bytes = typeof value === 'string' ? utf8StringBytes(value) : Math.floor(bytes / 2);
+      if (text || bytes <= binary) {
+        total += bytes;
+        if (total > aggregate) refuse('aggregate-payload', total, aggregate);
+      } else {
+        refuse('binary-value', bytes, binary);
+      }
+      const withheld = refused !== undefined && bytes > (text ? aggregate : binary);
+      if (value === null && !withheld) leftOut = true;
+      if (refused) readThrough = [row, withheld ? column : column + 1];
+    }
+  }
+  return { refused, readThrough, leftOut };
+}
+
+/**
+ * The bytes `answer` takes in this worker's response: an estimate that
+ * counts every character as two bytes while it stays within `limit`, and
+ * otherwise the answer serialized.
+ */
+function previewFrameBytes(answer, limit) {
+  let estimate = 4096 + approximateValuesBytes(answer.values) + 16 * answer.values.length;
+  for (const texts of Object.values(answer.exactIntegerTexts ?? {})) {
+    for (const text of Object.values(texts)) estimate += 32 + 2 * String(text).length;
+  }
+  return estimate <= limit ? estimate : v8.serialize(answer).byteLength + 4096;
+}
+
+/** The budget a preview's request carries, as queryNativePreviewRows in nativeWorker.ts makes it. */
+function validatePreviewBudget(budget) {
+  const positive = value => Number.isSafeInteger(value) && value > 0;
+  const sizes = budget?.sizes;
+  if (
+    !budget || typeof budget !== 'object' ||
+    !sizes || typeof sizes.markedSql !== 'string' || typeof sizes.sql !== 'string' ||
+    typeof sizes.requiredSuffix !== 'string' || typeof sizes.column !== 'string' ||
+    !Array.isArray(budget.names) || budget.names.length < 1 ||
+    !budget.names.every(bytes => Number.isSafeInteger(bytes) && bytes >= 0) ||
+    !positive(budget.aggregate) || !positive(budget.binary) || !positive(budget.frame) ||
+    typeof budget.wide !== 'boolean' || typeof budget.withList !== 'boolean'
+  ) {
+    throw new Error('Invalid view preview budget');
+  }
+}
+
 /** Recognize only the private TEMP-table statements minted by the exporter. */
 function parseExportSpoolStatement(sql) {
   const namePattern = '(__sqlite_explorer_export_[0-9a-f]{32})';
@@ -2186,6 +2936,13 @@ async function handleRequest(request) {
 
   try {
     assertMainConnectionCellReadSessionAllows(method);
+    // A refusal the library noted during an earlier request, whose error went
+    // unreported, must not word this request's.
+    forgetBesideRefusal();
+    if (databasePath !== null && !['open', 'openMemory', 'close', 'cancel', 'ping'].includes(method)) {
+      const sidecarsRefused = await sidecarRefusal(databaseName, databasePath);
+      if (sidecarsRefused) throw Object.assign(new Error(sidecarsRefused), { sidecar: true });
+    }
     const deadlineDatabase = db;
     if (deadlineDatabase && databasePath !== null) syncMainLockWait(deadlineDatabase);
     const executeRequest = async () => {
@@ -2198,22 +2955,86 @@ async function handleRequest(request) {
 
       case "open": {
         // Open a database file
-        // args: [path: string, readOnly?: boolean, mmapBytes?: number]
-        const [path, readOnly = false, mmapBytes = 0] = args;
+        // args: [path: string, readOnly?: boolean, mmapBytes?: number, library?: string, folder?: string, ownGroup?: boolean, privateGroups?: number[]]
+        // folder: the identity ("device:inode") the database's folder must have.
+        // ownGroup: this account's id is also that of a group no other account
+        // is in (the host's isOwnGroup), which the library's folder check needs.
+        // privateGroups: the accounts whose group is theirs alone (the host's
+        // privateGroupAccounts), which its check of a file beside the database needs.
+        const [path, readOnly = false, mmapBytes = 0, library, expectedFolder, ownGroup = false, privateGroups] = args;
         if (!Number.isSafeInteger(mmapBytes) || mmapBytes < 0) throw new Error('Invalid memory map size');
         closeAllCellReadSessions();
         await closeAsyncDatabase();
         if (db) {
           try { db.close(); } catch (e) { /* ignore */ }
         }
-        db = new Database(path, { readOnly });
+        db = null;
+        databasePath = null;
+        databaseName = null;
+        databaseFile = null;
+        // Before any connection to the file: the library's VFS, then the folder.
+        prepareOpenedFileReader(library);
+        // On Windows this script judges no file beside the database, and the
+        // host does not before an open: the library's VFS does, and records
+        // the file SQLite opened. Without it nothing is opened here.
+        if (SIDECARS_UNCHECKED && openedFileReader === false) {
+          throw new Error(`The native engine opens no database on Windows without its runtime library, which could not be loaded (${openedFileReaderError ?? 'no reason given'}).`);
+        }
+        try {
+          if (openedFileReader) executeQuery(openedFileReader, 'SELECT sqlite_explorer_own_group(?)', [ownGroup === true ? 1 : 0]);
+        } catch {
+          // A library without the folder VFS has no such check.
+        }
+        try {
+          // At every open, so that a database opened again in this worker replaces the ids.
+          if (openedFileReader) executeQuery(openedFileReader, 'SELECT sqlite_explorer_private_groups(?)', [privateGroupsText(privateGroups)]);
+        } catch {
+          // A library without it (or Windows, where it is not registered): no file of such a group is used.
+        }
+        const { name, folder } = await enterDatabaseFolder(path, expectedFolder);
+        try {
+          const sidecarsRefused = await sidecarRefusal(name, path);
+          if (sidecarsRefused) throw Object.assign(new Error(sidecarsRefused), { sidecar: true });
+          try {
+            ({ connection: db, file: databaseFile } = openRecordingFile(() => new Database(name, { readOnly })));
+          } catch (error) {
+            // Windows: the library's VFS opens a database only by its own
+            // path (path_refusal in src/runtime/query-plan.c). Where the path
+            // now leads elsewhere, through a link at its name or on its
+            // way, that refusal is said as the file having changed. Looked at
+            // only once the open has failed.
+            if (SIDECARS_UNCHECKED && openedFileReader && (Number(error?.errno) & 0xff) === 14 && await leadsElsewhere(path)) {
+              throw new Error(`The database file '${path}' changed while it was being opened; nothing was opened. Reload Database to open it again.`);
+            }
+            throw error;
+          }
+          // Where the library's VFS judges the log, this connection reads
+          // first, before the second one is opened: the VFS replaces a log
+          // only while no other connection of the process has the database
+          // open, under the EXCLUSIVE lock it takes from this connection's
+          // SHARED one.
+          const refusedAtOpen = SIDECARS_UNCHECKED || besideJudgedByLibrary('-wal') ? besideRefusalAtOpen(db) : null;
+          if (refusedAtOpen) {
+            try { db.close(); } catch { /* refused either way */ }
+            db = null;
+            databaseFile = null;
+            throw Object.assign(new Error(refusedAtOpen), { sidecar: true });
+          }
+        } catch (error) {
+          leaveDatabaseFolder();
+          throw error;
+        }
         mainLockWaitMs = 0;
         // The host maps only files on local disks (nativeMemoryMapBytes).
         if (mmapBytes > 0) db.exec(`PRAGMA main.mmap_size = ${mmapBytes}`);
         databasePath = path;
+        databaseName = name;
         databaseReadOnly = readOnly;
-        await openAsyncDatabase(path);
-        result = { success: true };
+        await openAsyncDatabase(name);
+        // outputs: a save's copy can be made through its directory's descriptor (makeOutput).
+        result = openedFileReader
+          ? { success: true, file: databaseFile, ...(folder ? { folder } : {}), ...(outputsReady ? { outputs: true } : {}), ...(outputsShared ? { outputsShared: true } : {}) }
+          : { success: true, ...(folder ? { folder } : {}), ...(openedFileReaderError ? { fileCheckError: openedFileReaderError } : {}) };
         break;
       }
 
@@ -2228,6 +3049,9 @@ async function handleRequest(request) {
         db = new Database(":memory:");
         mainLockWaitMs = 0;
         databasePath = null;
+        databaseName = null;
+        databaseFile = null;
+        leaveDatabaseFolder();
         databaseReadOnly = false;
         result = { success: true };
         break;
@@ -2248,7 +3072,10 @@ async function handleRequest(request) {
           db = null;
         }
         databasePath = null;
+        databaseName = null;
+        databaseFile = null;
         databaseReadOnly = false;
+        leaveDatabaseFolder();
         result = { success: true };
         break;
       }
@@ -2275,7 +3102,7 @@ async function handleRequest(request) {
           db.exec(`PRAGMA journal_mode = '${mode}'`);
           result = { success: true };
         } finally {
-          if (reopenAsync) await openAsyncDatabase(databasePath);
+          if (reopenAsync) await openAsyncDatabase(databaseName);
         }
         break;
       }
@@ -2355,7 +3182,7 @@ async function handleRequest(request) {
         }
         const connection = usesMainConnection
           ? db
-          : new Database(databasePath, { readOnly: true });
+          : openReadOnlyOnDatabaseFile(databaseName);
         const savepointName = `sqlite_explorer_cell_read_${++savepointCounter}`;
         let bracketOpened = false;
         try {
@@ -2516,6 +3343,9 @@ async function handleRequest(request) {
         let bytes = 0;
         for (const row of values) {
           for (const chunk of row) {
+            // NULL: the host's statement left out a chunk longer than its
+            // cell window allows, and reads that page through queryNumeric.
+            if (chunk === null) continue;
             if (!(chunk instanceof Uint8Array)) throw new Error('Packed page chunk is not a BLOB');
             bytes += chunk.byteLength;
           }
@@ -2606,30 +3436,41 @@ async function handleRequest(request) {
       }
 
       case "queryBounded": {
-        const [markedSql, sql, requiredSuffix, columns, valueColumnCount, limit, timeoutMs] = args;
+        const [markedSql, sql, requiredSuffix, columns, valueColumnCount, limit, timeoutMs, budget] = args;
         if (!db) throw new Error("Database not open");
-        result = shouldUseAsyncDatabase(db, asyncDb)
-          ? await executeBoundedQueryAsync(
-              asyncDb,
-              db,
-              id,
-              markedSql,
-              sql,
-              requiredSuffix,
-              columns,
-              valueColumnCount,
+        const read = (marked, plain, suffix, transportColumns, valueCount, rowLimit, readTimeoutMs) => (
+          shouldUseAsyncDatabase(db, asyncDb)
+            ? executeBoundedQueryAsync(
+                asyncDb,
+                db,
+                id,
+                marked,
+                plain,
+                suffix,
+                transportColumns,
+                valueCount,
+                rowLimit,
+                readTimeoutMs
+              )
+            : executeBoundedQuery(
+                db,
+                marked,
+                plain,
+                suffix,
+                transportColumns,
+                valueCount,
+                rowLimit,
+                readTimeoutMs
+              )
+        );
+        result = budget === undefined
+          ? await read(markedSql, sql, requiredSuffix, columns, valueColumnCount, limit, timeoutMs)
+          : await readPreviewWithinBudget(
+              read,
+              [markedSql, sql, requiredSuffix, columns, valueColumnCount],
               limit,
-              timeoutMs
-            )
-          : executeBoundedQuery(
-              db,
-              markedSql,
-              sql,
-              requiredSuffix,
-              columns,
-              valueColumnCount,
-              limit,
-              timeoutMs
+              timeoutMs,
+              budget
             );
         break;
       }
@@ -2757,6 +3598,10 @@ async function handleRequest(request) {
             statement = db.prepare(sql);
             errors.push(null);
           } catch (error) {
+            // A file beside the database the runtime library's VFS did not
+            // use fails the request with its words, as any request does.
+            const besideRefused = refusedBesideMessage(error);
+            if (besideRefused !== null) throw Object.assign(new Error(besideRefused), { sidecar: true });
             errors.push(describeNativeError(error, 'Unknown compile error'));
             // A locked file refuses every statement that reads the schema,
             // each after its own wait: the rest get this answer unasked.
@@ -2856,6 +3701,7 @@ async function handleRequest(request) {
         if (ownsSavepoint) db.exec(`SAVEPOINT ${savepointName}`);
         try {
           for (const item of items) {
+             checkRequestDeadline();
              if (item.expectedChanges !== undefined
                && (!Number.isSafeInteger(item.expectedChanges) || item.expectedChanges < 0)) {
                  throw new Error('Batch expected row count must be a non-negative safe integer');
@@ -2996,13 +3842,71 @@ async function handleRequest(request) {
         break;
       }
 
+      case "makeOutput": {
+        // args: [directory: string, made: { dev, ino, uid } as decimal text, name: string, mode: number, shared?: true]
+        // Makes the file a snapshot is then written into (vacuumInto), in the
+        // directory the host made, through a descriptor of that directory, and
+        // keeps both until releaseOutput (sqlite_explorer_output_make in
+        // src/runtime/query-plan.c). Answers { file: "device:inode" },
+        // { changed: true } where the directory is not the one made or the
+        // name is taken, or { unavailable } where the runtime library cannot.
+        // With `shared` the directory is one other files are in, the
+        // destination's own folder: only the copy's own names go through what
+        // is kept there.
+        const [directory, made, name, mode, shared] = args;
+        if (typeof directory !== 'string' || typeof name !== 'string' || !made || typeof made !== 'object'
+          || !Number.isInteger(mode) || mode < 0 || mode > 0o777 || (shared !== undefined && shared !== true)
+          || ![made.dev, made.ino, made.uid].every(value => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value))) {
+          throw new Error('Invalid snapshot file request');
+        }
+        if (!openedFileReader) {
+          result = { unavailable: openedFileReaderError ?? 'The runtime library is not loaded' };
+          break;
+        }
+        if (shared && !outputsShared) {
+          result = { unavailable: 'The runtime library cannot make the file in a folder of other files' };
+          break;
+        }
+        let value;
+        try {
+          value = shared
+            ? executeQuery(openedFileReader, 'SELECT sqlite_explorer_output_make(?, ?, ?, ?, ?, ?, 1)', [directory, made.dev, made.ino, made.uid, name, mode]).values[0]?.[0]
+            : executeQuery(openedFileReader, 'SELECT sqlite_explorer_output_make(?, ?, ?, ?, ?, ?)', [directory, made.dev, made.ino, made.uid, name, mode]).values[0]?.[0];
+        } catch (error) {
+          // A library without the folder VFS has no such function.
+          if (/no such function/.test(String(error?.message ?? error))) {
+            result = { unavailable: 'The runtime library cannot make the file' };
+            break;
+          }
+          throw error;
+        }
+        if (value === 'changed') result = { changed: true };
+        else if (value === 'unavailable') result = { unavailable: 'The runtime library cannot make the file here' };
+        else if (typeof value === 'string' && /^[0-9]+:[0-9]+$/.test(value)) result = { file: value };
+        else throw new Error('The runtime library gave no answer about the snapshot file');
+        break;
+      }
+
+      case "releaseOutput": {
+        // args: [path: string]: flushes and closes what makeOutput keeps for it.
+        const [outputPath] = args;
+        if (typeof outputPath !== 'string') throw new Error('Invalid snapshot file request');
+        const value = openedFileReader
+          ? executeQuery(openedFileReader, 'SELECT sqlite_explorer_output_done(?)', [outputPath]).values[0]?.[0]
+          : 0;
+        result = { released: Number(value) === 1 };
+        break;
+      }
+
       case "vacuumInto": {
         if (!db) throw new Error("Database not open");
-        const [snapshotPath, operationTimeoutMs = timeoutMs] = args;
+        const [snapshotPath, operationTimeoutMs = timeoutMs, sourcePath] = args;
         await executeInterruptibleAsyncOperation(
           id,
           operationTimeoutMs,
-          signal => runVacuumInto(asyncDb, db, snapshotPath, signal)
+          signal => sourcePath === undefined
+            ? runVacuumInto(asyncDb, db, snapshotPath, signal)
+            : vacuumFromPath(sourcePath, snapshotPath, signal)
         );
         result = { success: true };
         break;
@@ -3049,14 +3953,33 @@ async function handleRequest(request) {
       if (refuseWrites) deadlineDatabase.exec('PRAGMA query_only = OFF');
     }
 
-    return { id, result };
+    const listMissed = besideListMissed();
+    const rightsMissed = besideRightsMissed();
+    const replaced = besideReplaced();
+    return {
+      id,
+      result,
+      ...(listMissed === null ? {} : { listMissed }),
+      ...(rightsMissed === null ? {} : { rightsMissed }),
+      ...(replaced === null ? {} : { replaced })
+    };
 
   } catch (err) {
-    const errorMsg = describeWorkerError(err);
+    // A file beside the database the runtime library's VFS did not use: its words.
+    const besideRefused = refusedBesideMessage(err);
+    const errorMsg = besideRefused ?? describeWorkerError(err);
     console.error(`[native-worker] ERROR in ${method}:`, errorMsg);
+    const listMissed = besideListMissed();
+    const rightsMissed = besideRightsMissed();
+    const replaced = besideReplaced();
     return {
       id,
       error: `[${method}] ${errorMsg}`,
+      ...(listMissed === null ? {} : { listMissed }),
+      ...(rightsMissed === null ? {} : { rightsMissed }),
+      ...(replaced === null ? {} : { replaced }),
+      // The host refuses such a file as its own check does (JOURNAL_RECOVERY_REFUSED).
+      ...(besideRefused !== null || (err && err.sidecar === true) ? { sidecar: true } : {}),
       ...(err && err.cancelled === true ? { cancelled: true } : {})
     };
   }

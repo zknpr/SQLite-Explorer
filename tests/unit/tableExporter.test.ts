@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert';
 import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
+import * as fsSync from 'node:fs';
+import * as os from 'node:os';
+import * as childProcess from 'node:child_process';
 import {
     exportToJson,
     exportToCsv,
@@ -21,11 +24,14 @@ import { DocumentRegistry } from '../../src/documentRegistry';
 import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-db';
 import {
     createCsvTextInspection,
-    inspectCsvTextChunk
+    guardExcelFieldText,
+    inspectCsvTextChunk,
+    unguardExcelFieldText
 } from '../../src/core/export-encoding';
 import { serializeOperations } from '../../src/core/operation-serializer';
-import { parseImport } from '../../src/core/bulk-import';
+import { parseImport, type ImportData } from '../../src/core/bulk-import';
 import { NO_FILE_SYMLINKS } from './helpers/symlinks';
+import { accessEntryTools, nfs4Lists } from '../../src/posixAccessEntries';
 
 async function collectStreamingExport(
     operations: DatabaseOperations,
@@ -697,6 +703,218 @@ describe('CSV exports import back with every row', () => {
         } finally {
             (operations as WasmDatabaseEngine).shutdown();
         }
+    });
+});
+
+describe('Excel-format text cells', () => {
+    // A value, then what the Excel format writes for it. The CSV format writes
+    // every value as it did: quoted where it holds a comma, quote or line break.
+    const J = '\u200C';
+    const GUARDED: Array<[string, string]> = [
+        ['1;-2;3', `1;${J}-2;3`],
+        ['Notes:\n- one\n- two', `"Notes:\n${J}- one\n${J}- two"`],
+        ['color:red;-webkit-box', `color:red;${J}-webkit-box`],
+        ['Total\t+4', `Total\t${J}+4`],
+        ['a; \u200B=b', `a; \u200B${J}=b`],
+        ['x\r\n@y', `"x\r\n${J}@y"`],
+        ['p;"=q', `"p;""${J}=q"`],
+        ['q;\uFF0Br', `q;${J}\uFF0Br`],
+        ['r;;\t-s', `r;;\t${J}-s`],
+        ['\n-t', `"'\n${J}-t"`],
+        // A value's own U+200C there is kept: one more is written before it.
+        [`s;${J}-u`, `s;${J}${J}-u`]
+    ];
+    const UNCHANGED = ['a;b', 'a-b', 'x\ny', 'x;\n1', 'k\t a', 'm; n-o', 'u@v;w', '-z'];
+    const startsAsFormula = (value: string): boolean =>
+        /^[\s\p{Cc}\p{Cf}]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/u.test(value);
+    const plain = (value: string): string => {
+        // A field that starts as a formula gets the apostrophe and quotes.
+        const start = startsAsFormula(value);
+        const text = start ? `'${value}` : value;
+        return start || /[,"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+
+    async function exportBoth(
+        create: string,
+        rows: CellValue[][],
+        columns: string[],
+        header = true
+    ): Promise<{ csv: string; excel: string }> {
+        const database = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
+        const operations = database.operations!;
+        try {
+            await operations.executeQuery(create);
+            for (const row of rows) {
+                await operations.executeQuery(
+                    `INSERT INTO t VALUES (${row.map(() => '?').join(', ')})`,
+                    row
+                );
+            }
+            return {
+                csv: (await collectStreamingExport(operations, 't', columns, { format: 'csv', header })).content,
+                excel: (await collectStreamingExport(operations, 't', columns, { format: 'excel', header })).content
+            };
+        } finally {
+            (operations as WasmDatabaseEngine).shutdown();
+        }
+    }
+
+    const VALUES = [...GUARDED.map(([value]) => value), ...UNCHANGED];
+    const ROWS: CellValue[][] = VALUES.map((value, index) => [index + 1, value]);
+    const COLUMNS = ['n', 'a;-b'];
+    const CREATE = 'CREATE TABLE t (n INTEGER, "a;-b" TEXT)';
+
+    it('writes a zero-width character into some text inside an Excel-format field', async () => {
+        const exported = await exportBoth(CREATE, ROWS, COLUMNS);
+        const excel = [
+            `n,a;${J}-b`,
+            ...GUARDED.map(([, encoded], index) => `${index + 1},${encoded}`),
+            ...UNCHANGED.map((value, index) => `${GUARDED.length + index + 1},${plain(value)}`)
+        ].join('\n');
+        assert.strictEqual(exported.excel, `\uFEFF${excel}`);
+        assert.strictEqual(exportToCsv(COLUMNS, ROWS, true, true), excel);
+        assert.strictEqual(getFormatHelper('excel', 't', true, true).exportMemory(COLUMNS, ROWS), `\uFEFF${excel}`);
+
+        // Read back as CSV, the Excel format differs from the CSV format only by
+        // that character.
+        const strip = (records: string[][]) => records.map(record => record.map(value => value.replace(/\u200C/g, '')));
+        assert.deepStrictEqual(strip(parseCsvRecords(excel)), strip(parseCsvRecords(exported.csv)));
+    });
+
+    it('writes the CSV format as before', async () => {
+        const exported = await exportBoth(CREATE, ROWS, COLUMNS);
+        const csv = ['n,a;-b', ...VALUES.map((value, index) => `${index + 1},${plain(value)}`)].join('\n');
+        assert.strictEqual(exported.csv, csv);
+        assert.strictEqual(exportToCsv(COLUMNS, ROWS), csv);
+        assert.strictEqual(getFormatHelper('csv', 't', true, true).exportMemory(COLUMNS, ROWS), csv);
+        // Values the Excel format leaves alone are written alike in both formats.
+        const unchanged = ROWS.slice(GUARDED.length);
+        assert.strictEqual(exportToCsv(COLUMNS, unchanged, false, true), exportToCsv(COLUMNS, unchanged, false));
+    });
+
+    it('writes that character across a chunk seam of a large value', async () => {
+        const lead = 'x'.repeat(EXPORT_CELL_CHUNK_BYTES - 1);
+        const values = [
+            [`${lead};-5`, `${lead};${J}-5`],
+            [`${lead.slice(1)}; \t =6`, `${lead.slice(1)}; \t ${J}=6`],
+            [`${lead};a-5`, `${lead};a-5`]
+        ];
+        const exported = await exportBoth(
+            'CREATE TABLE t (n INTEGER, v TEXT)',
+            values.map(([value], index) => [index, value]),
+            ['n', 'v']
+        );
+        assert.strictEqual(
+            exported.csv,
+            ['n,v', ...values.map(([value], index) => `${index},${value}`)].join('\n')
+        );
+        assert.strictEqual(
+            exported.excel,
+            '\uFEFF' + ['n,v', ...values.map(([, encoded], index) => `${index},${encoded}`)].join('\n')
+        );
+    });
+
+    it('reads a field in chunks as it reads it whole', () => {
+        const alphabet = [';', '\t', '\r', '\n', ' ', '"', '=', '+', '-', '@', '\uFF1D', 'a', '1', '\u200B', '\u{E0020}', '\u{1F600}', "'", ',', J];
+        const formula = new Set(['=', '+', '-', '@', '\uFF1D', '\uFF0B', '\uFF0D', '\uFF20']);
+        const reference = (text: string): string => {
+            let out = '';
+            let open = false;
+            for (const codePoint of text) {
+                if (open && formula.has(codePoint)) out += J;
+                if (/[;\t\r\n]/.test(codePoint)) open = true;
+                else if (!/^[\s\p{Cc}\p{Cf}"]$/u.test(codePoint)) open = false;
+                out += codePoint;
+            }
+            return out;
+        };
+        let seed = 0x2f6b1d3;
+        const next = (limit: number): number => {
+            seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0;
+            seed ^= seed >>> 12;
+            return (seed >>> 0) % limit;
+        };
+        const seen = new Set<string>();
+        for (let round = 0; round < 20000; round++) {
+            const codePoints = Array.from({ length: 1 + next(12) }, () => alphabet[next(alphabet.length)]);
+            const text = codePoints.join('');
+            seen.add(text);
+            const whole = guardExcelFieldText({ open: false }, text);
+            assert.strictEqual(whole, reference(text), JSON.stringify(text));
+            assert.strictEqual(unguardExcelFieldText(whole), text, JSON.stringify(text));
+            const state = { open: false };
+            let chunked = '';
+            for (let start = 0; start < codePoints.length;) {
+                const end = start + 1 + next(codePoints.length - start);
+                chunked += guardExcelFieldText(state, codePoints.slice(start, end).join(''));
+                start = end;
+            }
+            chunked += guardExcelFieldText(state, '');
+            assert.strictEqual(chunked, whole, JSON.stringify(text));
+        }
+        assert.ok(seen.size > 15000, `only ${seen.size} distinct values`);
+    });
+
+    // Records, and how the Excel format writes them; the CSV format writes
+    // every field unquoted unless it needs quotes.
+    const RECORDS: Array<[CellValue[], string]> = [
+        [[-1, 'kg', 0], '-1,"kg",0'],
+        [[-2, '5', 1], '-2,"5",1'],
+        [[-3.5, 'x y', 2], '-3.5,"x y",2'],
+        [[-4, 'a,b', 3], '-4,"a,b",3'],
+        [[-5, '', 4], '-5,,4'],
+        [[-6, null, 5], '-6,,5'],
+        [[-7, 8, 6], '-7,8,6'],
+        [[-1, -5, 'kg'], '-1,-5,"kg"'],
+        [[-2, 'x', 'y'], '-2,"x","y"'],
+        [[1, -5, 'kg'], '1,-5,kg'],
+        [[9, 'kg', 7], '9,kg,7'],
+        [['-10', 'kg', 8], `"'-10",kg,8`]
+    ];
+    const plainField = (value: CellValue) => value === null ? '' : typeof value === 'string' ? plain(value) : String(value);
+
+    it('writes the text fields of some Excel-format records quoted, which CSV readers read as before', async () => {
+        const rows = RECORDS.map(([values]) => values);
+        const exported = await exportBoth('CREATE TABLE t (a, b, c)', rows, ['a', 'b', 'c'], false);
+        assert.strictEqual(exported.excel, '\uFEFF' + RECORDS.map(([, line]) => line).join('\n'));
+        assert.strictEqual(exported.csv, rows.map(row => row.map(plainField).join(',')).join('\n'));
+        assert.deepStrictEqual(parseCsvRecords(exported.excel.slice(1)), parseCsvRecords(exported.csv));
+        assert.strictEqual(exportToCsv(['a', 'b', 'c'], rows, false, true), exported.excel.slice(1));
+        assert.strictEqual(exportToCsv(['a', 'b', 'c'], rows, false), exported.csv);
+
+        // Large text fields, read in chunks.
+        const large = 'x'.repeat(EXPORT_CELL_CHUNK_BYTES + 1);
+        const streamed = await exportBoth(
+            'CREATE TABLE t (a, b, c)',
+            [[-1, large, large], [1, large, large]],
+            ['a', 'b', 'c'],
+            false
+        );
+        assert.strictEqual(streamed.excel, `\uFEFF-1,"${large}","${large}"\n1,${large},${large}`);
+        assert.strictEqual(streamed.csv, `-1,${large},${large}\n1,${large},${large}`);
+    });
+
+    it('reads an Excel-format export back as the values exported', async () => {
+        // Values that hold U+200C of their own, where the Excel format writes
+        // one and where it writes none.
+        const kept = ['a\u200Cb', 'x;a\u200C-b', '\u200C;-y', 'x;\u200Cy', `p;-${J}`, `s;${J}-u`, `r;${J}${J}=v`];
+        const values = [...GUARDED.map(([value]) => value), ...UNCHANGED, ...kept];
+        const rows: CellValue[][] = values.map((value, index) => [index + 1, value]);
+        const exported = await exportBoth(CREATE, rows, COLUMNS);
+        const imported = parseImport(exported.excel, 'csv');
+        assert.deepStrictEqual(imported.columns, COLUMNS);
+        // Values without U+200C read back alike from both formats.
+        const withoutJoiner = (data: ImportData) => data.rows.filter((_, index) => !values[index].includes(J));
+        assert.deepStrictEqual(withoutJoiner(imported), withoutJoiner(parseImport(exported.csv, 'csv')));
+        // A field that starts as a formula keeps the apostrophe it was written with.
+        assert.deepStrictEqual(
+            imported.rows.map(row => row['a;-b']),
+            values.map(value => startsAsFormula(value) ? `'${value}` : value)
+        );
+        // The U+200C the Excel format writes is read back as no character, in a
+        // file that starts with the byte order mark only the Excel format writes.
+        assert.deepStrictEqual(parseImport(`\ufeffv\ns;${J}-u`, 'csv').rows, [{ v: 's;-u' }]);
+        assert.deepStrictEqual(parseImport(`v\ns;${J}-u`, 'csv').rows, [{ v: `s;${J}-u` }]);
     });
 });
 
@@ -2538,6 +2756,314 @@ describe('exportTableCommand atomic streaming', () => {
         }
     });
 
+    it('gives an export over a file its owner alone access where the NFSv4 access list of that file was not given, and says so each time', async (t) => {
+        if (process.platform === 'win32') {
+            t.skip('POSIX permission bits are not available on Windows');
+            return;
+        }
+        const said: string[] = [];
+        t.mock.method(console, 'warn', (...words: unknown[]) => { said.push(words.map(String).join(' ')); });
+        const copied = nfs4Lists.copied;
+        const database = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
+        const operations = database.operations!;
+        await operations.executeQuery("CREATE TABLE mode_export (value TEXT); INSERT INTO mode_export VALUES ('new-content')");
+        const scratch = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sqlite-explorer-nfs4-export-'));
+        const destinationPath = path.join(scratch, 'existing.json');
+        try {
+            const modes: Record<string, number> = {};
+            for (const answer of ['none', 'refused', undefined, 'copied'] as const) {
+                await fsPromises.writeFile(destinationPath, 'old-content');
+                await fsPromises.chmod(destinationPath, 0o640);
+                nfs4Lists.copied = () => answer;
+                assert.strictEqual(await exportTableToLocalFileForTests({ databaseOperations: operations } as any, destinationPath, 'mode_export', ['value'], { format: 'json' }), 1);
+                modes[String(answer)] = (await fsPromises.stat(destinationPath)).mode & 0o777;
+            }
+            assert.deepStrictEqual(modes, { none: 0o640, refused: 0o600, undefined: 0o600, copied: 0o640 });
+            assert.strictEqual(said.filter((line) => /NFSv4 access list/.test(line)).length, 2);
+        } finally {
+            nfs4Lists.copied = copied;
+            (operations as WasmDatabaseEngine).shutdown();
+            await fsPromises.rm(scratch, { recursive: true, force: true });
+        }
+    });
+
+    it('gives the group bits of the old mode only to the group they were for', async (t) => {
+        if (process.platform === 'win32') {
+            t.skip('POSIX permission bits are not available on Windows');
+            return;
+        }
+
+        const database = await createDatabaseEngine({
+            content: null,
+            maxSize: 0,
+            readOnlyMode: false
+        });
+        const operations = database.operations!;
+        await operations.executeQuery(
+            "CREATE TABLE group_export (value TEXT); INSERT INTO group_export VALUES ('new-content')"
+        );
+        const scratch = await fsPromises.mkdtemp(path.join(process.cwd(), '.stage-e-export-test-'));
+        const nodeFs = require('node:fs') as any;
+        const originalFchown = nodeFs.fchown;
+        const before = accessEntryTools.use;
+        try {
+            await fsPromises.writeFile(path.join(scratch, 'probe'), '');
+            const madeGid = (await fsPromises.stat(path.join(scratch, 'probe'))).gid;
+            const otherGid = process.getgroups?.().find((gid) => gid !== madeGid);
+            const exportOver = async (
+                given: { refuse: 'both' | 'owner' | 'none'; gid: number; listing?: string[]; made?: string[]; takes?: boolean; unread?: boolean; mode?: number }
+            ): Promise<{ mode: number; gid: number; written: string[][]; reads?: number }> => {
+                const destinationPath = path.join(scratch, 'existing.json');
+                await fsPromises.writeFile(destinationPath, 'old-content');
+                await fsPromises.chown(destinationPath, -1, given.gid);
+                await fsPromises.chmod(destinationPath, given.mode ?? 0o660);
+                const written: string[][] = [];
+                let reads = 0;
+                let made = given.made ?? ['user::rw-', 'group::---', 'other::---'];
+                accessEntryTools.use = given.listing === undefined ? null : {
+                    readsByDescriptor: true,
+                    // The destination by its name, and the new file.
+                    read: (files) => {
+                        reads++;
+                        return given.unread ? undefined : files.map((file) => [...(file.path === destinationPath ? given.listing! : made)]);
+                    },
+                    write: (_fd, entries) => {
+                        written.push([...entries]);
+                        if (given.takes === false) return false;
+                        made = [...entries];
+                        return true;
+                    }
+                };
+                nodeFs.fchown = (fd: number, uid: number, gid: number, callback: (error: Error | null) => void) => {
+                    if (given.refuse === 'both' || (given.refuse === 'owner' && uid !== -1)) {
+                        process.nextTick(callback, Object.assign(new Error('EPERM: operation not permitted, fchown'), { code: 'EPERM' }));
+                        return;
+                    }
+                    originalFchown.call(nodeFs, fd, uid, gid, callback);
+                };
+                const rowCount = await exportTableToLocalFileForTests(
+                    { databaseOperations: operations } as any,
+                    destinationPath,
+                    'group_export',
+                    ['value'],
+                    { format: 'json' }
+                );
+                assert.strictEqual(rowCount, 1);
+                const after = await fsPromises.stat(destinationPath);
+                return { mode: after.mode & 0o777, gid: after.gid, written, ...(given.listing === undefined ? {} : { reads }) };
+            };
+
+            // The destination's group as a new file there gets it: the old mode, whatever is refused.
+            assert.deepStrictEqual(await exportOver({ refuse: 'both', gid: madeGid }), { mode: 0o660, gid: madeGid, written: [] });
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid }), { mode: 0o660, gid: madeGid, written: [] });
+            // Entries beyond the mode: the new file gets them, those that refuse among them, and the old mode.
+            const ids = process.getuid!() + 7;
+            const shared = (group: string) => ['user::rw-', `user:${ids}:rw-`, `group::${group}`, 'mask::rw-', 'other::---'];
+            for (const group of ['---', 'r--', 'rw-']) {
+                assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: shared(group) }), { mode: 0o660, gid: madeGid, written: [shared(group)], reads: 2 }, group);
+            }
+            const refusing = ['user::rw-', 'group::rw-', `group:${ids}:---`, 'mask::rw-', 'other::r--'];
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: refusing }), { mode: 0o660, gid: madeGid, written: [refusing], reads: 2 });
+            // Nothing beyond either mode: one look, nothing set.
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: ['user::rw-', 'group::rw-', 'other::---'] }), { mode: 0o660, gid: madeGid, written: [], reads: 1 });
+            // What the folder hands the new file is replaced by the old file's entries, or kept where it is the same.
+            const handed = ['user::rw-', `user:${ids}:rwx`, 'group::r-x', 'mask::rw-', 'other::---'];
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: shared('---'), made: handed }), { mode: 0o660, gid: madeGid, written: [shared('---')], reads: 2 });
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: handed, made: handed }), { mode: 0o660, gid: madeGid, written: [], reads: 1 });
+            // Entries that cannot be read, or that the program does not take.
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: shared('---'), unread: true }), { mode: 0o660, gid: madeGid, written: [], reads: 1 });
+            // Not taken: the group bits are what the old group's own entry gives, not the mask a mode alone would give it.
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: shared('---'), takes: false }), { mode: 0o600, gid: madeGid, written: [shared('---')], reads: 1 });
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, listing: shared('r--'), takes: false }), { mode: 0o640, gid: madeGid, written: [shared('r--')], reads: 1 });
+            // Entries for ids that refuse other accounts, not taken: those get no more than the entries gave, and the log says so.
+            // Nothing here says whether the account is in the file's group, so the group gets no more either.
+            const said: string[] = [];
+            t.mock.method(console, 'warn', (...words: unknown[]) => { said.push(words.map(String).join(' ')); });
+            const refusingIds = ['user::rw-', `user:${ids}:---`, 'group::rw-', 'mask::rw-', 'other::r--'];
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, mode: 0o664, listing: refusingIds, takes: false }), { mode: 0o600, gid: madeGid, written: [refusingIds], reads: 1 });
+            assert.deepStrictEqual(said.filter((words) => /mode 664 -> 600/.test(words)).length, 1, String(said));
+            const givingIds = ['user::rw-', `user:${ids}:rw-`, 'group::rw-', 'mask::rw-', 'other::r--'];
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: madeGid, mode: 0o664, listing: givingIds, takes: false }), { mode: 0o664, gid: madeGid, written: [givingIds], reads: 1 });
+            assert.deepStrictEqual(said.filter((words) => /mode 664/.test(words)).length, 1, String(said));
+            t.mock.restoreAll();
+            if (otherGid === undefined) {
+                t.diagnostic('this account is in one group only: a destination of another group is not tried');
+                return;
+            }
+            // Another group: kept where it can be given, and otherwise its bits are cut to the other bits.
+            assert.deepStrictEqual(await exportOver({ refuse: 'none', gid: otherGid }), { mode: 0o660, gid: otherGid, written: [] });
+            assert.deepStrictEqual(await exportOver({ refuse: 'owner', gid: otherGid }), { mode: 0o660, gid: otherGid, written: [] });
+            assert.deepStrictEqual(await exportOver({ refuse: 'both', gid: otherGid }), { mode: 0o600, gid: madeGid, written: [] });
+            // Neither kept, with entries that can be set: the old group gets an entry of its own, and the group bits are their mask.
+            const own = `group:${otherGid}:`;
+            assert.deepStrictEqual(
+                await exportOver({ refuse: 'both', gid: otherGid, listing: ['user::rw-', 'group::rw-', 'other::---'] }),
+                { mode: 0o660, gid: madeGid, written: [['user::rw-', 'group::---', `${own}rw-`, 'mask::rw-', 'other::---']], reads: 2 }
+            );
+            assert.deepStrictEqual(
+                await exportOver({ refuse: 'both', gid: otherGid, listing: ['user::rw-', 'group::---', 'other::r--'] }),
+                { mode: 0o640, gid: madeGid, written: [['user::rw-', 'group::---', `${own}---`, 'mask::r--', 'other::r--']], reads: 2 }
+            );
+            assert.deepStrictEqual(
+                await exportOver({ refuse: 'both', gid: otherGid, listing: ['user::rw-', 'group::rw-', 'other::---'], takes: false }),
+                { mode: 0o600, gid: madeGid, written: [['user::rw-', 'group::---', `${own}rw-`, 'mask::rw-', 'other::---']], reads: 1 }
+            );
+        } finally {
+            nodeFs.fchown = originalFchown;
+            accessEntryTools.use = before;
+            (operations as WasmDatabaseEngine).shutdown();
+            await fsPromises.rm(scratch, { recursive: true, force: true });
+        }
+    });
+
+    it('goes on as a save does where its file keeps the old mode and its owner and group cannot be kept', async (t) => {
+        if (process.platform === 'win32') {
+            t.skip('POSIX permission bits are not available on Windows');
+            return;
+        }
+        const database = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
+        const operations = database.operations!;
+        await operations.executeQuery("CREATE TABLE kept_mode_export (value TEXT); INSERT INTO kept_mode_export VALUES ('new-content')");
+        const scratch = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sqlite-explorer-kept-mode-'));
+        const nodeFs = require('node:fs') as any;
+        const originals = { fchown: nodeFs.fchown, fchmod: nodeFs.fchmod, fstat: nodeFs.fstat };
+        const before = accessEntryTools.use;
+        try {
+            const destinationPath = path.join(scratch, 'existing.json');
+            const exportOver = async (reported: { mode: number; gid: 'old' | 'other' }): Promise<string> => {
+                await fsPromises.writeFile(destinationPath, 'old-content');
+                await fsPromises.chmod(destinationPath, 0o660);
+                const oldGid = (await fsPromises.stat(destinationPath)).gid;
+                accessEntryTools.use = null;
+                // As a filesystem that keeps no modes and is not this account's: owner, group and mode are refused, and every file reports the same.
+                const refused = (call: string) => Object.assign(new Error(`EPERM: operation not permitted, ${call}`), { code: 'EPERM' });
+                nodeFs.fchown = (_fd: number, _uid: number, _gid: number, callback: (error: Error | null) => void) => process.nextTick(callback, refused('fchown'));
+                nodeFs.fchmod = (_fd: number, _mode: number, callback: (error: Error | null) => void) => process.nextTick(callback, refused('fchmod'));
+                nodeFs.fstat = (fd: number, ...rest: unknown[]) => {
+                    const callback = rest.pop() as (error: Error | null, stats?: unknown) => void;
+                    originals.fstat.call(nodeFs, fd, (error: Error | null, stats: any) => {
+                        if (error) return callback(error);
+                        callback(null, Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, { mode: 0o100000 | reported.mode, gid: reported.gid === 'old' ? oldGid : oldGid + 1 }));
+                    });
+                };
+                try {
+                    await exportTableToLocalFileForTests({ databaseOperations: operations } as any, destinationPath, 'kept_mode_export', ['value'], { format: 'json' });
+                    return 'exported';
+                } catch (error) {
+                    return String((error as Error).message);
+                } finally {
+                    Object.assign(nodeFs, originals);
+                }
+            };
+            // Another group with the old mode goes on, as the old group with the mode asked does; another mode does not.
+            assert.strictEqual(await exportOver({ mode: 0o660, gid: 'other' }), 'exported');
+            assert.strictEqual(await exportOver({ mode: 0o660, gid: 'old' }), 'exported');
+            assert.match(await exportOver({ mode: 0o640, gid: 'other' }), /fchmod/);
+            assert.match(await exportOver({ mode: 0o600, gid: 'old' }), /fchmod/);
+        } finally {
+            Object.assign(nodeFs, originals);
+            accessEntryTools.use = before;
+            (operations as WasmDatabaseEngine).shutdown();
+            await fsPromises.rm(scratch, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps the old group and owner of a destination this account cannot read where it cannot keep its owner and group (Linux kernel)', async (t) => {
+        const programs = ['/usr/bin/setpriv', '/usr/bin/getfacl', '/usr/bin/setfacl'];
+        if (process.platform !== 'linux' || process.getuid!() !== 0 || !programs.every((program) => fsSync.existsSync(program))) {
+            t.skip('Linux, as root, with setpriv, getfacl and setfacl: the kernel is asked as other accounts');
+            return;
+        }
+        const database = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
+        const operations = database.operations!;
+        await operations.executeQuery("CREATE TABLE unread_export (value TEXT); INSERT INTO unread_export VALUES ('new-content')");
+        const scratch = await fsPromises.mkdtemp('/tmp/sqlite-explorer-export-kernel-');
+        await fsPromises.chmod(scratch, 0o755);
+        const nodeFs = require('node:fs') as any;
+        const originalFchown = nodeFs.fchown;
+        const originalOpenSync = nodeFs.openSync;
+        const before = accessEntryTools.use;
+        // Ids no account here has: the old owner, his group, a member of it, and an account in neither.
+        const [owner, group, member, outsider] = [52100, 53100, 52102, 52107];
+        const can = (file: string, uid: number, gid: number): string => {
+            const opens = (redirect: string): boolean => childProcess.spawnSync('/usr/bin/setpriv', [
+                `--reuid=${uid}`, `--regid=${gid}`, '--clear-groups', '--', '/bin/sh', '-c', `exec 3${redirect}"$1"`, 'sh', file
+            ]).status === 0;
+            return `${opens('<') ? 'r' : '-'}${opens('>>') ? 'w' : '-'}`;
+        };
+        const asked = (file: string) => ({ owner: can(file, owner, group), member: can(file, member, group), outsider: can(file, outsider, 53107) });
+        try {
+            const destinationPath = path.join(scratch, 'existing.json');
+            for (const mode of [0o602, 0o620]) {
+                await fsPromises.writeFile(destinationPath, 'old-content');
+                await fsPromises.chown(destinationPath, owner, group);
+                await fsPromises.chmod(destinationPath, mode);
+                const old = asked(destinationPath);
+                // As for an account that is neither its owner nor in its group: no owner or group, and no reading of the destination.
+                nodeFs.fchown = (_fd: number, _uid: number, _gid: number, callback: (error: Error | null) => void) => {
+                    process.nextTick(callback, Object.assign(new Error('EPERM: operation not permitted, fchown'), { code: 'EPERM' }));
+                };
+                nodeFs.openSync = (file: unknown, flags: unknown, ...rest: unknown[]) => {
+                    const readsIt = typeof flags === 'number' && (flags & nodeFs.constants.O_NOFOLLOW) !== 0 && (flags & 0o10000000) === 0;
+                    if (String(file) === destinationPath && readsIt) throw Object.assign(new Error(`EACCES: permission denied, open '${destinationPath}'`), { code: 'EACCES' });
+                    return originalOpenSync.call(nodeFs, file, flags, ...rest);
+                };
+                accessEntryTools.use = undefined;
+                try {
+                    await exportTableToLocalFileForTests({ databaseOperations: operations } as any, destinationPath, 'unread_export', ['value'], { format: 'json' });
+                } finally {
+                    nodeFs.fchown = originalFchown;
+                    nodeFs.openSync = originalOpenSync;
+                    accessEntryTools.use = null;
+                }
+                assert.deepStrictEqual(JSON.parse(await fsPromises.readFile(destinationPath, 'utf8')), [{ value: 'new-content' }]);
+                assert.deepStrictEqual(asked(destinationPath), old, mode.toString(8));
+            }
+        } finally {
+            nodeFs.fchown = originalFchown;
+            nodeFs.openSync = originalOpenSync;
+            accessEntryTools.use = before;
+            (operations as WasmDatabaseEngine).shutdown();
+            await fsPromises.rm(scratch, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps the destination\'s stored entries on macOS, and fails as before, leaving nothing, where its entries refuse the replacement', async (t) => {
+        if (process.platform !== 'darwin' || !fsSync.existsSync('/usr/bin/ruby')) {
+            t.skip('macOS with the system Ruby');
+            return;
+        }
+        const database = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
+        const operations = database.operations!;
+        await operations.executeQuery("CREATE TABLE listed_export (value TEXT); INSERT INTO listed_export VALUES ('new-content')");
+        const scratch = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'listed-export-test-'));
+        const before = accessEntryTools.use;
+        const shown = (file: string): string[] => childProcess.execFileSync('/bin/ls', ['-le', file], { encoding: 'utf8' })
+            .split('\n').flatMap((line) => /^ \d+: (.+)$/.exec(line)?.[1] ?? []);
+        try {
+            accessEntryTools.use = undefined;
+            const destinationPath = path.join(scratch, 'existing.json');
+            const exportOver = async (entry: string) => {
+                await fsPromises.rm(destinationPath, { force: true }).catch(() => undefined);
+                await fsPromises.writeFile(destinationPath, 'old-content');
+                childProcess.execFileSync('/bin/chmod', ['+a', entry, destinationPath]);
+                return exportTableToLocalFileForTests({ databaseOperations: operations } as any, destinationPath, 'listed_export', ['value'], { format: 'json' });
+            };
+            assert.strictEqual(await exportOver('user:nobody allow read,write'), 1);
+            assert.deepStrictEqual(shown(destinationPath), ['user:nobody allow read,write']);
+            childProcess.execFileSync('/bin/chmod', ['-N', destinationPath]);
+            // The replacement is refused, as it was without the entries; the export's own file is removed.
+            await assert.rejects(exportOver('everyone deny delete'), (error: NodeJS.ErrnoException) => error.code === 'EACCES' && /rename/.test(error.message));
+            assert.deepStrictEqual(await fsPromises.readdir(scratch), ['existing.json']);
+            assert.strictEqual(await fsPromises.readFile(destinationPath, 'utf8'), 'old-content');
+        } finally {
+            accessEntryTools.use = before;
+            childProcess.execFileSync('/bin/chmod', ['-R', '-N', scratch]);
+            (operations as WasmDatabaseEngine).shutdown();
+            await fsPromises.rm(scratch, { recursive: true, force: true });
+        }
+    });
+
     it('uses the process umask for a new destination', async (t) => {
         if (process.platform === 'win32') {
             t.skip('POSIX permission bits are not available on Windows');
@@ -3184,6 +3710,49 @@ describe('exportTableCommand compatibility and failures', () => {
         } finally {
             mockVscode.window.showSaveDialog = originalShowSaveDialog;
             DocumentRegistry.delete('cancel-export');
+        }
+    });
+
+    it('proposes a single file name beside the database whatever the table is called', async () => {
+        const documentUri = mockVscode.Uri.file('/workspace/folder/proposed-name.db');
+        const originalShowSaveDialog = mockVscode.window.showSaveDialog;
+        const proposed: string[] = [];
+        mockVscode.window.showSaveDialog = async (options: any): Promise<any> => {
+            proposed.push(options.defaultUri.path);
+            return undefined;
+        };
+        DocumentRegistry.set('proposed-name', {
+            uri: documentUri,
+            databaseOperations: {}
+        } as any);
+
+        const cases: Array<[table: string, format: string, leaf: string]> = [
+            ['items', 'csv', 'items.csv'],
+            ['../../some/dir/name', 'csv', '.._.._some_dir_name.csv'],
+            ['a\\b', 'json', 'a_b.json'],
+            ['..', 'sql', '...sql'],
+            ['.', 'csv', '..csv'],
+            ['line\nbreak\u0000nul\u007f', 'csv', 'line_break_nul_.csv']
+        ];
+        try {
+            for (const [table, format, leaf] of cases) {
+                const result = await exportTableCommand(
+                    {} as any,
+                    undefined,
+                    { table, uri: documentUri.toString() },
+                    ['value'],
+                    undefined,
+                    undefined,
+                    { format }
+                );
+                assert.deepStrictEqual(result, { success: false, cancelled: true });
+                // The mock joinPath does not normalise, so the whole path is
+                // compared: the only `..` is the one that names the folder.
+                assert.strictEqual(proposed.pop(), `${documentUri.fsPath}/../${leaf}`, table);
+            }
+        } finally {
+            mockVscode.window.showSaveDialog = originalShowSaveDialog;
+            DocumentRegistry.delete('proposed-name');
         }
     });
 

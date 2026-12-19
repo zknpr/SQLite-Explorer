@@ -6,12 +6,15 @@ import {
     buildRecordIdentityPredicate,
     classifyTableIdentity,
     isPrimaryKeyRecordId,
-    primaryKeyColumnsFromTableInfo
+    primaryKeyColumnsFromTableInfo,
+    MAIN_TABLE_KIND_SQL,
+    shadowTableReason
 } from './core/row-identity';
 import {
     isViewDefinitionConflictError,
     isViewDefinitionSnapshotCurrent,
-    isViewTriggerSnapshotCurrent
+    isViewTriggerSnapshotCurrent,
+    showLineCommentCarriageReturns
 } from './core/view-utils';
 import { GlobalOutputChannel } from './main';
 import { getMaxInlineCellBytes } from './config';
@@ -123,6 +126,13 @@ export class SQLiteFileSystemProvider implements vsc.FileSystemProvider {
         return { kind: 'primaryKey', columns };
     }
 
+    /** Why a cell of `table` is not written here: its virtual table keeps its rows (row-identity.ts). */
+    private async shadowTableReason(document: DatabaseDocument, table: string): Promise<string | undefined> {
+        const operations = document.databaseOperations;
+        const kind = (await operations.executeQuery(MAIN_TABLE_KIND_SQL, [table]))[0]?.rows[0]?.[0];
+        return shadowTableReason(operations, table, kind);
+    }
+
     watch(uri: vsc.Uri, options: { recursive: boolean; excludes: string[] }): vsc.Disposable {
         return new vsc.Disposable(() => { });
     }
@@ -192,6 +202,7 @@ export class SQLiteFileSystemProvider implements vsc.FileSystemProvider {
             mtime: now,
             size,
             permissions: rowId === '__create__.sql' || document.isReadOnlyMode
+                || await this.shadowTableReason(document, table)
                 ? vsc.FilePermission.Readonly
                 : undefined
         };
@@ -221,7 +232,11 @@ export class SQLiteFileSystemProvider implements vsc.FileSystemProvider {
                 const result = await document.databaseOperations.executeQuery(sql, [table]);
                 const createSql = result?.[0]?.rows?.[0]?.[0];
                 if (typeof createSql === 'string') {
-                    return new TextEncoder().encode(createSql);
+                    // Shown as SQLite reads it: up to its first NUL, with line
+                    // comments shown as the view editor shows them, and
+                    // otherwise as stored, whitespace included.
+                    const readSql = createSql.split('\0')[0];
+                    return new TextEncoder().encode(showLineCommentCarriageReturns(readSql));
                 }
                 return new Uint8Array(0);
             }
@@ -463,6 +478,11 @@ export class SQLiteFileSystemProvider implements vsc.FileSystemProvider {
             metadata.size = new TextEncoder().encode(result.after.selectSql).byteLength;
             return;
         }
+
+        // stat() gives a shadow table's cells as read-only, so their tabs open
+        // read-only; this holds for a tab opened before the table became one.
+        const shadowReason = await this.shadowTableReason(document, table);
+        if (shadowReason) throw vsc.FileSystemError.NoPermissions(shadowReason);
 
         try {
             const targetRowId = this.getCellDocumentTarget(document, uri, table, rowId, column);

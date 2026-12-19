@@ -73,6 +73,17 @@ test('the SQL Query button opens a working, bounded browser editor on both sampl
       assert.equal(await editor.locator('tbody tr').count(), 50, 'render only one result page');
       await editor.getByRole('button', { name: 'Next results page' }).click();
       await editor.getByRole('cell', { name: '51', exact: true }).waitFor();
+
+      // A query that never ends stops when Cancel is clicked, well before its deadline.
+      await input.fill('WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n');
+      await run.click();
+      const cancelledAt = Date.now();
+      await editor.getByRole('button', { name: 'Cancel query', exact: true }).click({ timeout: 5_000 });
+      await editor.getByText('Query cancelled.', { exact: true }).waitFor({ timeout: 5_000 });
+      assert.ok(Date.now() - cancelledAt < 5_000, 'the query ran on after Cancel');
+      assert.equal(await editor.getByRole('alert').count(), 0, 'a cancelled query is not an error');
+      await execute(sql);
+      await editor.getByRole('cell', { name: value, exact: true }).waitFor();
       await page.keyboard.press('Escape');
       await editor.waitFor({ state: 'hidden' });
 

@@ -9,7 +9,7 @@ import { loadTableData, loadTableColumns, reloadAfterOwnMutation } from './grid.
 import { refreshSchema } from './sidebar.js';
 import { formatCellValueAsText, getErrorMessage, parseGridInputValue } from './utils.js';
 import { noteRowCountChanged, noteCellValuesChanged } from './count-cache.js';
-import { getSelectedRowActionEligibility } from './data-utils.js';
+import { getSelectedRowActionEligibility, getSelectedTableReadOnlyReason } from './data-utils.js';
 import { assertUsableSqlIdentifier } from '../../../src/core/sql-utils.ts';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 
@@ -103,6 +103,11 @@ export function initCrud() {
 
 export function openAddRowModal() {
     if (!state.selectedTable || state.selectedTableType !== 'table') return;
+    const tableReason = getSelectedTableReadOnlyReason();
+    if (tableReason) {
+        updateStatus(tableReason);
+        return;
+    }
 
     addRowSession = snapshotAddRowSession();
 
@@ -325,9 +330,10 @@ async function submitAddRowOnce() {
 // ================================================================
 
 export function openDeleteModal() {
-    if (state.isReadOnly) {
+    const tableReason = state.isReadOnly ? 'Document is read-only' : getSelectedTableReadOnlyReason();
+    if (tableReason) {
         deleteSession = null;
-        updateStatus('Document is read-only');
+        updateStatus(tableReason);
         return;
     }
     if (state.selectedColumns.size > 0) {
@@ -383,8 +389,9 @@ export async function submitDelete() {
 }
 
 async function submitDeleteOnce() {
-    if (state.isReadOnly) {
-        updateStatus('Document is read-only');
+    const tableReason = state.isReadOnly ? 'Document is read-only' : getSelectedTableReadOnlyReason();
+    if (tableReason) {
+        updateStatus(tableReason);
         return;
     }
     // The confirmation modal can already be open when a replacement load
@@ -792,6 +799,11 @@ async function submitCreateTableOnce() {
 
 export function openAddColumnModal() {
     if (!state.selectedTable || state.selectedTableType !== 'table') return;
+    const tableReason = getSelectedTableReadOnlyReason();
+    if (tableReason) {
+        updateStatus(tableReason);
+        return;
+    }
 
     addColumnSession = {
         table: state.selectedTable,

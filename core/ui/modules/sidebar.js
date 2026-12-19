@@ -18,7 +18,8 @@ import {
     getRowDataOffset,
     getRowId,
     clearExactIntegerText,
-    clearOversizedCellMetadata
+    clearOversizedCellMetadata,
+    getTableMutationBlockReason
 } from './data-utils.js';
 import { updateSelectionStates } from './grid-selection.js';
 import { openCreateTableModal } from './crud.js';
@@ -185,9 +186,12 @@ export function initSidebar() {
 }
 
 export function syncSelectedTableIdentity() {
-    state.selectedTableIdentity = state.selectedTableType === 'table'
-        ? state.schemaCache.tables.find(table => table.name === state.selectedTable)?.identity ?? null
-        : null;
+    const table = state.selectedTableType === 'table'
+        ? state.schemaCache.tables.find(item => item.name === state.selectedTable)
+        : undefined;
+    state.selectedTableIdentity = table?.identity ?? null;
+    const tableNameLabel = globalThis.document?.getElementById?.('tableNameLabel');
+    if (tableNameLabel) tableNameLabel.title = table?.readOnlyReason ?? '';
 }
 
 export async function refreshSchema() {
@@ -201,7 +205,8 @@ export async function refreshSchema() {
 
         state.schemaCache.tables = (schema.tables || []).map(t => ({
             name: t.identifier,
-            ...(t.identity ? { identity: t.identity } : {})
+            ...(t.identity ? { identity: t.identity } : {}),
+            ...(typeof t.readOnlyReason === 'string' ? { readOnlyReason: t.readOnlyReason } : {})
         }));
         state.schemaCache.views = (schema.views || []).map(v => ({ name: v.identifier }));
         state.schemaCache.indexes = (schema.indexes || []).map(i => ({ name: i.identifier, table: i.parentTable }));
@@ -255,7 +260,7 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
         // Data attributes for delegation
         li.dataset.name = item.name;
         if (type) li.dataset.type = type;
-        li.title = item.name;
+        li.title = item.readOnlyReason ? `${item.name}: ${item.readOnlyReason}` : item.name;
 
         const selectButton = document.createElement('button');
         selectButton.type = 'button';
@@ -374,8 +379,7 @@ export function renderSidebar() {
 }
 
 function getBatchMutationBlockReason() {
-    if (state.isReadOnly) return 'Document is read-only';
-    if (state.selectedTableType !== 'table') return 'Views are read-only';
+    return getTableMutationBlockReason();
 }
 
 export function updateBatchSidebar() {
@@ -887,7 +891,10 @@ export async function reloadFromDisk() {
             state.selectedTableType = null;
             state.selectedTableIdentity = null;
             const tableNameLabel = document.getElementById('tableNameLabel');
-            if (tableNameLabel) tableNameLabel.textContent = 'No table selected';
+            if (tableNameLabel) {
+                tableNameLabel.textContent = 'No table selected';
+                tableNameLabel.title = '';
+            }
             showEmptyState();
             updateToolbarButtons();
             persistState();

@@ -146,6 +146,7 @@
             <div class="footer-panel">
                 <div class="footer-left">
                     <span id="statusText" role="status" aria-live="polite" aria-atomic="true">Ready</span>
+                    <button type="button" id="btnCancelExport" class="footer-action" hidden>Cancel export</button>
                 </div>
                 <div class="footer-right">
                     <div class="page-selector">
@@ -201,8 +202,11 @@
                 </div>
                 <div class="form-field">
                     <label for="viewSelectSql">SELECT Definition</label>
-                    <textarea id="viewSelectSql" class="view-sql-editor" spellcheck="false"
-                        aria-describedby="multilineEditorKeyboardHint"></textarea>
+                    <div class="view-sql-field">
+                        <div id="viewSelectSqlBackdrop" class="view-sql-backdrop" aria-hidden="true"></div>
+                        <textarea id="viewSelectSql" class="view-sql-editor" spellcheck="false"
+                            aria-describedby="multilineEditorKeyboardHint"></textarea>
+                    </div>
                 </div>
                 <div class="view-trigger-options" id="viewTriggerOptions" hidden>
                     <label class="view-trigger-label">
@@ -356,6 +360,7 @@
                 </div>
             </div>
             <div class="modal-footer">
+                <button type="button" class="btn-secondary" id="btnCopyForSpreadsheet">Copy for Spreadsheet</button>
                 <button type="button" class="btn-secondary modal-cancel" data-modal="exportModal">Cancel</button>
                 <button type="button" class="btn-primary" id="btnSubmitExport">Export</button>
             </div>

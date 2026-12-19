@@ -77,3 +77,6 @@ Module._load = function (request, parent, isMain) {
     }
     return originalLoad(request, parent, isMain);
 };
+
+// Where a save takes SQLite's lock (helpers/lock-runtime.ts).
+require('./helpers/lock-runtime');

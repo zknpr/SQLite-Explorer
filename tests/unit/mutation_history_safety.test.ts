@@ -125,7 +125,7 @@ describe('mutation history side-effect safety', () => {
 
         await assert.rejects(
             engine.deleteRows('cascade_parent', [1]),
-            /foreign-key.*DELETE.*undo history|DELETE.*foreign-key.*undo history/i
+            /has dependent rows that a foreign-key action would delete or change/
         );
         assert.deepStrictEqual(
             (await engine.executeQuery(
@@ -165,7 +165,7 @@ describe('mutation history side-effect safety', () => {
 
         await assert.rejects(
             engine.updateCell('set_null_parent', 1, 'id', 2),
-            /foreign-key.*UPDATE.*undo history|UPDATE.*foreign-key.*undo history/i
+            /has dependent rows that a foreign-key action would change/
         );
         assert.deepStrictEqual(
             (await engine.executeQuery(
@@ -188,7 +188,7 @@ describe('mutation history side-effect safety', () => {
 
         await assert.rejects(
             engine.updateCell('set_default_parent', 1, 'id', 2),
-            /foreign-key.*UPDATE.*undo history|UPDATE.*foreign-key.*undo history/i
+            /has dependent rows that a foreign-key action would change/
         );
         assert.deepStrictEqual(
             (await engine.executeQuery(

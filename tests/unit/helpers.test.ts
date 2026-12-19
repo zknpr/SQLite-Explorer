@@ -206,6 +206,33 @@ describe('uiKindToString', () => {
   });
 });
 
+describe('maskCredentials', () => {
+  const { maskCredentials } = require('../../src/helpers');
+
+  it('leaves the credentials of a URI or a request out of error text', () => {
+    assert.strictEqual(
+      maskCredentials('GET https://user:pass@host.example/a/b.db?sig=abc&x=1 failed'),
+      'GET https://***@host.example/a/b.db?*** failed'
+    );
+    assert.strictEqual(maskCredentials('Authorization: Bearer abcdef0123456789'), 'Authorization: Bearer ***');
+    assert.strictEqual(maskCredentials('refused (api_key=s3cr3t, password=hunter2)'), 'refused (api_key=***, password=***)');
+    assert.strictEqual(maskCredentials('jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln end'), 'jwt *** end');
+    assert.strictEqual(maskCredentials('with ghp_abcdefghijklmnopqrstuvwxyz0123 here'), 'with *** here');
+  });
+
+  it('keeps ordinary error text as it is', () => {
+    for (const text of [
+      "EACCES: permission denied, open '/Users/someone/data/test.db'",
+      'Unable to write file \'vscode-vfs://github/user/repo/test.db\' (NoPermissions (FileSystemError): token validation failed)',
+      'ENOSPC: no space left on device, write 1048576 bytes at 4096',
+      'The basic file 2024-11-05.db could not be read: database disk image is malformed',
+      'A complete copy was kept as /Users/someone/Library/workspace-save-copies/3f2a9c0e.1733900000000.0b7d.tmp'
+    ]) {
+      assert.strictEqual(maskCredentials(text), text);
+    }
+  });
+});
+
 describe('maskSensitiveData', () => {
   const { maskSensitiveData } = require('../../src/helpers');
 

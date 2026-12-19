@@ -21,6 +21,8 @@ import {
   buildCreateViewTriggerSql,
   buildCreateViewSql,
   extractViewColumnListSql,
+  viewColumnListToKeep,
+  VIEW_COLUMN_NAMES_SQL,
   extractViewSelectSql,
   escapeMainViewIdentifier,
   explainIncludesTriggerProgram,
@@ -47,8 +49,11 @@ import {
 } from '../../../src/core/sql-utils.ts';
 import {
   encodeCsvExportCell,
+  encodeCsvFirstRecord,
   encodeJsonExportCell,
-  encodeSqlExportCell
+  encodeSqlExportCell,
+  quotedCsvField,
+  quotesExcelTextField
 } from '../../../src/core/export-encoding.ts';
 import { executeSchemaPreservingColumnDrop } from '../../../src/core/column-drop.ts';
 import {
@@ -60,6 +65,7 @@ import {
   SQL_MAX_COLUMNS
 } from '../../../src/core/sql-workspace.ts';
 import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
+import { startKeepingByteOrderMarks } from '../../../src/core/sqljs-text-decoder.ts';
 import {
   applyMergePatch,
   planJsonPatchHistoryReplay,
@@ -72,7 +78,9 @@ import {
   buildStoredCellPredicate,
   buildStoredCellWrite,
   parseStoredCellState,
+  storedCellHoldsWrite,
   storedCellStatesEqual,
+  storedIntegerOfRecordedReal,
   CellHistoryConflictError,
   LegacyCellHistoryError
 } from '../../../src/core/cell-history.ts';
@@ -92,6 +100,8 @@ import {
   parseDeleteSnapshotSizeRow
 } from '../../../src/core/delete-history.ts';
 import {
+  assertDeleteChangedOnlyItsRows,
+  assertUpdateChangedOnlyItsRows,
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
   assertNoUntrackedMutationPrograms,
@@ -100,6 +110,7 @@ import {
   buildRecordIdentityPredicateChunks,
   buildRecordIdentityPredicate,
   buildTableIdentityMap,
+  shadowTablesOf,
   buildUpdateTriggerProbeSql,
   classifyTableIdentity,
   decodePrimaryKeyRecordId,
@@ -107,6 +118,7 @@ import {
   isPrimaryKeyRecordId,
   MAIN_TABLE_ROOT_PAGE_SQL,
   parseMainTableRootPage,
+  parseTotalChanges,
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
   TABLE_IDENTITY_METADATA_SQL,
@@ -183,7 +195,10 @@ import {
 } from '../../../src/core/paged-open.ts';
 import {
   MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
-  MAX_WEBVIEW_BINARY_VALUE_BYTES
+  MAX_WEBVIEW_BINARY_VALUE_BYTES,
+  WEBVIEW_TRANSPORT_SURFACES,
+  WebviewPayloadLimitError,
+  toWebviewPayloadLimitErrorData
 } from '../../../src/core/webview-transport.ts';
 import {
   buildCappedCountProbeSql,
@@ -197,6 +212,7 @@ import {
   shouldAnswerCountWithUpperBound
 } from '../../../src/core/paged-count.ts';
 import { createChunkedReadCache } from '../../../src/core/chunked-read-cache.ts';
+import { RPC_TIMEOUT_MS } from '../../../core/ui/modules/rpc-constants.js';
 
 // ============================================================================
 // Configuration
@@ -205,8 +221,29 @@ import { createChunkedReadCache } from '../../../src/core/chunked-read-cache.ts'
 const SQL_JS_GLUE_URL = './sql-wasm.js';
 const SQL_JS_WASM_URL = './sql-wasm.wasm';
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
+// An edit's own statements (cell edits, row inserts and deletes) run under the
+// fixed limit the extension gives a write statement, not queryTimeout.
+const EDIT_STATEMENT_TIMEOUT_MS = DEFAULT_QUERY_TIMEOUT_MS;
+// One deadline for all the statements of a row delete, below the viewer's
+// 60 s wait for the call: a delete that runs out of time is rolled back
+// before the viewer stops waiting for it, never committed after.
+const DELETE_CALL_TIMEOUT_MS = 50_000;
+
+/** The time left of a call's deadline for its next statement, at most one statement's limit. */
+function deadlineLeft(deadline) {
+  const left = Math.min(EDIT_STATEMENT_TIMEOUT_MS, deadline - Date.now());
+  if (left <= 0) throw new Error(`Query execution timed out after ${DELETE_CALL_TIMEOUT_MS}ms`);
+  return left;
+}
+// A grid page or count stops once the viewer has stopped waiting for it
+// (RPC_TIMEOUT_MS): no answer the viewer still waits for changes, and the
+// calls queued behind it can run.
+const PAGE_READ_TIMEOUT_MS = RPC_TIMEOUT_MS;
 const MAX_WORKER_ERROR_MESSAGE_LENGTH = 8192;
 const PROGRESS_HANDLER_INTERVAL = 1000;
+// How often a running export asks whether the viewer has stopped it
+// (exportStopSignal).
+const EXPORT_STOP_CHECK_INTERVAL_MS = 100;
 const WEB_DEMO_EXPORT_MAX_BYTES = 16 * 1024 * 1024;
 const WEB_DEMO_EXPORT_CHUNK_CHARS = 64 * 1024;
 const WEB_DEMO_EXPORT_LIMIT_DESCRIPTION = '16 MiB (16,777,216 bytes)';
@@ -385,24 +422,60 @@ function compileSingleStatement(sql) {
   statement.free();
 }
 
-function executeWithProgressHandler(operation, cancellationFlag) {
-  if (cancellationFlag !== undefined) {
-    const hasSharedBuffer = typeof SharedArrayBuffer === 'function' &&
-      cancellationFlag instanceof Int32Array &&
-      cancellationFlag.length > 0 &&
-      cancellationFlag.buffer instanceof SharedArrayBuffer;
-    if (!hasSharedBuffer) throw new Error('Invalid query cancellation flag');
+/** The stop of each request's stop URLs, shared by the statements it runs. */
+const requestStops = new WeakMap();
+
+/**
+ * How a request's cancellation flag says the page cancelled it: a
+ * SharedArrayBuffer flag where the page is cross-origin isolated, otherwise
+ * a pair of blob: URLs of this origin, `{ stopToken, liveToken }`, read as an
+ * export reads its own (exportStopSignal). Anything else is refused.
+ *
+ * @returns {(now?: boolean) => boolean}
+ */
+function requestCancellation(cancellationFlag) {
+  if (
+    typeof SharedArrayBuffer === 'function' &&
+    cancellationFlag instanceof Int32Array &&
+    cancellationFlag.length > 0 &&
+    cancellationFlag.buffer instanceof SharedArrayBuffer
+  ) {
+    return () => Atomics.load(cancellationFlag, 0) !== 0;
   }
-  const isCancelled = () => cancellationFlag !== undefined &&
-    Atomics.load(cancellationFlag, 0) !== 0;
+  const pair = cancellationFlag !== null && typeof cancellationFlag === 'object' &&
+    !ArrayBuffer.isView(cancellationFlag) && !Array.isArray(cancellationFlag)
+    ? cancellationFlag
+    : undefined;
+  if (
+    pair === undefined ||
+    Object.keys(pair).sort().join() !== 'liveToken,stopToken' ||
+    ownBlobUrl(pair.stopToken) === undefined ||
+    ownBlobUrl(pair.liveToken) === undefined ||
+    pair.stopToken === pair.liveToken
+  ) {
+    throw new Error('Invalid query cancellation flag');
+  }
+  let stop = requestStops.get(pair);
+  if (stop === undefined) {
+    // URLs this worker cannot read leave the request to its deadline.
+    stop = exportStopSignal(pair.stopToken, pair.liveToken) ?? (() => false);
+    requestStops.set(pair, stop);
+  }
+  return stop;
+}
+
+function executeWithProgressHandler(operation, cancellationFlag, timeoutMs = queryTimeout, stopRequested) {
+  const cancelled = cancellationFlag === undefined ? undefined : requestCancellation(cancellationFlag);
+  const isCancelled = (now = false) => cancelled?.(now) === true || stopRequested?.(now) === true;
   const throwCancellation = () => {
     const error = new Error('Query execution cancelled');
     error.name = 'AbortError';
     throw error;
   };
-  if (isCancelled()) throwCancellation();
+  // Read at each statement a request runs, so a stop between them counts.
+  if (isCancelled(true)) throwCancellation();
 
-  const deadline = Date.now() + queryTimeout;
+  const deadline = Date.now() + timeoutMs;
   let termination;
   db.progress_handler(PROGRESS_HANDLER_INTERVAL, () => {
     if (isCancelled()) {
@@ -418,13 +491,82 @@ function executeWithProgressHandler(operation, cancellationFlag) {
     return operation();
   } catch (error) {
     if (termination === 'timeout') {
-      throw new Error(`Query execution timed out after ${queryTimeout}ms`);
+      throw new Error(`Query execution timed out after ${timeoutMs}ms`);
     }
     if (termination === 'cancelled' || isCancelled()) throwCancellation();
     throw error;
   } finally {
     db.progress_handler(null);
   }
+}
+
+const EXPORT_STOP_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** A blob: URL this worker's origin made, or undefined. */
+function ownBlobUrl(token) {
+  if (typeof token !== 'string') return undefined;
+  const origin = self.location?.origin;
+  const prefix = `blob:${origin}/`;
+  return typeof origin === 'string' &&
+    token.startsWith(prefix) &&
+    EXPORT_STOP_TOKEN_PATTERN.test(token.slice(prefix.length))
+    ? token
+    : undefined;
+}
+
+/** Whether a synchronous request can read url now; a revoked one cannot. */
+function blobUrlReadable(url) {
+  try {
+    const request = new XMLHttpRequest();
+    request.open('GET', url, false);
+    request.send();
+    return request.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the viewer has stopped an export, for executeWithProgressHandler.
+ * A page that is not cross-origin isolated has no SharedArrayBuffer, and this
+ * worker reads no message while SQLite steps synchronously. The viewer hands
+ * the export a blob: URL of this origin instead and revokes it to stop the
+ * export: the check reads that URL synchronously, at most once every
+ * EXPORT_STOP_CHECK_INTERVAL_MS (always when called with true), and a revoked
+ * URL can no longer be read.
+ *
+ * The viewer also hands a second URL, liveToken, that it revokes only once
+ * the export has ended. When the stop URL cannot be read at the start but the
+ * live one can, the viewer stopped the export before this worker reached it.
+ * Returns undefined when neither can be read at the start, or when there is no
+ * such URL: the export then runs as it does without one.
+ *
+ * @param {unknown} token
+ * @param {unknown} [liveToken]
+ * @returns {((now?: boolean) => boolean) | undefined}
+ */
+function exportStopSignal(token, liveToken) {
+  const url = ownBlobUrl(token);
+  if (url === undefined || typeof XMLHttpRequest !== 'function') return undefined;
+  if (!blobUrlReadable(url)) {
+    const live = ownBlobUrl(liveToken);
+    return live !== undefined && live !== url && blobUrlReadable(live) ? () => true : undefined;
+  }
+  let stopped = false;
+  let nextCheck = Date.now() + EXPORT_STOP_CHECK_INTERVAL_MS;
+  return (now = false) => {
+    if (stopped) return true;
+    const time = Date.now();
+    if (!now && time < nextCheck) return false;
+    nextCheck = time + EXPORT_STOP_CHECK_INTERVAL_MS;
+    stopped = !blobUrlReadable(url);
+    return stopped;
+  };
+}
+
+/** Whether exportStopSignal can follow this URL, for the viewer to offer Cancel. */
+function probeExportStop(token) {
+  return exportStopSignal(token) !== undefined;
 }
 
 /**
@@ -442,18 +584,143 @@ function readRefusingWrites(read) {
   }
 }
 
+/** Step a grid page or count read with writes refused, under PAGE_READ_TIMEOUT_MS. */
+function readGridPage(read) {
+  return readRefusingWrites(() => executeWithProgressHandler(read, undefined, PAGE_READ_TIMEOUT_MS));
+}
+
+/**
+ * The bytes of a view preview's response that the page's guard
+ * (guardDemoWorkerResponse) refuses: a BLOB longer than
+ * MAX_WEBVIEW_BINARY_VALUE_BYTES, or more than
+ * MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES in all. A preview counts its column
+ * names, TEXT values (their UTF-8 bytes, all of which sql.js decodes) and
+ * BLOBs as SQLite holds them, before sql.js copies them, and copies nothing
+ * once they pass either limit. The guard counts at least as much for the same
+ * response: a BLOB as Base64, a TEXT as its JSON text, which keeps every byte
+ * (a byte that does not decode becomes a three-byte U+FFFD) except a leading
+ * byte-order mark, and a separator for each array item, which makes up for
+ * that mark. So a preview refused here is one the guard would refuse.
+ */
+class PreviewResponseBudget {
+  constructor() {
+    /** @type {WebviewPayloadLimitError | undefined} */
+    this.refusal = undefined;
+    this.bytes = 0;
+  }
+
+  addBlob(bytes) {
+    if (bytes > MAX_WEBVIEW_BINARY_VALUE_BYTES) {
+      this.refuse('binary-value', bytes, MAX_WEBVIEW_BINARY_VALUE_BYTES);
+    } else {
+      this.add(bytes);
+    }
+  }
+
+  add(bytes) {
+    this.bytes += bytes;
+    if (this.bytes > MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES) {
+      this.refuse('aggregate-payload', this.bytes, MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES);
+    }
+  }
+
+  refuse(kind, actualBytes, limitBytes) {
+    this.refusal ??= new WebviewPayloadLimitError({
+      surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse,
+      kind,
+      actualBytes,
+      limitBytes
+    });
+  }
+
+  /**
+   * A statement's column names, read as sql.js reads them: up to their NUL.
+   * Returns the column count, or undefined without the heap or the statement.
+   */
+  addColumnNames(module, statement) {
+    if (!module || typeof statement !== 'number') return undefined;
+    const count = module._sqlite3_column_count(statement);
+    for (let column = 0; column < count && !this.refusal; column++) {
+      const name = module._sqlite3_column_name(statement, column) >>> 0;
+      if (name !== 0) this.add(Math.max(0, module.HEAPU8.indexOf(0, name) - name));
+    }
+    return count;
+  }
+
+  /**
+   * The stepped row's first `columns` values, before sql.js copies them, up to
+   * the one that passes a limit. Returns false without the heap or the
+   * statement.
+   */
+  addStepValues(module, statement, columns) {
+    if (!module || typeof statement !== 'number') return false;
+    for (let column = 0; column < columns && !this.refusal; column++) {
+      // Only TEXT and BLOB are asked for their bytes: sqlite3_column_bytes
+      // would turn a number into text in place.
+      const type = module._sqlite3_column_type(statement, column);
+      if (type === 3) this.add(module._sqlite3_column_bytes(statement, column));
+      else if (type === 4) this.addBlob(module._sqlite3_column_bytes(statement, column));
+    }
+    return true;
+  }
+
+  /** Without the heap: names or values sql.js has copied. */
+  addCopied(values, columns) {
+    for (let column = 0; column < columns && !this.refusal; column++) {
+      const value = values[column];
+      if (typeof value === 'string') this.add(value.length);
+      else if (value instanceof Uint8Array) this.addBlob(value.byteLength);
+    }
+  }
+}
+
+/**
+ * The sql.js module when it exposes its heap and the column accessors the
+ * preview budget reads, else undefined. Read on each use: the heap view is
+ * replaced when the WebAssembly memory grows.
+ */
+function previewHeapModule() {
+  const module = SQL;
+  return module?.HEAPU8 instanceof Uint8Array &&
+    typeof module._sqlite3_column_count === 'function' &&
+    typeof module._sqlite3_column_name === 'function' &&
+    typeof module._sqlite3_column_type === 'function' &&
+    typeof module._sqlite3_column_bytes === 'function'
+    ? module
+    : undefined;
+}
+
 function querySingleStatement(sql, cancellationFlag) {
   return readRefusingWrites(() => executeWithProgressHandler(() => {
+    const module = previewHeapModule();
+    const budget = new PreviewResponseBudget();
     const sourceStatement = prepareSingleStatement(sql);
-    const headers = sourceStatement.getColumnNames();
-    sourceStatement.free();
-    const transportQuery = buildExactNumericTextQuery(sql, headers.length);
+    let headers;
+    let columnCount;
+    try {
+      const countedColumns = budget.addColumnNames(module, sourceStatement.sqliteExplorerPointer?.());
+      headers = budget.refusal ? [] : sourceStatement.getColumnNames();
+      if (countedColumns === undefined) budget.addCopied(headers, headers.length);
+      columnCount = countedColumns ?? headers.length;
+    } finally {
+      sourceStatement.free();
+    }
+    const transportQuery = buildExactNumericTextQuery(sql, columnCount);
     const statement = prepareSingleStatement(transportQuery.sql);
+    const pointer = statement.sqliteExplorerPointer?.();
     const sourceRows = [];
     try {
       while (statement.step()) {
-        sourceRows.push(statement.get(null, { useBigInt: true }));
+        // Rows after the one that passes the response limit are stepped but
+        // not copied, so an error in a later row is still the one reported.
+        if (budget.refusal) continue;
+        const counted = budget.addStepValues(module, pointer, columnCount);
+        if (budget.refusal) continue;
+        const row = statement.get(null, { useBigInt: true });
+        if (!counted) budget.addCopied(row, columnCount);
+        sourceRows.push(row);
       }
+      if (budget.refusal) throw budget.refusal;
       const { rows, exactIntegerTexts } = normalizeIntegerRowsForTransport(
         sourceRows,
         transportQuery.valueColumnCount
@@ -650,11 +917,11 @@ function cellHelpersApply(textEncoding) {
 
 function queryCellMetadata(target, sqlTarget) {
   const query = buildMainCellMetadataQuery(sqlTarget);
-  const result = db.exec(
+  const result = readRefusingWrites(() => executeWithProgressHandler(() => db.exec(
     query.sql,
     normalizeBindParams(query.params),
     { useBigInt: true }
-  );
+  )));
   return decodeCellMetadata(result[0]?.values ?? [], getCellTextEncoding(), target);
 }
 
@@ -730,10 +997,10 @@ async function readCellChunk(sessionId, byteOffset, maxBytes) {
     throw new Error(`Cell read session ${sessionId} is closed or expired`);
   }
   const query = buildMainCellChunkQuery(session.sqlTarget);
-  const result = db.exec(
+  const result = readRefusingWrites(() => executeWithProgressHandler(() => db.exec(
     query.sql,
     normalizeBindParams([byteOffset, maxBytes, ...query.params])
-  );
+  )));
   const rows = result[0]?.values ?? [];
   if (rows.length !== 1) {
     throw new Error(
@@ -936,8 +1203,10 @@ async function initializeDatabase(filename, config) {
     } else {
       sqlConfig.locateFile = () => SQL_JS_WASM_URL;
     }
+    sqlJsConfig = sqlConfig;
 
-    SQL = await self.initSqlJs(sqlConfig);
+    // Names and values read back as SQLite holds them, a leading U+FEFF included.
+    SQL = await startKeepingByteOrderMarks(globalThis, () => self.initSqlJs(sqlConfig));
     // The runtime's query-plan reader and cell helpers become an automatic
     // extension of every database opened after this call. A build without
     // them still works: each database's probe below then fails.
@@ -1237,9 +1506,12 @@ async function exportDatabase(_name) {
  * @param {Object} _dbOptions - Database options (unused)
  * @param {Object} _tableStore - Table store (unused)
  * @param {Object} exportOptions - Export options including 'format'
+ * @param {Object} [extras] - `stopToken`: the URL the viewer revokes to stop
+ *   the export, `liveToken`: the URL it revokes once the export has ended
+ *   (exportStopSignal)
  * @returns {Promise<Object>} Export result with contentChunks and filename
  */
-async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOptions = {}) {
+async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOptions = {}, extras) {
   if (!db) throw new Error('No database initialized');
 
   const table = dbParams?.table;
@@ -1289,7 +1561,10 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
       `CASE ${storageClass} ` +
       `WHEN 'null' THEN 'n:0:' ` +
       `WHEN 'integer' THEN 'i:0:' || CAST(${identifier} AS TEXT) ` +
-      `WHEN 'real' THEN 'r:0:' || printf('%!.17g', ${identifier}) ` +
+      // SQLite writes a REAL -0.0 as 0.0. atan2(-0.0, -1) is -pi where
+      // atan2(0.0, -1) is pi; the zero test keeps it off every other value.
+      `WHEN 'real' THEN 'r:0:' || CASE WHEN ${identifier} = 0 AND atan2(${identifier}, -1.0) < 0 ` +
+      `THEN '-0.0' ELSE printf('%!.17g', ${identifier}) END ` +
       `WHEN 'text' THEN 't:' || CAST(${byteLength} AS TEXT) || ':' || ` +
       `hex(CAST(${identifier} AS BLOB)) ` +
       `WHEN 'blob' THEN 'b:' || CAST(${byteLength} AS TEXT) || ':' || ` +
@@ -1297,6 +1572,13 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
       `END AS ${escapeIdentifier(`__export_cell_${index}`)}`
     );
   }).join(', ');
+  // Both scans read the object under the progress handler with no deadline,
+  // so a slow export still completes while the viewer can stop one at any
+  // point, also inside a single step.
+  const stopRequested = exportStopSignal(extras?.stopToken, extras?.liveToken);
+  const readForExport = read => readRefusingWrites(
+    () => executeWithProgressHandler(read, undefined, Infinity, stopRequested)
+  );
   const savepointName = createViewSavepointName('sp_export_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   let rawRows = [];
@@ -1304,20 +1586,20 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     let estimatedBytes = 1024;
     for (const predicate of predicateChunks) {
       const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-      estimatedBytes += estimateWebDemoExportBytes(
+      estimatedBytes += readForExport(() => estimateWebDemoExportBytes(
         table,
         selectedColumns,
         whereSql,
         predicate.params,
         format
-      );
+      ));
       if (!Number.isSafeInteger(estimatedBytes) || estimatedBytes > WEB_DEMO_EXPORT_MAX_BYTES) {
         throw webDemoExportLimitError();
       }
     }
     for (const predicate of predicateChunks) {
       const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-      const results = readRefusingWrites(() => db.exec(
+      const results = readForExport(() => db.exec(
         `SELECT ${projection} FROM ${escapeMainIdentifier(table)}${whereSql}`,
         predicate.params
       ));
@@ -1369,14 +1651,24 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
       mimeType = 'text/sql';
       break;
     case 'excel':
-      // For Excel, just use CSV format (Excel can open CSV)
-      exportToCsv(headers, rows, header, output);
+      // CSV after a byte order mark, as the extension writes it: Excel reads a
+      // CSV file without one in the system's code page.
+      output.append('\uFEFF');
+      exportToCsv(headers, rows, header, output, true);
       mimeType = 'text/csv';
       filename = `${table}.csv`;
       break;
   }
 
-  return { contentChunks: output.finish(), filename, mimeType };
+  const contentChunks = output.finish();
+  // A stop that came after the last check of the reads still keeps the file
+  // from being downloaded.
+  if (stopRequested?.(true) === true) {
+    const error = new Error('Query execution cancelled');
+    error.name = 'AbortError';
+    throw error;
+  }
+  return { contentChunks, filename, mimeType };
 }
 
 function webDemoExportLimitError() {
@@ -1635,26 +1927,32 @@ class WebDemoExportChunkCollector {
 }
 
 /**
- * Convert data to CSV format.
+ * Convert data to CSV format; `excel` for the Excel format (see
+ * guardExcelFieldText in export-encoding.ts).
  */
-function exportToCsv(headers, rows, includeHeader, output) {
+function exportToCsv(headers, rows, includeHeader, output, excel = false) {
   let wroteLine = false;
   const writeLine = cells => {
     if (wroteLine) output.append('\n');
     // A record of one empty field is written as "": as a blank line it would
     // be no record at all to CSV readers at the end of the file, and to many
-    // readers anywhere.
-    output.append(cells.join(',') || '""');
+    // readers anywhere. For the first record see encodeCsvFirstRecord in
+    // export-encoding.ts.
+    output.append((wroteLine ? cells.join(',') : encodeCsvFirstRecord(cells)) || '""');
     wroteLine = true;
   };
   if (includeHeader) {
     writeLine(headers.map(value => encodeCsvExportCell({
       storageClass: 'text',
       value
-    })));
+    }, excel)));
   }
   for (const row of rows) {
-    writeLine(row.map(encodeCsvExportCell));
+    const cells = row.map(cell => encodeCsvExportCell(cell, excel));
+    for (let index = 1; excel && index < row.length; index++) {
+      if (quotesExcelTextField(row[0], row[index])) cells[index] = quotedCsvField(cells[index]);
+    }
+    writeLine(cells);
   }
 }
 
@@ -1769,6 +2067,7 @@ function buildMainDeleteTriggerProbeSql(table) {
   return `EXPLAIN DELETE FROM ${escapeMainIdentifier(table)} WHERE 0`;
 }
 
+/** Refuses triggers; returns whether an ON UPDATE SET NULL or SET DEFAULT action can change other rows. */
 function assertUpdateHasNoTargetTableTriggerWrites(
   table,
   columns,
@@ -1788,20 +2087,25 @@ function assertUpdateHasNoTargetTableTriggerWrites(
     normalizeBindParams(hasIntrinsicRowId ? [0] : []),
     { useBigInt: true }
   );
-  assertNoApplicableUpdateTriggerTargetWrites(
+  return assertNoApplicableUpdateTriggerTargetWrites(
     table,
     rootPage,
     result[0]?.values ?? [],
     hasIntrinsicRowId ? 'rowid' : 'primary-key'
-  );
+  ).setsChildKeys;
 }
 
+/** Refuses triggers; for DELETE, returns whether a foreign-key action can change other rows. */
 function assertMutationHasNoUntrackedPrograms(operation, table, columns = []) {
   const sql = operation === 'INSERT'
     ? buildInsertTriggerProbeSql(table, columns)
     : buildMainDeleteTriggerProbeSql(table);
   const result = db.exec(sql, [], { useBigInt: true });
-  assertNoUntrackedMutationPrograms(operation, table, result[0]?.values ?? []);
+  return assertNoUntrackedMutationPrograms(operation, table, result[0]?.values ?? []);
+}
+
+function readTotalChanges() {
+  return parseTotalChanges(db.exec('SELECT total_changes()', undefined, { useBigInt: true })[0]?.values?.[0]?.[0]);
 }
 
 function readUpdatedRowId(
@@ -1816,12 +2120,12 @@ function readUpdatedRowId(
     && sqliteIdentifiersEqual(aliasColumn, updatedColumn);
   const predicateColumn = aliasWasUpdated ? escapeIdentifier(aliasColumn) : 'rowid';
   const candidate = aliasWasUpdated ? updatedValue : previousRowId;
-  const result = db.exec(
+  const result = executeWithProgressHandler(() => db.exec(
     `SELECT CAST(rowid AS TEXT) FROM ${escapeMainIdentifier(table)} ` +
     `WHERE ${predicateColumn} = ? LIMIT 2`,
     normalizeBindParams([candidate ?? null]),
     { useBigInt: true }
-  );
+  ), undefined, EDIT_STATEMENT_TIMEOUT_MS);
   const rows = result[0]?.values ?? [];
   if (rows.length === 0) throw unresolvableTriggeredRowIdUpdateError(table);
   if (rows.length !== 1) {
@@ -2164,14 +2468,14 @@ async function fetchTableData(table, options = {}) {
     true
   );
   const transportQuery = containmentQuery.numericTransport;
-  const results = readRefusingWrites(() => db.exec(transportQuery.sql, params, { useBigInt: true }));
+  const results = readGridPage(() => db.exec(transportQuery.sql, params, { useBigInt: true }));
   const valueSourceRows = mergeCellContainmentMetadataRows(
     results[0]?.values ?? [],
     undefined,
     containmentQuery
   );
   const rowIdResults = rowIdQuery
-    ? readRefusingWrites(() => db.exec(rowIdQuery.sql, rowIdQuery.params, { useBigInt: true }))
+    ? readGridPage(() => db.exec(rowIdQuery.sql, rowIdQuery.params, { useBigInt: true }))
     : undefined;
   const rowIdRows = rowIdResults?.[0]?.values;
   if (rowIdRows && rowIdRows.length !== valueSourceRows.length) {
@@ -2208,7 +2512,7 @@ async function fetchTableData(table, options = {}) {
       headers,
       sourceRows.map(row => row[0])
     )) {
-      const result = readRefusingWrites(() => db.exec(query.sql, query.params, { useBigInt: true }));
+      const result = readGridPage(() => db.exec(query.sql, query.params, { useBigInt: true }));
       companionResults.push({ query, rows: result[0]?.values ?? [] });
     }
   }
@@ -2362,9 +2666,10 @@ async function fetchTableCount(table, options = {}) {
 
   // Shared paged count policy (src/core/paged-count.ts, also consumed by
   // the desktop WASM engine): large paged opens answer unfiltered counts
-  // without a complete b-tree scan. OP_Count never yields to the progress
-  // handler and a full scan through per-page host callbacks wedges every
-  // queued RPC past the webview deadline. Filtered counts stay exact.
+  // without a complete b-tree scan. A full scan through per-page host
+  // callbacks takes minutes on a large file and holds every queued RPC behind
+  // it; the progress handler ends it at the deadline (the bundled build calls
+  // it from OP_Count too), which leaves no count. Filtered counts stay exact.
   const countPolicyInput = {
     storage: storageMode,
     filtered: whereClauses.length > 0,
@@ -2382,7 +2687,7 @@ async function fetchTableCount(table, options = {}) {
         ...countPolicyInput,
         authorityConfirmedRowIdTable
       })) {
-        const upperBound = db.exec(buildCountUpperBoundSql(table));
+        const upperBound = readGridPage(() => db.exec(buildCountUpperBoundSql(table)));
         const resolvedUpperBound = resolveCountUpperBound(upperBound[0]?.values?.[0]);
         if (resolvedUpperBound !== undefined) {
           return { count: resolvedUpperBound, isExact: false };
@@ -2412,7 +2717,7 @@ async function fetchTableCount(table, options = {}) {
           );
           if (resolved) return resolved;
         } catch {
-          // Never trade a failed bounded probe for the non-interruptible scan.
+          // Never trade a failed bounded probe for the full scan.
         }
         return {
           count: resolveFileSizeRowUpperBound(pagedFileSizeBytes),
@@ -2422,7 +2727,7 @@ async function fetchTableCount(table, options = {}) {
     }
   }
 
-  const results = readRefusingWrites(() => db.exec(sql, params));
+  const results = readGridPage(() => db.exec(sql, params));
 
   if (results.length === 0 || results[0].values.length === 0) {
     return { count: 0, isExact: true };
@@ -2448,11 +2753,14 @@ async function fetchSchema() {
   `);
   const identityResult = db.exec(TABLE_IDENTITY_METADATA_SQL);
   const identities = buildTableIdentityMap(identityResult[0]?.values || []);
+  // sql.js has every module whose shadow tables SQLite names, so it lists them as 'shadow'.
+  const shadowReasons = shadowTablesOf(identityResult[0]?.values || []).reasons;
   const tables = (tablesResult[0]?.values || []).map(row => {
     const identifier = row[0];
     const identity = identities.get(identifier);
     if (!identity) throw new Error(`Table not found: ${identifier}`);
-    return { identifier, identity };
+    const readOnlyReason = shadowReasons.get(identifier);
+    return { identifier, identity, ...(readOnlyReason ? { readOnlyReason } : {}) };
   });
 
   // Get views
@@ -2732,13 +3040,14 @@ async function updateCell(
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
     const rowIdAliasColumn = readRowIdAliasColumn(table);
-    assertUpdateHasNoTargetTableTriggerWrites(table, [column]);
+    const setsChildKeys = assertUpdateHasNoTargetTableTriggerWrites(table, [column]);
+    const changesBefore = setsChildKeys ? readTotalChanges() : 0;
     const escapedColumn = escapeIdentifier(column);
     // Every edit write in this worker says OR ABORT, as the extension's do. It
     // overrides a schema ON CONFLICT clause: REPLACE would delete a colliding
     // row history never saw, IGNORE would skip a write reported as done. The
     // shared trigger probes compile the same OR ABORT.
-    db.run(
+    executeWithProgressHandler(() => db.run(
       `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${escapedColumn} = ` +
       `${bindPlaceholder(value)} WHERE rowid = ?` +
       (enforcePriorPolicy
@@ -2748,7 +3057,7 @@ async function updateCell(
       normalizeBindParams(
         enforcePriorPolicy ? [value, rowIdValue, editLimitBytes] : [value, rowIdValue]
       )
-    );
+    ), undefined, EDIT_STATEMENT_TIMEOUT_MS);
     const changes = db.exec('SELECT changes()')[0]?.values?.[0]?.[0];
     if (changes !== 1) {
       if (enforcePriorPolicy) {
@@ -2775,6 +3084,7 @@ async function updateCell(
       column,
       value
     );
+    if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), changes, 1);
     runSingleStatement(`RELEASE ${savepointName}`);
     return newRowId;
   } catch (error) {
@@ -2805,7 +3115,7 @@ async function replaceOversizedCell(
   const predicate = buildRecordIdentityPredicate(rowId, identity);
   const escapedColumn = escapeIdentifier(column);
   const applyGuardedUpdate = () => {
-    db.run(
+    executeWithProgressHandler(() => db.run(
       `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${escapedColumn} = ${bindPlaceholder(value)} ` +
       `WHERE ${predicate.sql} AND typeof(${escapedColumn}) = ? ` +
       `AND length(CAST(${escapedColumn} AS BLOB)) = ?`,
@@ -2815,7 +3125,7 @@ async function replaceOversizedCell(
         expected.storageClass,
         expected.byteLength
       ])
-    );
+    ), undefined, EDIT_STATEMENT_TIMEOUT_MS);
     const changes = db.exec('SELECT changes()')[0]?.values?.[0]?.[0];
     if (changes !== 1) throw new Error(OVERSIZED_CELL_REPLACEMENT_CONFLICT_MESSAGE);
     if (identity.kind === 'rowid') {
@@ -2845,12 +3155,15 @@ async function replaceOversizedCell(
   const savepointName = createViewSavepointName('sp_replace_oversized_cell');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
-    assertUpdateHasNoTargetTableTriggerWrites(
+    const setsChildKeys = assertUpdateHasNoTargetTableTriggerWrites(
       table,
       [column],
       identity.kind === 'rowid'
     );
+    const changesBefore = setsChildKeys ? readTotalChanges() : 0;
     const newRowId = applyGuardedUpdate();
+    // Its one UPDATE changed exactly its own row.
+    if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), 1, 1);
     runSingleStatement(`RELEASE ${savepointName}`);
     return newRowId;
   } catch (error) {
@@ -2944,7 +3257,7 @@ async function insertRowInternal(
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
     assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
-    db.run(insertSql, normalizeBindParams(values));
+    executeWithProgressHandler(() => db.run(insertSql, normalizeBindParams(values)), undefined, EDIT_STATEMENT_TIMEOUT_MS);
     const metadata = db.exec(
       'SELECT changes(), CAST(last_insert_rowid() AS TEXT)'
     )[0]?.values?.[0];
@@ -2953,10 +3266,10 @@ async function insertRowInternal(
     }
     const rowId = validateRowId(metadata[1]);
     const predicate = buildRecordIdentityPredicate(rowId, identity);
-    const current = db.exec(
+    const current = executeWithProgressHandler(() => db.exec(
       `SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`,
       normalizeBindParams(predicate.params)
-    )[0];
+    ), undefined, EDIT_STATEMENT_TIMEOUT_MS)[0];
     if ((current?.values.length ?? 0) !== 1) {
       throw new Error(
         `Insert into ${table} did not leave one addressable row; the insert was rolled back`
@@ -3028,7 +3341,7 @@ function deleteSnapshotBlobLengthSql(column) {
 }
 
 /** Refuse before SELECTing row values or executing DELETE when the result cannot cross RPC. */
-function assertDeleteSnapshotFitsWebTransport(table, rowIds, insertableColumns, predicates) {
+function assertDeleteSnapshotFitsWebTransport(table, rowIds, insertableColumns, predicates, deadline) {
   let estimatedBytes = 1024;
   for (const rowId of rowIds) {
     estimatedBytes += 64 + 6 * String(rowId).length;
@@ -3049,7 +3362,7 @@ function assertDeleteSnapshotFitsWebTransport(table, rowIds, insertableColumns, 
         offset,
         offset + DELETE_SNAPSHOT_PREFLIGHT_COLUMN_CHUNK_SIZE
       );
-      const result = db.exec(
+      const result = executeWithProgressHandler(() => db.exec(
         `SELECT COUNT(*), COALESCE(SUM(` +
         `${columnChunk.map(deleteSnapshotValueEstimateSql).join(' + ') || '0'}), 0)` +
         `${columnChunk.length > 0 ? ', ' : ''}` +
@@ -3057,7 +3370,7 @@ function assertDeleteSnapshotFitsWebTransport(table, rowIds, insertableColumns, 
         ` FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params),
         { useBigInt: true }
-      )[0]?.values?.[0];
+      ), undefined, deadline === undefined ? EDIT_STATEMENT_TIMEOUT_MS : deadlineLeft(deadline))[0]?.values?.[0];
       if (!result) throw new Error('Demo delete snapshot preflight returned no metadata');
 
       const rowCount = readDeleteSnapshotPreflightInteger(result[0], 'row count');
@@ -3105,6 +3418,7 @@ async function deleteRows(table, rowIds) {
   assertWritableMutation('Row deletion');
 
   if (rowIds.length === 0) return [];
+  const callDeadline = Date.now() + DELETE_CALL_TIMEOUT_MS;
   const identity = await resolveTableIdentity(table);
   const textEncoding = getCellTextEncoding();
 
@@ -3119,22 +3433,23 @@ async function deleteRows(table, rowIds) {
     const savepointName = createViewSavepointName('sp_delete_pk_rows');
     runSingleStatement(`SAVEPOINT ${savepointName}`);
     try {
-      assertMutationHasNoUntrackedPrograms('DELETE', table);
+      const actions = assertMutationHasNoUntrackedPrograms('DELETE', table);
       const insertableColumns = getInsertableColumnNames(table);
       assertDeleteSnapshotFitsWebTransport(
         table,
         rowIds,
         insertableColumns,
-        predicates
+        predicates,
+        callDeadline
       );
       const deletedRows = [];
       for (const predicate of predicates) {
-        const current = db.exec(
+        const current = executeWithProgressHandler(() => db.exec(
           `SELECT ${insertableColumns.map(buildStoredCellStateProjection).join(', ') || '1'} ` +
           `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
           normalizeBindParams(predicate.params),
           { useBigInt: true }
-        )[0];
+        ), undefined, deadlineLeft(callDeadline))[0];
         const rows = current?.values ?? [];
         const primaryKeyIndices = identity.columns.map(column => {
           const index = insertableColumns.indexOf(column.identifier);
@@ -3165,11 +3480,17 @@ async function deleteRows(table, rowIds) {
         }));
       }
       assertOneRowPerIdentity(table, rowIds, deletedRows.map(row => row.rowId));
+      const changesBefore = actions ? readTotalChanges() : 0;
+      let deletedDirectly = 0;
       for (const predicate of predicates) {
-        db.run(
+        executeWithProgressHandler(() => db.run(
           `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
           normalizeBindParams(predicate.params)
-        );
+        ), undefined, deadlineLeft(callDeadline));
+        if (actions) deletedDirectly += readChangesCount();
+      }
+      if (actions) {
+        assertDeleteChangedOnlyItsRows(table, changesBefore, readTotalChanges(), deletedDirectly, deletedRows.length);
       }
       runSingleStatement(`RELEASE ${savepointName}`);
       return deletedRows;
@@ -3187,24 +3508,25 @@ async function deleteRows(table, rowIds) {
   const savepointName = createViewSavepointName('sp_delete_rowid_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
-    assertMutationHasNoUntrackedPrograms('DELETE', table);
+    const actions = assertMutationHasNoUntrackedPrograms('DELETE', table);
     const insertableColumns = getInsertableColumnNames(table);
     assertDeleteSnapshotFitsWebTransport(
       table,
       rowIds,
       insertableColumns,
-      predicates
+      predicates,
+      callDeadline
       );
       const deletedRows = [];
     for (const predicate of predicates) {
-      const current = db.exec(
+      const current = executeWithProgressHandler(() => db.exec(
         `SELECT CAST(rowid AS TEXT)` +
         `${insertableColumns.length > 0 ? ', ' : ''}` +
         `${insertableColumns.map(buildStoredCellStateProjection).join(', ')} ` +
         `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params),
         { useBigInt: true }
-      )[0];
+      ), undefined, deadlineLeft(callDeadline))[0];
       deletedRows.push(...(current?.values ?? []).map(row => {
         const deletedRowId = validateRowId(row[0]);
         const states = insertableColumns.map((column, index) => parseStoredCellState(
@@ -3229,11 +3551,17 @@ async function deleteRows(table, rowIds) {
     if (deletedRows.length !== rowIds.length) {
       throw new Error(`Cannot delete from ${table}: one or more row identities no longer exist`);
     }
+    const changesBefore = actions ? readTotalChanges() : 0;
+    let deletedDirectly = 0;
     for (const predicate of predicates) {
-      db.run(
+      executeWithProgressHandler(() => db.run(
         `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params)
-      );
+      ), undefined, deadlineLeft(callDeadline));
+      if (actions) deletedDirectly += readChangesCount();
+    }
+    if (actions) {
+      assertDeleteChangedOnlyItsRows(table, changesBefore, readTotalChanges(), deletedDirectly, deletedRows.length);
     }
     runSingleStatement(`RELEASE ${savepointName}`);
     return deletedRows;
@@ -3504,7 +3832,10 @@ async function findViewDefinition(view, allowUnparsed = false) {
   let columnListSql;
   try {
     selectSql = extractViewSelectSql(createSql);
-    columnListSql = extractViewColumnListSql(createSql);
+    columnListSql = await viewColumnListToKeep(
+      extractViewColumnListSql(createSql),
+      async () => viewColumnNames(view)
+    );
   } catch (error) {
     if (!allowUnparsed) throw error;
     selectSql = '';
@@ -3547,8 +3878,16 @@ function captureViewDependencySnapshot() {
   });
 }
 
+/** The view's column names as SQLite reports them. */
+function viewColumnNames(view) {
+  return (db.exec(VIEW_COLUMN_NAMES_SQL, [view])[0]?.values ?? []).map(row => {
+    if (typeof row[0] !== 'string') throw new Error(`SQLite returned invalid view column metadata for ${view}`);
+    return row[0];
+  });
+}
+
 /** Resolve one canonical installed-view snapshot for intent checks and column preservation. */
-function resolveExistingViewForIntent(view, intent) {
+async function resolveExistingViewForIntent(view, intent) {
   const result = db.exec(
     "SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = ?",
     [view]
@@ -3559,7 +3898,7 @@ function resolveExistingViewForIntent(view, intent) {
   return {
     storedSql,
     columnListSql: typeof storedSql === 'string'
-      ? extractViewColumnListSql(storedSql)
+      ? await viewColumnListToKeep(extractViewColumnListSql(storedSql), async () => viewColumnNames(view))
       : undefined
   };
 }
@@ -3578,7 +3917,7 @@ async function validateViewDefinition(view, selectSql, intent = 'edit') {
   }
   const body = normalizeViewSelectSql(selectSql);
   const { storedSql: existingSql, columnListSql } =
-    resolveExistingViewForIntent(view, intent);
+    await resolveExistingViewForIntent(view, intent);
   const savepointName = createViewSavepointName('sp_validate_view');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
@@ -3612,7 +3951,7 @@ async function previewViewDefinition(
   const body = normalizeViewSelectSql(selectSql);
   const boundedLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 50));
   const { storedSql: existingSql, columnListSql } =
-    resolveExistingViewForIntent(view, intent);
+    await resolveExistingViewForIntent(view, intent);
 
   if (readOnlyMode) {
     // Read-only demo databases cannot run disposable schema DDL. Match WASM's
@@ -3816,7 +4155,12 @@ async function deleteRowHistorySnapshots(table, snapshots) {
   const savepointName = createViewSavepointName('sp_history_delete_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
-    assertMutationHasNoUntrackedPrograms('DELETE', table);
+    // Keys between the rows of one history step are checked when its transaction
+    // ends. SQLite turns the setting off then; do not turn it off before, which
+    // drops the violations counted so far.
+    runSingleStatement('PRAGMA defer_foreign_keys = ON');
+    const actions = assertMutationHasNoUntrackedPrograms('DELETE', table);
+    const changesBefore = actions ? readTotalChanges() : 0;
     for (const [index, snapshot] of snapshots.entries()) {
       const rowIdentity = buildRecordIdentityPredicate(snapshot.rowId, identity);
       // SQL compares REAL 0.0 and -0.0 as equal, so the row's zeros are read
@@ -3839,6 +4183,8 @@ async function deleteRowHistorySnapshots(table, snapshots) {
       );
       if (readChangesCount() !== 1) throw new RowHistoryConflictError(table);
     }
+    // Each DELETE above removed exactly its own row.
+    if (actions) assertDeleteChangedOnlyItsRows(table, changesBefore, readTotalChanges(), snapshots.length, snapshots.length);
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
     safeRollbackSavepoint(savepointName, 'deleteRowHistorySnapshots');
@@ -3858,6 +4204,10 @@ async function restoreRowHistorySnapshots(table, snapshots) {
   const savepointName = createViewSavepointName('sp_history_restore_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
+    // Keys between the rows of one history step are checked when its transaction
+    // ends. SQLite turns the setting off then; do not turn it off before, which
+    // drops the violations counted so far.
+    runSingleStatement('PRAGMA defer_foreign_keys = ON');
     for (const entry of prepared) {
       assertMutationHasNoUntrackedPrograms(
         'INSERT',
@@ -3977,11 +4327,12 @@ async function replayCellHistory(table, modification, direction) {
   const savepointName = createViewSavepointName('sp_replay_cell_history');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
-    assertUpdateHasNoTargetTableTriggerWrites(
+    const setsChildKeys = assertUpdateHasNoTargetTableTriggerWrites(
       table,
       cells.map(cell => cell.columnName),
       identity.kind === 'rowid'
     );
+    const changesBefore = setsChildKeys ? readTotalChanges() : 0;
     for (const [originalRowId, rowCells] of groups) {
       const recordedNewRowIds = new Set(
         rowCells.map(cell => cell.newRowId ?? cell.rowId)
@@ -4010,13 +4361,18 @@ async function replayCellHistory(table, modification, direction) {
         `${table}.${cell.columnName}`,
         { textEncoding }
       ));
+      const guardStates = [...currentStates];
       const targetStates = rowCells.map((cell, index) => {
         const expected = direction === 'undo' ? cell.postState : cell.priorState;
         const recordedTarget = direction === 'undo' ? cell.priorState : cell.postState;
         const currentState = currentStates[index];
         if (cell.operation !== 'json_patch') {
           if (!storedCellStatesEqual(currentState, expected)) {
-            throw new CellHistoryConflictError(table, [cell.columnName]);
+            if (!storedIntegerOfRecordedReal(expected, currentState)) {
+              throw new CellHistoryConflictError(table, [cell.columnName]);
+            }
+            // Its guard holds the column to the affinity that makes them one value.
+            guardStates[index] = expected;
           }
           return recordedTarget;
         }
@@ -4046,7 +4402,7 @@ async function replayCellHistory(table, modification, direction) {
       });
 
       const writes = targetStates.map(state => buildStoredCellWrite(state, bindPlaceholder));
-      const guards = currentStates.map((state, index) => buildStoredCellPredicate(
+      const guards = guardStates.map((state, index) => buildStoredCellPredicate(
         rowCells[index].columnName,
         state,
         bindPlaceholder
@@ -4077,7 +4433,7 @@ async function replayCellHistory(table, modification, direction) {
       if ((actual?.values.length ?? 0) !== 1) {
         throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
       }
-      const exactTarget = targetStates.every((state, index) => storedCellStatesEqual(
+      const exactTarget = targetStates.every((state, index) => storedCellHoldsWrite(
         state,
         parseStoredCellState(
           actual.values[0][index * 2],
@@ -4090,6 +4446,8 @@ async function replayCellHistory(table, modification, direction) {
         throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
       }
     }
+    // Each UPDATE above changed exactly its own row.
+    if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), groups.length, groups.length);
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
     safeRollbackSavepoint(savepointName, 'replayCellHistory');
@@ -4283,11 +4641,12 @@ async function updateCellBatch(
     const savepointName = createViewSavepointName('sp_update_pk_batch');
     runSingleStatement(`SAVEPOINT ${savepointName}`);
     try {
-      assertUpdateHasNoTargetTableTriggerWrites(
+      const setsChildKeys = assertUpdateHasNoTargetTableTriggerWrites(
         table,
         updates.map(update => update.column),
         false
       );
+      const changesBefore = setsChildKeys ? readTotalChanges() : 0;
       if (!isHistoryReplay && maxEditValueBytes !== undefined) {
         for (const update of updates) {
           const metadata = await getCellMetadata({
@@ -4425,6 +4784,10 @@ async function updateCellBatch(
         }
       }
 
+      // Each row's UPDATE above changed exactly that row.
+      if (setsChildKeys) {
+        assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), updatesByRow.size, updatesByRow.size);
+      }
       runSingleStatement(`RELEASE ${savepointName}`);
       return results;
     } catch (error) {
@@ -4463,10 +4826,11 @@ async function updateCellBatch(
       }
     }
     const rowIdAliasColumn = readRowIdAliasColumn(table);
-    assertUpdateHasNoTargetTableTriggerWrites(
+    const setsChildKeys = assertUpdateHasNoTargetTableTriggerWrites(
       table,
       updates.map(update => update.column)
     );
+    const changesBefore = setsChildKeys ? readTotalChanges() : 0;
     if (
       rowIdAliasColumn !== undefined
       && updates.some(update => sqliteIdentifiersEqual(update.column, rowIdAliasColumn))
@@ -4478,6 +4842,10 @@ async function updateCellBatch(
         editLimitBytes,
         isHistoryReplay
       );
+      // Each cell's UPDATE there changed exactly its own row.
+      if (setsChildKeys) {
+        assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), updates.length, updates.length);
+      }
       runSingleStatement(`RELEASE ${savepointName}`);
       return results;
     }
@@ -4487,12 +4855,12 @@ async function updateCellBatch(
     const currentValues = new Map();
     const predicates = buildRecordIdentityPredicateChunks(rowIds, { kind: 'rowid' });
     for (const predicate of predicates) {
-      const currentResult = db.exec(
+      const currentResult = executeWithProgressHandler(() => db.exec(
         `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
         `FROM ${escapedTable} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params),
         { useBigInt: true }
-      )[0];
+      ), undefined, EDIT_STATEMENT_TIMEOUT_MS)[0];
       for (const row of currentResult?.values ?? []) {
         const values = new Map();
         columns.forEach((column, index) => values.set(column, parseStoredCellState(
@@ -4535,20 +4903,29 @@ async function updateCellBatch(
       });
       return { ...update, rowId, value: prepared.value, operation: prepared.operation };
     });
+    let updatedDirectly = 0;
     for (const update of processedUpdates) {
       const escapedColumn = escapeIdentifier(update.column);
       const sql = update.operation === 'json_patch'
         ? `UPDATE OR ABORT ${escapedTable} SET ${escapedColumn} = json_patch(COALESCE(${escapedColumn}, '{}'), ?) WHERE rowid = ?`
         : `UPDATE OR ABORT ${escapedTable} SET ${escapedColumn} = ${bindPlaceholder(update.value)} WHERE rowid = ?`;
-      db.run(sql, normalizeBindParams([update.value, update.rowId]));
+      executeWithProgressHandler(
+        () => db.run(sql, normalizeBindParams([update.value, update.rowId])),
+        undefined,
+        EDIT_STATEMENT_TIMEOUT_MS
+      );
+      if (setsChildKeys) updatedDirectly += readChangesCount();
+    }
+    if (setsChildKeys) {
+      assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), updatedDirectly, updates.length);
     }
     const remainingRowIds = new Set();
     for (const predicate of predicates) {
-      const remaining = db.exec(
+      const remaining = executeWithProgressHandler(() => db.exec(
         `SELECT CAST(rowid AS TEXT) FROM ${escapedTable} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params),
         { useBigInt: true }
-      )[0];
+      ), undefined, EDIT_STATEMENT_TIMEOUT_MS)[0];
       for (const row of remaining?.values ?? []) {
         remainingRowIds.add(String(validateRowId(row[0])));
       }
@@ -4558,12 +4935,12 @@ async function updateCellBatch(
     }
     const postValues = new Map();
     for (const predicate of predicates) {
-      const post = db.exec(
+      const post = executeWithProgressHandler(() => db.exec(
         `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
         `FROM ${escapedTable} WHERE ${predicate.sql}`,
         normalizeBindParams(predicate.params),
         { useBigInt: true }
-      )[0];
+      ), undefined, EDIT_STATEMENT_TIMEOUT_MS)[0];
       for (const row of post?.values ?? []) {
         const values = new Map();
         columns.forEach((column, index) => values.set(column, parseStoredCellState(
@@ -4670,6 +5047,7 @@ const methods = {
   closeCellReadSession,
   exportDatabase,
   exportTable,
+  probeExportStop,
   fetchTableData,
   fetchTableCount,
   fetchSchema,
@@ -4768,6 +5146,8 @@ self.onmessage = async (event) => {
   }
 
   // Execute handler
+  if (movingHeap) await movingHeap;
+  runningCalls++;
   try {
     assertCellReadSessionAllowsMethod(targetMethod);
     const result = await handler(...payload);
@@ -4801,7 +5181,7 @@ self.onmessage = async (event) => {
 
     let errorData;
     try {
-      errorData = toCellEditRpcErrorData(error);
+      errorData = toCellEditRpcErrorData(error) ?? toWebviewPayloadLimitErrorData(error);
     } catch {
       // Hostile rejection objects are reported as bounded scalar errors only.
     }
@@ -4815,8 +5195,85 @@ self.onmessage = async (event) => {
         ...(errorData ? { error: errorData } : {})
       }
     });
+  } finally {
+    runningCalls--;
+    if (runningCalls === 0) releaseGrownHeapWhenIdle();
   }
 };
+
+/**
+ * WebAssembly memory never shrinks: a statement that needed a large heap
+ * leaves the module that large while anything holds it. Past this size, and
+ * once no call runs, the connection moves to a module of its own
+ * (releaseGrownHeap) and the old one can be freed. Calls that arrive
+ * meanwhile wait for the move.
+ */
+const HEAP_RELEASE_BYTES = 512 * 1024 * 1024;
+const CONNECTION_PRAGMAS = ['foreign_keys', 'journal_mode', 'synchronous', 'cache_size', 'locking_mode', 'temp_store', 'query_only'];
+let runningCalls = 0;
+let movingHeap = null;
+let sqlJsConfig = null;
+
+function releaseGrownHeapWhenIdle() {
+  if (movingHeap || !db || !SQL || storageMode !== 'memory' || !(SQL.HEAPU8 instanceof Uint8Array)
+    || SQL.HEAPU8.length <= HEAP_RELEASE_BYTES) return;
+  const heap = SQL.HEAPU8.length;
+  movingHeap = releaseGrownHeap()
+    .then(stay => { if (stay) console.warn(`[Worker] The WebAssembly heap of ${heap} bytes is kept for now: ${stay}`); })
+    .catch(error => console.warn(`[Worker] The WebAssembly heap of ${heap} bytes is kept: ${getErrorMessage(error)}`))
+    .finally(() => { movingHeap = null; });
+}
+
+/** Why the connection cannot move to another module's instance now, or undefined. */
+function heldState() {
+  if (!db || storageMode !== 'memory') return 'the database is not held as an image';
+  if (activeCellReadSession) return 'a read session is open';
+  if (db.exec('SELECT 1 FROM temp.sqlite_schema LIMIT 1').length > 0) return 'the connection has TEMP objects';
+  if ((db.exec('PRAGMA database_list')[0]?.values.length ?? 0) > 2) return 'another database is attached';
+  try {
+    db.exec('BEGIN');
+  } catch {
+    return 'a transaction is open';
+  }
+  db.exec('ROLLBACK');
+  return undefined;
+}
+
+/** Moves the connection to a new module's instance; returns why it stayed, where it did. */
+async function releaseGrownHeap() {
+  const held = heldState();
+  if (held) return held;
+  // The glue keeps the first module it loads; loading it again starts over.
+  const previousInit = self.initSqlJs;
+  importScripts(SQL_JS_GLUE_URL);
+  const next = await self.initSqlJs(sqlJsConfig);
+  if (next === SQL || self.initSqlJs === previousInit) return 'the glue gave the same module';
+  const registerRuntime = next._sqlite_explorer_register_query_plan;
+  if (typeof registerRuntime === 'function' && registerRuntime() !== 0) return 'the runtime functions did not register';
+  const heldNow = heldState();
+  if (heldNow) return heldNow;
+  const pragmas = CONNECTION_PRAGMAS.map(pragma => [pragma, db.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0]]);
+  const opened = new next.Database(db.export());
+  try {
+    for (const [pragma, value] of pragmas) {
+      if (!(Number.isSafeInteger(value) || (typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value)))) {
+        throw new Error(`SQLite returned an invalid PRAGMA ${pragma} value`);
+      }
+      if (opened.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0] === value) continue;
+      opened.exec(`PRAGMA ${pragma} = ${typeof value === 'number' ? value : `'${value}'`}`);
+      if (opened.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0] !== value) {
+        throw new Error(`SQLite did not apply PRAGMA ${pragma} on the new instance`);
+      }
+    }
+  } catch (error) {
+    opened.close();
+    throw error;
+  }
+  db.close();
+  db = opened;
+  SQL = next;
+  return undefined;
+}
 
 // ============================================================================
 // Worker Ready

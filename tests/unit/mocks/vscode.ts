@@ -128,6 +128,7 @@ export const mockVscode = {
         showInformationMessage: (_message: string, ..._items: any[]) => Promise.resolve(),
         showWarningMessage: (_message: string, ..._items: any[]) => Promise.resolve(),
         showErrorMessage: (_message: string, ..._items: any[]) => Promise.resolve(),
+        setStatusBarMessage: (_text: string, _hideAfterTimeout?: number) => ({ dispose: () => {} }),
         showSaveDialog: (_options?: any) => Promise.resolve(),
         showOpenDialog: (_options?: any) => Promise.resolve(),
         withProgress: (_options: unknown, task: Function) => task(
@@ -140,13 +141,23 @@ export const mockVscode = {
     },
     workspace: {
         save: (uri: Uri): Promise<Uri | undefined> => Promise.resolve(uri),
+        // User settings, and settings from a workspace's own settings file,
+        // which take precedence as they do in VS Code.
         _config: new Map<string, unknown>(),
+        _workspaceConfig: new Map<string, unknown>(),
         getConfiguration: function() {
             const store = (this as any)._config as Map<string, unknown>;
+            const workspaceStore = (this as any)._workspaceConfig as Map<string, unknown>;
             return {
                 get: (key: string, defaultValue?: unknown) => {
+                    if (workspaceStore.has(key)) return workspaceStore.get(key);
                     return store.has(key) ? store.get(key) : defaultValue;
                 },
+                inspect: (key: string) => ({
+                    key,
+                    globalValue: store.get(key),
+                    workspaceValue: workspaceStore.get(key)
+                }),
                 update: () => Promise.resolve()
             };
         },

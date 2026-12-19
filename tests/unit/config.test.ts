@@ -3,12 +3,13 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { getMaximumFileSizeBytes, getQueryTimeout } from '../../src/config';
+import { getMaximumFileSizeBytes, getMaxInlineCellBytes, getQueryTimeout } from '../../src/config';
 import * as configModule from '../../src/config';
 import * as vsc from 'vscode';
 
-// Access the mock's config store
+// Access the mock's config stores: user settings and a workspace's settings file
 const configStore = (vsc.workspace as any)._config as Map<string, unknown>;
+const workspaceConfigStore = (vsc.workspace as any)._workspaceConfig as Map<string, unknown>;
 
 describe('getMaximumFileSizeBytes', () => {
   beforeEach(() => {
@@ -102,9 +103,61 @@ describe('getMaxInlineCellBytes', () => {
     configStore.set('maxInlineCellBytes', Number.POSITIVE_INFINITY);
     assert.strictEqual(accessor(), 1024 * 1024);
   });
+
+  it('takes the limit from the user settings, not from a workspace settings file', () => {
+    try {
+      workspaceConfigStore.set('maxInlineCellBytes', 16 * 1024 * 1024);
+      assert.strictEqual(getMaxInlineCellBytes(), 1024 * 1024);
+      configStore.set('maxInlineCellBytes', 4 * 1024 * 1024);
+      assert.strictEqual(getMaxInlineCellBytes(), 4 * 1024 * 1024);
+    } finally {
+      workspaceConfigStore.clear();
+    }
+  });
+});
+
+describe('getQueryTimeout scope', () => {
+  beforeEach(() => {
+    configStore.clear();
+    workspaceConfigStore.clear();
+  });
+
+  it('takes the query deadline from the user settings, not from a workspace settings file', () => {
+    try {
+      workspaceConfigStore.set('queryTimeout', 600000);
+      assert.strictEqual(getQueryTimeout(), 30000);
+      configStore.set('queryTimeout', 45000);
+      assert.strictEqual(getQueryTimeout(), 45000);
+    } finally {
+      workspaceConfigStore.clear();
+      configStore.clear();
+    }
+  });
 });
 
 describe('extension manifest', () => {
+  it('declares the inline cell limit as a setting of the user settings only', () => {
+    const manifest = JSON.parse(
+      readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    );
+    const properties = manifest.contributes.configuration.properties;
+    // VS Code reads an application-scoped setting from the user settings only,
+    // never from a workspace, folder or remote machine settings file.
+    assert.strictEqual(properties['sqliteExplorer.maxInlineCellBytes'].scope, 'application');
+    assert.strictEqual(properties['sqliteExplorer.queryTimeout'].scope, 'application');
+    // The other settings keep the default scope a workspace can set.
+    assert.strictEqual(properties['sqliteExplorer.defaultPageSize'].scope, undefined);
+  });
+
+  it('declares that it does not run in a workspace that is not trusted', () => {
+    const manifest = JSON.parse(
+      readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+    );
+    // Neither true nor 'limited': either would run the extension in
+    // Restricted Mode, where it does not run when nothing is declared.
+    assert.strictEqual(manifest.capabilities?.untrustedWorkspaces?.supported, false);
+  });
+
   it('opens GeoPackage files with the default custom editor', () => {
     const manifest = JSON.parse(
       readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')

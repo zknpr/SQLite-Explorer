@@ -91,6 +91,54 @@ static void redefine(sqlite3 *db, const char *zName, const char *zSql){
   sqlite3_free(z);
 }
 
+/* The progress handler of the count checks: stops once it has been called
+** stop_after times (never where stop_after is 0). */
+static int progress_calls = 0, stop_after = 0;
+static int progress(void *unused){
+  (void) unused;
+  progress_calls++;
+  return stop_after && progress_calls>=stop_after;
+}
+
+static void count_checks(void){
+  sqlite3 *db = 0;
+  sqlite3_stmt *pStmt = 0;
+  const char *zSql = "SELECT count(*) FROM c";
+  int rc;
+  if( sqlite3_open(":memory:", &db)!=SQLITE_OK ){
+    fail("open", ":memory:", 0);
+    return;
+  }
+  /* Small pages: about 1,600 leaves, few instructions. */
+  run(db, "PRAGMA page_size = 512");
+  run(db, "CREATE TABLE c(id INTEGER PRIMARY KEY, v BLOB)");
+  run(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) "
+          "INSERT INTO c SELECT i, zeroblob(24) FROM n");
+  /* Without a handler, and with one that never stops: the whole count. The
+  ** few instructions of the statement stay below 200, so every call is the
+  ** count's own. */
+  expect(db, zSql, "20000;");
+  sqlite3_progress_handler(db, 200, progress, 0);
+  progress_calls = 0;
+  stop_after = 0;
+  expect(db, zSql, "20000;");
+  if( progress_calls<4 ) fail("the count must call the progress handler", zSql, 0);
+  /* A handler that asks to stop: the count ends with SQLITE_INTERRUPT. */
+  progress_calls = 0;
+  stop_after = 2;
+  if( sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0)!=SQLITE_OK ){
+    fail("query must compile", zSql, sqlite3_errmsg(db));
+  }else{
+    rc = sqlite3_step(pStmt);
+    if( rc!=SQLITE_INTERRUPT ) fail("a count the progress handler stops must be interrupted", zSql, sqlite3_errstr(rc));
+    sqlite3_finalize(pStmt);
+  }
+  /* The connection is usable afterwards. */
+  stop_after = 0;
+  expect(db, zSql, "20000;");
+  sqlite3_close(db);
+}
+
 static const char *INDEX_REFUSAL = "depends on a math function";
 static const char *TABLE_REFUSAL = "stores a generated column that depends on a math function";
 
@@ -240,6 +288,10 @@ int main(void){
   expect(db, "SELECT count(*) FROM p", "2;");
 
   sqlite3_close(db);
+
+  /* A count of a whole table calls the progress handler every nProgressOps
+  ** pages; one that asks to stop ends it as it ends any other statement. */
+  count_checks();
   if( failures ){
     fprintf(stderr, "%d math schema check(s) failed\n", failures);
     return 1;

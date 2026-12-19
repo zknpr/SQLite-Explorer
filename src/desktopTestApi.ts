@@ -4,6 +4,8 @@ import { ExtensionId } from './config';
 import type { CellValue, ExportOptions, QueryResultSet, RecordId } from './core/types';
 import {
   DatabaseDocument,
+  historyCallbacksCalled,
+  runAgainForTests,
   type DesktopTestDocumentState
 } from './databaseModel';
 import { DocumentRegistry } from './documentRegistry';
@@ -13,6 +15,7 @@ import { exportTableToLocalFileForTests } from './tableExporter';
 import {
   nativeRequestsLeftToV8,
   setDesktopTestDatabaseBackend,
+  setDesktopTestEditLimitMs,
   setDesktopTestPagedOpenThresholdBytes
 } from './workerFactory';
 
@@ -26,8 +29,24 @@ export interface DesktopTestApi extends vsc.Disposable {
   readonly version: 1;
   setBackend(backend: 'native' | 'wasm'): void;
   setPagedOpenThresholdBytes(thresholdBytes: number | undefined): void;
+  /** The limit of an edit statement for documents opened from now on, on both engines. */
+  setEditLimitMs(limitMs: number | undefined): void;
+  /**
+   * Answers the next questions whether to run an edit again without a time
+   * limit with these buttons, in order (undefined: dismissed), and records
+   * each one asked; undefined: VS Code shows them.
+   */
+  answerQuestions(answers: Array<string | undefined> | undefined): void;
+  /** The modal warnings asked since answerQuestions. */
+  questionsAsked(): string[];
+  /** Presses Cancel on the next edit run again without a time limit this long after it starts. */
+  cancelProgressAfter(milliseconds: number | undefined): void;
+  /** How often VS Code has called an edit's Undo and Redo. */
+  historyCallbacks(): { undoCalls: number; redoCalls: number };
   /** How many requests to the native engine were written by the editor's V8, not by the extension. */
   nativeRequestsLeftToV8(): number;
+  /** The folder of the extension's storage on this machine (`globalStorageUri`). */
+  readonly globalStorage: string;
   inspectDocument(uri: string): Promise<DesktopTestDocumentSnapshot | null>;
   inspectLifecycle(documentId: string): DesktopTestDocumentSnapshot | null;
   openCustomDocument(
@@ -45,6 +64,8 @@ export interface DesktopTestApi extends vsc.Disposable {
     value: CellValue
   ): Promise<RecordId | void>;
   setPragma(target: string, pragma: string, value: CellValue): Promise<void>;
+  deleteColumns(target: string, table: string, columns: string[]): Promise<unknown>;
+  deleteRows(target: string, table: string, rowIds: RecordId[]): Promise<unknown>;
   save(target: string): Promise<void>;
   revert(target: string): Promise<void>;
   backup(target: string, destination: string): Promise<string>;
@@ -74,7 +95,10 @@ class DesktopTestController implements DesktopTestApi {
   #nextDocumentId = 1;
   #disposed = false;
 
+  readonly globalStorage: string;
+
   constructor(context: vsc.ExtensionContext) {
+    this.globalStorage = context.globalStorageUri.fsPath;
     this.#provider = new DatabaseEditorProvider(
       `${ExtensionId}.view`,
       context,
@@ -103,6 +127,32 @@ class DesktopTestController implements DesktopTestApi {
       throw new Error('Close every database document before changing the desktop test paging threshold');
     }
     setDesktopTestPagedOpenThresholdBytes(thresholdBytes);
+  }
+
+  setEditLimitMs(limitMs: number | undefined): void {
+    this.#assertActive();
+    setDesktopTestEditLimitMs(limitMs);
+  }
+
+  answerQuestions(answers: Array<string | undefined> | undefined): void {
+    this.#assertActive();
+    runAgainForTests.answers = answers && [...answers];
+    runAgainForTests.asked = [];
+  }
+
+  questionsAsked(): string[] {
+    this.#assertActive();
+    return [...runAgainForTests.asked];
+  }
+
+  cancelProgressAfter(milliseconds: number | undefined): void {
+    this.#assertActive();
+    runAgainForTests.cancelAfterMs = milliseconds;
+  }
+
+  historyCallbacks(): { undoCalls: number; redoCalls: number } {
+    this.#assertActive();
+    return { ...historyCallbacksCalled };
   }
 
   async inspectDocument(uri: string): Promise<DesktopTestDocumentSnapshot | null> {
@@ -161,6 +211,14 @@ class DesktopTestController implements DesktopTestApi {
     await this.#resolveDocument(target).hostBridge.setPragma(pragma, value);
   }
 
+  async deleteColumns(target: string, table: string, columns: string[]): Promise<unknown> {
+    return this.#resolveDocument(target).hostBridge.deleteColumns(table, columns);
+  }
+
+  async deleteRows(target: string, table: string, rowIds: RecordId[]): Promise<unknown> {
+    return this.#resolveDocument(target).hostBridge.deleteRows(table, rowIds);
+  }
+
   async save(target: string): Promise<void> {
     await this.#resolveDocument(target).save(this.#cancellation.token);
   }
@@ -198,6 +256,10 @@ class DesktopTestController implements DesktopTestApi {
     this.#disposed = true;
     setDesktopTestDatabaseBackend(undefined);
     setDesktopTestPagedOpenThresholdBytes(undefined);
+    setDesktopTestEditLimitMs(undefined);
+    runAgainForTests.answers = undefined;
+    runAgainForTests.asked = [];
+    runAgainForTests.cancelAfterMs = undefined;
     for (const document of new Set(this.#handles.values())) {
       document.dispose().catch(error => {
         GlobalOutputChannel?.appendLine(

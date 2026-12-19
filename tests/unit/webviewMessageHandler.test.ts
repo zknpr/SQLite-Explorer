@@ -1,6 +1,7 @@
 import { describe, it, mock } from 'node:test';
 import assert from 'node:assert';
 import { WebviewMessageHandler } from '../../src/webviewMessageHandler';
+import { FOLDER_REPLACED, FOLDER_REPLACED_SHORT } from '../../src/folderAccess';
 import {
     MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
     MAX_WEBVIEW_BINARY_VALUE_BYTES,
@@ -332,6 +333,27 @@ describe('WebviewMessageHandler', () => {
                 errorMessage: 'Unknown error'
             }
         });
+    });
+
+    it('answers a request refused for the database\'s folder with a short message', async () => {
+        const posted = nextPostedMessage();
+        const handler = new WebviewMessageHandler(
+            posted.postMessage,
+            { ping: async () => { throw new Error(`[queryPacked] The folder of 'items.db'${FOLDER_REPLACED}`); } } as unknown as import('../../src/hostBridge').HostBridge
+        );
+        handler.handleMessage({
+            channel: 'rpc',
+            content: { kind: 'invoke', messageId: 'folder-refusal', targetMethod: 'ping', payload: [] }
+        });
+        const message = await posted.promise as { content: { errorMessage: string } };
+        assert.strictEqual(message.content.errorMessage, FOLDER_REPLACED_SHORT);
+        // Control: another failure keeps its own message.
+        const other = nextPostedMessage();
+        new WebviewMessageHandler(
+            other.postMessage,
+            { ping: async () => { throw new Error("The folder of 'items.db' is busy"); } } as unknown as import('../../src/hostBridge').HostBridge
+        ).handleMessage({ channel: 'rpc', content: { kind: 'invoke', messageId: 'other', targetMethod: 'ping', payload: [] } });
+        assert.strictEqual((await other.promise as { content: { errorMessage: string } }).content.errorMessage, "The folder of 'items.db' is busy");
     });
 
     it('invokes a legacy RPC method exactly once', () => {

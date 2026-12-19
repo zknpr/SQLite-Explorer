@@ -6,8 +6,12 @@ This lane tests the exact minimum version in the `engines.vscode` caret pin.
 The runner downloads/caches that version, then checks the selected application's
 actual `resources/app/package.json` version before launching. An app may update
 inside a cache directory that still carries its old version name; that mismatch
-now fails with the expected and actual versions. The runner does not delete or
-reinstall an app to resolve drift.
+now fails with the expected and actual versions, and names the downloaded folder
+to remove where the app in it changed after the download. The runner does not
+delete or reinstall an app itself. `npm run test:desktop:stable` checks the app it
+downloads against the release its folder is named for. Before any test, the suite
+logs the running editor's VS Code, Electron, Node, V8 and SQLite versions and stops
+unless that VS Code version is the one the runner verified.
 
 To use a fresh app already on disk, set `VSCODE_TEST_EXECUTABLE_PATH` to its desktop
 executable when running `npm run test:desktop`. On macOS this is the file inside

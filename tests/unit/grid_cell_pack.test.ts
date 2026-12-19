@@ -792,3 +792,93 @@ describe('row-packed grid pages on the native engine', () => {
         }
     });
 });
+
+// Each row's preview is at most the window's bytes. The last row is the
+// control: valid UTF-8 longer than the window keeps its character window.
+const MALFORMED_TEXT_BYTES = 5001;
+const MALFORMED_SQL = 'CREATE TABLE m (id INTEGER PRIMARY KEY, t TEXT);\n' +
+    'WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 4) ' +
+    `INSERT INTO m (id, t) SELECT id, CAST(x'c3${'80'.repeat(MALFORMED_TEXT_BYTES - 1)}' AS TEXT) FROM n;\n` +
+    `INSERT INTO m (id, t) VALUES (5, CAST(x'${'c3a9'.repeat(400)}' AS TEXT))`;
+const MALFORMED_OPTIONS: TableQueryOptions = { columns: ['rowid', 'id', 't'], limit: 10, offset: 0, maxInlineCellBytes: WINDOW };
+
+/** exact: the preview is sql.js's decoding of the value's first WINDOW bytes. */
+function assertPreviewsWithinWindow(page: QueryResultSet, label: string, exact: boolean) {
+    const column = page.headers.indexOf('t');
+    assert.equal(page.rows.length, 5, label);
+    for (let row = 0; row < 4; row++) {
+        const preview = page.rows[row][column];
+        assert.equal(typeof preview, 'string', `${label}, row ${row}`);
+        if (exact) assert.equal(preview, 'À' + '\uFFFD'.repeat(WINDOW - 2), `${label}, row ${row}`);
+        else assert.ok((preview as string).length <= WINDOW, `${label}, row ${row}: ${(preview as string).length} units`);
+        assert.deepEqual(page.oversizedCells?.[row]?.[column], { storageClass: 'text', byteLength: MALFORMED_TEXT_BYTES },
+            `${label}, row ${row}`);
+    }
+    assert.equal(page.rows[4][column], 'é'.repeat(WINDOW / 4), `${label}: valid UTF-8 keeps its character window`);
+    assert.deepEqual(page.oversizedCells?.[4]?.[column], { storageClass: 'text', byteLength: 800 }, label);
+}
+
+describe('TEXT previews of malformed UTF-8', () => {
+    it('stay within the cell window on WASM, packed or not, with or without the helpers', async () => {
+        const { engine, pageSql } = await openEngine(MALFORMED_SQL);
+        try {
+            const { pages, used } = await fetchAllModes(engine, pageSql, 'm', MALFORMED_OPTIONS);
+            assert.equal(used.off, 'helpers');
+            assert.equal(used.wrapped, 'wrapped');
+            assertSamePages(pages, 'malformed TEXT');
+            assertPreviewsWithinWindow(pages.off, 'helpers', true);
+            (engine as any).hasCellHelpers = false;
+            pageSql.length = 0;
+            const sqlPage = await engine.fetchTableData('m', structuredClone(MALFORMED_OPTIONS));
+            assert.ok(!pageSql.some(sql => sql.includes('sqlite_explorer_cell_preview(') || sql.includes(PACK)),
+                'the page used SQL containment');
+            assert.deepStrictEqual(sqlPage, pages.off);
+        } finally {
+            engine.shutdown();
+        }
+    });
+
+    it('come back NULL from the bounded packed statement only past the window', async () => {
+        const { engine } = await openEngine(MALFORMED_SQL);
+        try {
+            const { sql } = buildSelectQuery('m', MALFORMED_OPTIONS);
+            const query = buildCellContainmentQuery(sql, 3, MALFORMED_OPTIONS, [0, 1, 2], 'checked', true, true);
+            const instance = (engine as any).instance;
+            const chunks = (statementSql: string) => {
+                const statement = instance.prepare(statementSql);
+                const values: unknown[] = [];
+                try {
+                    while (statement.step()) values.push(statement.get()[0]);
+                } finally {
+                    statement.free();
+                }
+                return values;
+            };
+            const bounded = chunks(buildCellPackWrappedQuery(sql, query, true, true));
+            const unbounded = chunks(buildCellPackWrappedQuery(sql, query, true));
+            assert.ok(unbounded.slice(0, 4).every(chunk => chunk instanceof Uint8Array && chunk.byteLength > MALFORMED_TEXT_BYTES));
+            assert.deepEqual(bounded.map(chunk => chunk === null), [true, true, true, true, false]);
+            assert.deepStrictEqual(bounded[4], unbounded[4]);
+        } finally {
+            engine.shutdown();
+        }
+    });
+
+    it('stay within the cell window on the native engine, packed or not', async (context) => {
+        if (!bundledNativeBinary()) return context.skip(`no bundled txiki worker for ${process.platform}-${process.arch}`);
+        const backend = await openNative(MALFORMED_SQL);
+        try {
+            const { pages, reads } = await fetchNativeBoth(backend.ops, 'm', MALFORMED_OPTIONS);
+            assert.equal(reads.off, 'queryNumeric');
+            assert.equal(reads.packed, 'packed, then queryNumeric');
+            assert.ok(backend.logs.some(line => line.includes('holds a TEXT preview longer than its cell window')),
+                backend.logs.join('\n'));
+            assert.deepStrictEqual(pages.packed, pages.off);
+            // txiki decodes malformed bytes in its own way; each byte still
+            // gives at most one UTF-16 unit.
+            assertPreviewsWithinWindow(pages.off, 'native', false);
+        } finally {
+            backend.dispose();
+        }
+    });
+});

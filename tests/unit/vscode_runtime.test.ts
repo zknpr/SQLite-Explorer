@@ -13,6 +13,8 @@ interface RuntimeHelpers {
     assertRuntimeVersion(executablePath: string, expectedVersion: string): string;
 }
 
+const versionVariable = 'SQLITE_EXPLORER_DESKTOP_VSCODE_VERSION';
+
 const helpers = () => import(pathToFileURL(helperPath).href) as Promise<RuntimeHelpers>;
 
 function temporaryDirectory(t: TestContext): string {
@@ -64,7 +66,7 @@ export async function runTests(options) {
 `);
     const launchMarker = path.join(directory, 'launched.json');
     const downloadMarker = path.join(directory, 'downloaded.txt');
-    const run = (cachedExecutable: string, override?: string) => {
+    const run = (cachedExecutable: string, override?: string, args: string[] = []) => {
         const env: NodeJS.ProcessEnv = {
             ...process.env,
             CACHED_EXECUTABLE: cachedExecutable,
@@ -80,7 +82,7 @@ export async function runTests(options) {
             env.VSCODE_TEST_EXECUTABLE_PATH = override;
             env.FORBID_DOWNLOAD = '1';
         }
-        return spawnSync(process.execPath, [path.join(fakeRepo, 'scripts/run-desktop-tests.mjs')], {
+        return spawnSync(process.execPath, [path.join(fakeRepo, 'scripts/run-desktop-tests.mjs'), ...args], {
             cwd: fakeRepo, env, encoding: 'utf8', timeout: 10_000
         });
     };
@@ -97,13 +99,68 @@ it('desktop launcher refuses a cache named 1.110.0 whose application actually re
     assert.equal(fs.readFileSync(path.join(app.application, 'package.json'), 'utf8'), '{"version":"1.135.0"}');
 });
 
+it('desktop launcher names the downloaded folder to remove when its application changed after the download', t => {
+    const f = launcherFixture(t);
+    const folder = path.join(f.directory, '.vscode-test/vscode-darwin-arm64-1.110.0');
+    const app = makeApplication(folder, 'mac', '1.135.0');
+    const cached = f.run(app.executable);
+    assert.notEqual(cached.status, 0);
+    assert.ok(cached.stderr.includes(`remove ${fs.realpathSync(folder)}`), cached.stderr);
+    assert.equal(fs.existsSync(folder), true, 'the launcher only names the folder');
+
+    // Control: an executable outside a folder of the downloader's naming is not one to remove.
+    const installed = makeApplication(path.join(f.directory, 'installed app'), 'linux', '1.135.0');
+    const named = f.run(path.join(f.directory, 'unused cache'), installed.executable);
+    assert.notEqual(named.status, 0);
+    assert.doesNotMatch(named.stderr, /\bremove\b/i);
+    assert.match(named.stderr, /VSCODE_TEST_EXECUTABLE_PATH/);
+});
+
+it('names no folder to remove when the folder was downloaded for another version than the one expected', async t => {
+    const { assertRuntimeVersion } = await helpers();
+    const app = makeApplication(path.join(temporaryDirectory(t), 'vscode-linux-x64-1.135.0'), 'linux', '1.135.0');
+    assert.throws(() => assertRuntimeVersion(app.executable, '1.110.0'), (error: Error) => {
+        assert.match(error.message, /expected 1\.110\.0, actual 1\.135\.0/);
+        assert.doesNotMatch(error.message, /\bremove\b/i);
+        return true;
+    });
+});
+
+it('desktop launcher checks the application it downloaded for stable against the release its folder names', t => {
+    const f = launcherFixture(t);
+    const updated = makeApplication(path.join(f.directory, '.vscode-test/vscode-darwin-arm64-1.150.0'), 'mac', '1.151.0');
+    const refused = f.run(updated.executable, undefined, ['--vscode', 'stable']);
+    assert.notEqual(refused.status, 0, 'a stable download that changed in place must not launch');
+    assert.match(refused.stderr, /expected 1\.150\.0, actual 1\.151\.0/);
+    assert.equal(fs.existsSync(f.launchMarker), false);
+    assert.equal(fs.readFileSync(f.downloadMarker, 'utf8'), 'stable');
+
+    // Control: the release the folder names launches, and the extension host is told that version.
+    const fresh = makeApplication(path.join(f.directory, '.vscode-test/vscode-linux-x64-1.150.0'), 'linux', '1.150.0');
+    const launched = f.run(fresh.executable, undefined, ['--vscode', 'stable']);
+    assert.equal(launched.status, 0, launched.stderr);
+    assert.match(launched.stdout, /Verified VS Code 1\.150\.0/);
+    assert.equal(JSON.parse(fs.readFileSync(f.launchMarker, 'utf8')).extensionTestsEnv?.[versionVariable], '1.150.0');
+});
+
+it('desktop launcher refuses a stable download whose folder does not name a release', t => {
+    const f = launcherFixture(t);
+    const app = makeApplication(path.join(f.directory, 'somewhere else'), 'linux', '1.150.0');
+    const result = f.run(app.executable, undefined, ['--vscode', 'stable']);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /stable/);
+    assert.equal(fs.existsSync(f.launchMarker), false);
+});
+
 it('desktop launcher accepts an explicitly selected exact-version executable without downloading', t => {
     const f = launcherFixture(t);
     const app = makeApplication(path.join(f.directory, 'fresh app'), 'mac', '1.110.0');
     const result = f.run(path.join(f.directory, 'unused cache'), app.executable);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(fs.existsSync(f.downloadMarker), false);
-    assert.equal(JSON.parse(fs.readFileSync(f.launchMarker, 'utf8')).vscodeExecutablePath, app.executable);
+    const options = JSON.parse(fs.readFileSync(f.launchMarker, 'utf8'));
+    assert.equal(options.vscodeExecutablePath, app.executable);
+    assert.equal(options.extensionTestsEnv?.[versionVariable], '1.110.0', 'the extension host is told the version the launcher verified');
 });
 
 it('desktop launcher rejects drift in an explicit executable without launching or replacing the application', t => {

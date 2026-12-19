@@ -14,21 +14,23 @@ import type { ModificationTracker } from './undo-history';
  * @param tracker - Deserialized hot-exit modification tracker
  * @param engineKind - Active database engine type
  * @param signal - Optional cancellation signal checked between revert/replay steps
+ * @returns Whether the connection enforces foreign keys after a WebAssembly
+ *   replay; undefined where nothing was replayed
  */
 export async function reconcileRestoredDatabase(
   databaseOps: DatabaseOperations,
   tracker: ModificationTracker<LabeledModification>,
   engineKind: 'wasm' | 'native',
   signal?: AbortSignal
-): Promise<void> {
+): Promise<boolean | undefined> {
   if (engineKind === 'native') {
-    return;
+    return undefined;
   }
 
   const revertSeq = tracker.getCheckpointRevertSequence();
   const forward = tracker.getUncommittedEntries();
   if (revertSeq.length === 0 && forward.length === 0) {
-    return;
+    return undefined;
   }
 
   // Revert saved-then-undone entries first to move the restored bytes back to
@@ -42,13 +44,47 @@ export async function reconcileRestoredDatabase(
   // deleted rows/columns entirely. A mid-sequence failure instead propagates to
   // the caller (`DatabaseDocument.create`), which opens the document read-only
   // and re-restores from the unchanged backup on the next open.
+  //
+  // Each entry runs with foreign keys as it was made: off where it is marked,
+  // and for every entry of a backup that records no session setting. The
+  // setting changes only between the engine's transactions, where SQLite
+  // applies it. The session then goes on with the setting it had, or, after
+  // an older backup, with the one the connection opened with.
+  const recorded = tracker.backupForeignKeys;
+  const madeWith = (entry: LabeledModification): boolean => recorded !== undefined && entry.foreignKeysOff !== true;
+  const opened = await readForeignKeysEnforced(databaseOps);
+  let current = opened;
+  const use = async (enforced: boolean): Promise<void> => {
+    if (enforced === current) return;
+    await databaseOps.executeQuery(`PRAGMA foreign_keys = ${enforced ? 'ON' : 'OFF'}`);
+    if (await readForeignKeysEnforced(databaseOps) !== enforced) {
+      throw new Error('Unable to set PRAGMA foreign_keys for history replay');
+    }
+    current = enforced;
+  };
   for (const entry of revertSeq) {
     signal?.throwIfAborted();
+    await use(madeWith(entry));
     await databaseOps.undoModification(entry);
   }
-  if (forward.length > 0) {
-    await databaseOps.applyModifications(forward, signal);
+  for (let start = 0; start < forward.length;) {
+    const enforced = madeWith(forward[start]);
+    let end = start + 1;
+    while (end < forward.length && madeWith(forward[end]) === enforced) end++;
+    signal?.throwIfAborted();
+    await use(enforced);
+    await databaseOps.applyModifications(forward.slice(start, end), signal);
+    start = end;
   }
+  await use(recorded === undefined ? opened : recorded === 1);
+  return current;
+}
+
+/** Whether the connection enforces foreign keys (PRAGMA foreign_keys). */
+export async function readForeignKeysEnforced(databaseOps: DatabaseOperations): Promise<boolean> {
+  const value = Number((await databaseOps.executeQuery('PRAGMA foreign_keys'))[0]?.rows[0]?.[0]);
+  if (value !== 0 && value !== 1) throw new Error('SQLite returned an invalid foreign_keys value');
+  return value === 1;
 }
 
 /**

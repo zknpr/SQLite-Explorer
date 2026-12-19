@@ -15,6 +15,12 @@ import {
 } from '../../src/nativeWorker';
 import { NO_FILE_SYMLINKS } from './helpers/symlinks';
 
+/** A save's answer: whether its engine must reopen, and the file now at `target`. */
+function answerFor(target: string, requiresReopen: boolean) {
+  const now = fs.statSync(target, { bigint: true });
+  return { requiresReopen, installed: { dev: now.dev, ino: now.ino } };
+}
+
 async function withScratchDirectory(
   run: (directory: string) => Promise<void>
 ): Promise<void> {
@@ -123,7 +129,7 @@ describe('atomic engine writeToFile integration', () => {
 
         assert.deepStrictEqual(
           await engine.writeToFile(targetPath),
-          { requiresReopen: false }
+          answerFor(targetPath, false)
         );
         await assertRealSqliteFile(targetPath);
         assert.deepStrictEqual(
@@ -137,7 +143,7 @@ describe('atomic engine writeToFile integration', () => {
         );
         assert.deepStrictEqual(
           await engine.writeToFile(targetPath),
-          { requiresReopen: false }
+          answerFor(targetPath, false)
         );
         await assertRealSqliteFile(targetPath);
         assert.deepStrictEqual(
@@ -266,8 +272,9 @@ describe('atomic engine writeToFile integration', () => {
         assert.deepStrictEqual(
           writtenModes.map(mode => mode.toString(8)),
           // A new target has no mode to protect: it gets the umask default,
-          // as the final file always did.
-          ['600', '600', '644']
+          // as the final file always did. On macOS once it has the entries
+          // of its folder: until then it is owner-only.
+          ['600', '600', process.platform === 'darwin' ? '600' : '644']
         );
         assert.strictEqual((await fs.promises.stat(privateTarget)).mode & 0o777, 0o600);
         assert.strictEqual((await fs.promises.stat(sharedTarget)).mode & 0o777, 0o644);
@@ -368,7 +375,7 @@ describe('atomic engine writeToFile integration', () => {
         );
 
         const saveAsResult = await engine.writeToFile(targetPath);
-        assert.deepStrictEqual(saveAsResult, { requiresReopen: false });
+        assert.deepStrictEqual(saveAsResult, answerFor(targetPath, false));
         await assertRealSqliteFile(targetPath);
         assert.deepStrictEqual(
           await querySavedFile(targetPath, 'SELECT id, value FROM native_saved'),
@@ -436,7 +443,7 @@ describe('atomic engine writeToFile integration', () => {
           "UPDATE native_saved SET value = 'native-wal' WHERE id = 1"
         );
         const sameSourceResult = await engine.writeToFile(sourcePath);
-        assert.deepStrictEqual(sameSourceResult, { requiresReopen: true });
+        assert.deepStrictEqual(sameSourceResult, answerFor(sourcePath, true));
         if (!NO_FILE_SYMLINKS) {
           assert.strictEqual((await fs.promises.lstat(sourceAliasPath)).isSymbolicLink(), true);
         }
@@ -444,7 +451,7 @@ describe('atomic engine writeToFile integration', () => {
 
         if (!NO_FILE_SYMLINKS) {
           const aliasResult = await engine.writeToFile(sourceAliasPath);
-          assert.deepStrictEqual(aliasResult, { requiresReopen: true });
+          assert.deepStrictEqual(aliasResult, answerFor(sourceAliasPath, true));
           assert.strictEqual((await fs.promises.lstat(sourceAliasPath)).isSymbolicLink(), true);
           assert.strictEqual(await fs.promises.readlink(sourceAliasPath), path.basename(sourcePath));
         }
@@ -547,7 +554,7 @@ describe('atomic engine writeToFile integration', () => {
             + 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1024) '
             + 'INSERT INTO secret SELECT randomblob(65536) FROM n'
           );
-          assert.deepStrictEqual(await engine.writeToFile(targetPath), { requiresReopen: false });
+          assert.deepStrictEqual(await engine.writeToFile(targetPath), answerFor(targetPath, false));
         } finally {
           saving = false;
           await watcher;

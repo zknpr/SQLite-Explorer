@@ -140,6 +140,37 @@ export function assertStoredCellState(
   });
 }
 
+/**
+ * From SQLite 3.55 a column of INTEGER or NUMERIC affinity stores a REAL -2^63
+ * as INTEGER -2^63 whenever its row is written; earlier versions kept the REAL.
+ * History read from a file such a version wrote can hold the REAL, which the
+ * row holds as that INTEGER once anything writes it: there the two are one
+ * value. In a column of any other affinity they stay two.
+ */
+export function isSmallestInt64Real(state: StoredCellState | undefined): boolean {
+  return state?.storageClass === 'real' && state.value === -(2 ** 63);
+}
+
+/**
+ * Whether history recorded that REAL and the cell stores that INTEGER. Only SQL
+ * sees the column's affinity, so a caller that accepts this before a write
+ * guards the write with buildStoredCellPredicate of the recorded state, which
+ * matches the INTEGER in a column of INTEGER or NUMERIC affinity only.
+ */
+export function storedIntegerOfRecordedReal(recorded: StoredCellState, stored: StoredCellState): boolean {
+  return isSmallestInt64Real(recorded)
+    && stored.storageClass === 'integer'
+    && stored.value === -9223372036854775808n;
+}
+
+/**
+ * Whether a cell holds the state just written to it: exactly, or as the
+ * INTEGER that only the column's affinity makes of a REAL -2^63.
+ */
+export function storedCellHoldsWrite(written: StoredCellState, stored: StoredCellState): boolean {
+  return storedCellStatesEqual(written, stored) || storedIntegerOfRecordedReal(written, stored);
+}
+
 export function storedCellStatesEqual(left: StoredCellState, right: StoredCellState): boolean {
   if (left.storageClass !== right.storageClass) return false;
   if (left.storageClass === 'text') {
@@ -205,7 +236,8 @@ export function buildStoredCellWrite(
     case 'integer':
       return { sql: integerPlaceholder(state.value, bindPlaceholder), params: [state.value] };
     case 'real':
-      // sql.js binds -0 as INTEGER 0, which CAST makes +0.0.
+      // Both engines bind -0 as INTEGER 0 (sql.js; bindableParams in
+      // natives/native-worker.js), which CAST makes +0.0.
       return Object.is(state.value, -0)
         ? { sql: '-0.0', params: [] }
         : { sql: 'CAST(? AS REAL)', params: [state.value] };
@@ -244,11 +276,19 @@ export function buildStoredCellPredicate(
         params: [state.value]
       };
     }
-    case 'real':
+    case 'real': {
+      const real = `typeof(${escaped}) = 'real' AND ${escaped} IS CAST(? AS REAL)`;
+      if (!isSmallestInt64Real(state)) return { sql: real, params: [state.value] };
+      // The INTEGER that a column of INTEGER or NUMERIC affinity makes of it
+      // (see isSmallestInt64Real). A text literal has no affinity, so the
+      // comparison takes the column's: only a numeric one reads the text as
+      // that INTEGER, and a REAL column holds no INTEGER. A number, or a CAST,
+      // would also match the INTEGER in a column without affinity.
       return {
-        sql: `typeof(${escaped}) = 'real' AND ${escaped} IS CAST(? AS REAL)`,
+        sql: `((${real}) OR (typeof(${escaped}) = 'integer' AND ${escaped} = '-9223372036854775808'))`,
         params: [state.value]
       };
+    }
     case 'text':
       return {
         sql: `typeof(${escaped}) = 'text' AND CAST(${escaped} AS BLOB) = CAST(? AS BLOB)`,

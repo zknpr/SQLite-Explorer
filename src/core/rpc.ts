@@ -13,6 +13,10 @@ import {
   fromCellEditRpcErrorData,
   toCellEditRpcErrorData
 } from './cell-edit-policy';
+import {
+  fromWebviewPayloadLimitErrorData,
+  toWebviewPayloadLimitErrorData
+} from './webview-transport';
 
 // ============================================================================
 // Message Protocol Types
@@ -139,6 +143,7 @@ export class InvocationTimeoutError extends Error {
 const PRIVATE_MARKER_LEAD = '\u001e';
 const INVOCATION_TIMEOUT_ERROR_TEXT_PREFIX = PRIVATE_MARKER_LEAD + 'SQLiteExplorerInvocationTimeout:';
 const CELL_EDIT_ERROR_TEXT_PREFIX = PRIVATE_MARKER_LEAD + 'SQLiteExplorerCellEditPolicy:';
+const PAYLOAD_LIMIT_ERROR_TEXT_PREFIX = PRIVATE_MARKER_LEAD + 'SQLiteExplorerPayloadLimit:';
 const MAX_INVOCATION_ERROR_MESSAGE_LENGTH = 8192;
 
 function boundInvocationErrorMessage(message: string): string {
@@ -170,6 +175,10 @@ function serializeInvocationError(error: unknown): string {
     if (cellEditError) {
       return CELL_EDIT_ERROR_TEXT_PREFIX + JSON.stringify(cellEditError);
     }
+    const payloadLimitError = toWebviewPayloadLimitErrorData(error);
+    if (payloadLimitError) {
+      return PAYLOAD_LIMIT_ERROR_TEXT_PREFIX + JSON.stringify(payloadLimitError);
+    }
     const message = boundInvocationErrorMessage(
       error instanceof Error ? error.message : String(error)
     );
@@ -200,6 +209,17 @@ function deserializeInvocationError(errorText: string): Error {
     try {
       const payload = JSON.parse(errorText.slice(CELL_EDIT_ERROR_TEXT_PREFIX.length));
       const typed = fromCellEditRpcErrorData(payload);
+      if (typed) return typed;
+    } catch {
+      // A malformed private marker remains an ordinary remote failure.
+    }
+    return new Error(errorText);
+  }
+
+  if (errorText.startsWith(PAYLOAD_LIMIT_ERROR_TEXT_PREFIX)) {
+    try {
+      const payload = JSON.parse(errorText.slice(PAYLOAD_LIMIT_ERROR_TEXT_PREFIX.length));
+      const typed = fromWebviewPayloadLimitErrorData(payload);
       if (typed) return typed;
     } catch {
       // A malformed private marker remains an ordinary remote failure.

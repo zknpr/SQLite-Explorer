@@ -45,6 +45,18 @@ export const NATIVE_VARIANTS = Object.freeze([
     binary: 'tjs.exe',
     platform: 'win32',
     arch: 'x64'
+  }),
+  // Windows on Arm gets the x86_64 runtime for a save's lock and copy only
+  // (nativeBinaryPathFor in src/nativeRuntime.ts): Windows 11 on Arm runs it
+  // under its x64 emulation. Where it cannot be started (Windows 10 on Arm has
+  // no x64 emulation), saves take the lock in the extension host, as in the
+  // universal package.
+  Object.freeze({
+    target: 'win32-arm64',
+    triple: 'x86_64-windows',
+    binary: 'tjs.exe',
+    platform: 'win32',
+    arch: 'arm64'
   })
 ]);
 

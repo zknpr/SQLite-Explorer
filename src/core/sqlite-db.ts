@@ -37,9 +37,14 @@ import type {
   QueryReadSession,
   OversizedCellMetadata,
   DatabaseWriteResult,
+  SaveDestination,
   ColumnDropTableState
 } from './types';
+import path from 'path';
+
 import { getNodeFs } from './platform/fs';
+import { holdFolder, type HeldFolder } from '../folderAccess';
+import { notAFile, openJournalName } from './journal-name';
 import {
   captureDatabaseFileGeneration,
   type DatabaseFileGeneration
@@ -47,6 +52,7 @@ import {
 import {
   registerWasmPackHeap,
   WasmDatabaseEngine,
+  wasmHeapRelease,
   type WasmPackHeap,
   type WasmDatabaseInstance,
   type WasmEngineModule,
@@ -55,8 +61,12 @@ import {
   type WasmQueryCancellation
 } from './engine/wasm/WasmDatabaseEngine';
 import { createChunkedReadCache } from './chunked-read-cache';
+import { startKeepingByteOrderMarks } from './sqljs-text-decoder';
 import { resolvePagedExactCountMaxFileBytes } from './paged-count';
 import { Transfer } from './rpc';
+import { EDIT_METHODS_WITHOUT_LIMIT } from './edit-limit';
+import { openForReading, openForReadingSync, openRetryDeadline } from './open-without-waiting';
+import { closeHandleHere, closeHere } from '../heldLocks';
 import type {
   PagedFileIdentity,
   PagedWritableOverlaySnapshot
@@ -93,6 +103,23 @@ export async function createDatabaseEngine(
   config: DatabaseInitConfig,
   logger?: WasmEngineLogHandler
 ): Promise<DatabaseInitResult> {
+  const wasm = { wasmBinary: config.wasmBinary, resourceMap: config.resourceMap };
+  const SqlJsModule = await loadWasmModule(wasm);
+  const opened = await createEngineFromModule(SqlJsModule, config, logger);
+  if (opened.storage !== 'memory' || !(opened.operations instanceof WasmDatabaseEngine)) return opened;
+  // Each load gives a module of its own in the bundles (scripts/build.mjs), so
+  // the one this connection leaves is freed. `wasm` holds no module.
+  return { ...opened, operations: releasingGrownHeap(opened.operations, () => loadWasmModule(wasm), logger) };
+}
+
+/**
+ * Load a sql.js module with the runtime registered. The bundles load a new
+ * module for each call (scripts/build.mjs); the glue run from source keeps the
+ * first one it loaded and gives it again.
+ */
+async function loadWasmModule(
+  config: Pick<DatabaseInitConfig, 'wasmBinary' | 'resourceMap'>
+): Promise<WasmEngineModule> {
   // Load the pinned fork directly so source tests and both esbuild worker
   // targets cannot silently resolve the stock npm runtime.
   const loadEngine = (await import('../../vendor/sql.js/sql-wasm.js')).default;
@@ -102,15 +129,130 @@ export async function createDatabaseEngine(
   if (config.wasmBinary && config.wasmBinary.byteLength > 0) {
     engineConfig.wasmBinary = config.wasmBinary;
   } else if (config.resourceMap?.['sqlite3.wasm']) {
-    engineConfig.locateFile = () => config.resourceMap!['sqlite3.wasm'];
+    const located = config.resourceMap['sqlite3.wasm'];
+    engineConfig.locateFile = () => located;
   }
 
-  const SqlJsModule = await loadEngine(engineConfig) as unknown as WasmEngineModule;
+  // Names and values read back as SQLite holds them, a leading U+FEFF included.
+  const loading = startKeepingByteOrderMarks(globalThis, () => loadEngine(engineConfig));
+  const SqlJsModule = await loading as unknown as WasmEngineModule;
   // Spike: the runtime build exports the heap view, so packed grid rows can
   // be read in place. A glue without it keeps the cell helper transport.
   const heapModule = SqlJsModule as unknown as WasmPackHeap['module'];
   if (heapModule.HEAPU8 instanceof Uint8Array) registerWasmPackHeap(SqlJsModule.Database, { module: heapModule });
-  return createEngineFromModule(SqlJsModule, config, logger);
+  return SqlJsModule;
+}
+
+/** Tests: the move a connection's heap is waiting for, settled once it ended (releasingGrownHeap). */
+export const pendingHeapMove = Symbol('pending heap move');
+
+/**
+ * The engine's methods, and once none is running, a move to a new module's
+ * instance when the heap has grown past wasmHeapRelease.bytes
+ * (WasmDatabaseEngine.releaseGrownHeap). The module is loaded while calls go
+ * on, and the move is made between calls, so every method answers as the
+ * engine's own does. `newModule` gives a module with the runtime registered.
+ */
+export function releasingGrownHeap(
+  engine: WasmDatabaseEngine,
+  newModule: () => Promise<WasmEngineModule>,
+  logger?: WasmEngineLogHandler
+): WasmDatabaseEngine {
+  const log = logger ?? ((level, ...args) => console[level](...args));
+  let running = 0;
+  let ended = false;
+  // A module being loaded for a move, and one loaded while a call was running.
+  let loading: Promise<void> | undefined;
+  let loaded: { module: WasmEngineModule; heap: number } | undefined;
+  let lastStay: string | undefined;
+  // After a move that failed, the next try waits this long.
+  let retryAt = 0;
+  const failed = (heap: number, error: unknown): void => {
+    log('warn', `The WebAssembly heap of ${heap} bytes is kept: ${error instanceof Error ? error.message : String(error)}`);
+    lastStay = undefined;
+    retryAt = Date.now() + 60_000;
+  };
+  const stays = (heap: number, held: string | undefined): void => {
+    if (held !== undefined && held !== lastStay) log('log', `The WebAssembly heap of ${heap} bytes is kept for now: ${held}`);
+    lastStay = held;
+  };
+  // Synchronous: no call of the engine runs between its steps.
+  const moveTo = (module: WasmEngineModule, heap: number): void => {
+    if (ended) return;
+    try {
+      if (module.Database === engine.instanceClass()) {
+        throw new Error('the glue gave the module this connection is on');
+      }
+      const registerPlan = module._sqlite_explorer_register_query_plan;
+      if (registerPlan && registerPlan() !== 0) throw new Error('Unable to initialize the bounded query-plan reader.');
+      stays(heap, engine.releaseGrownHeap(image => new module.Database(image)));
+    } catch (error) {
+      failed(heap, error);
+    }
+  };
+  const settle = (): void => {
+    running--;
+    if (running > 0 || ended) return;
+    if (loaded) {
+      const { module, heap } = loaded;
+      loaded = undefined;
+      moveTo(module, heap);
+      return;
+    }
+    if (loading) return;
+    const heap = engine.heapBytes();
+    if (heap === undefined || heap <= wasmHeapRelease.bytes || Date.now() < retryAt) return;
+    // Loading a module costs a compile: none while the connection must stay.
+    let held: string | undefined;
+    try {
+      held = engine.heldState();
+    } catch (error) {
+      failed(heap, error);
+      return;
+    }
+    if (held !== undefined) {
+      stays(heap, held);
+      return;
+    }
+    loading = newModule().then(
+      module => {
+        if (running === 0) moveTo(module, heap);
+        else if (!ended) loaded = { module, heap };
+      },
+      error => failed(heap, error)
+    ).finally(() => { loading = undefined; });
+  };
+  const call = (method: (...args: unknown[]) => unknown, args: unknown[]): unknown => {
+    running++;
+    let result: unknown;
+    try {
+      result = method.apply(engine, args);
+    } catch (error) {
+      settle();
+      throw error;
+    }
+    if (result instanceof Promise) return result.finally(settle);
+    settle();
+    return result;
+  };
+  return new Proxy(engine, {
+    get(target, property, receiver) {
+      if (property === pendingHeapMove) return loading ?? Promise.resolve();
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== 'function' || property === 'constructor') return value;
+      const method = value as (...args: unknown[]) => unknown;
+      // Neither reads through the instance a move replaces.
+      if (property === 'heapBytes') return method.bind(target);
+      if (property === 'shutdown') {
+        return (...args: unknown[]) => {
+          ended = true;
+          loaded = undefined;
+          return method.apply(target, args);
+        };
+      }
+      return (...args: unknown[]) => call(method, args);
+    }
+  });
 }
 
 /**
@@ -133,6 +275,9 @@ export async function createEngineFromModule(
   let buffer = config.content;
   let localFileFs: NodeFsModule | undefined;
   let localFileGeneration: DatabaseFileGeneration | undefined;
+  // Every open this call makes is tried again only until one deadline, so the
+  // host, which waits a fixed time for the whole call, still hears why it failed.
+  const openDeadline = openRetryDeadline();
 
   // If content is missing but filePath is provided, read from disk (Node.js only)
   // NOTE: this reads only the main database file — sql.js cannot merge a
@@ -196,7 +341,8 @@ export async function createEngineFromModule(
                 config.filePath!,
                 config,
                 mode,
-                logger
+                logger,
+                openDeadline
               );
             } catch (pagedError) {
               // No later WASM rung can safely recover a sibling rollback
@@ -234,7 +380,7 @@ export async function createEngineFromModule(
         if (config.maxSize > 0 && actualSize > config.maxSize) {
           rejectOverLimitFile(actualSize);
         }
-        assertNoRecoveryBearingRollbackJournal(fs, config.filePath!);
+        assertNoRecoveryBearingRollbackJournal(fs, config.filePath!, openDeadline, config.readOnlyMode === true);
         if (actualSize > pagedOpenThresholdBytes && !pagedAttempted) {
           const paged = tryOpenPagedFile(actualSize);
           if (paged) return paged;
@@ -248,18 +394,22 @@ export async function createEngineFromModule(
       const stats = await fs.promises.stat(config.filePath);
       const statRoute = routeKnownSize(stats.size);
       if (statRoute) return statRoute;
-      const handle = await fs.promises.open(config.filePath, 'r');
+      const handle = await openForReading(fs, config.filePath, openDeadline);
       try {
         const descriptorStats = await handle.stat({ bigint: true });
+        // A pipe holds no database image.
+        if (descriptorStats.isFIFO()) throw new Error(NOT_A_REGULAR_FILE);
         const descriptorRoute = routeKnownSize(Number(descriptorStats.size));
         if (descriptorRoute) return descriptorRoute;
-        buffer = await handle.readFile();
+        buffer = await readDatabaseImage(handle, descriptorStats, config.maxSize);
         const generation = captureDatabaseFileGeneration(fs, config.filePath, descriptorStats, buffer);
+        // A file that is not a regular file is accepted only when it holds nothing.
+        if (!descriptorStats.isFile() && buffer.byteLength > 0) throw new Error(NOT_A_REGULAR_FILE);
         const bufferRoute = routeKnownSize(buffer.byteLength);
         if (bufferRoute) return bufferRoute;
         localFileGeneration = generation;
       } finally {
-        await handle.close();
+        await closeHandleHere(fs, handle);
       }
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
@@ -289,7 +439,7 @@ export async function createEngineFromModule(
         // constructor. It minimizes the cross-process inspection/open window;
         // Node cannot acquire SQLite's RESERVED lock, so the earlier and paged
         // checks remain conservative rather than claiming a lock-safe snapshot.
-        assertNoRecoveryBearingRollbackJournal(localFileFs, config.filePath);
+        assertNoRecoveryBearingRollbackJournal(localFileFs, config.filePath, openDeadline, config.readOnlyMode === true);
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
         throw new Error(
@@ -313,6 +463,11 @@ export async function createEngineFromModule(
     wasmInstance = new SqlJsModule.Database();
   }
 
+  // The folder the file was read in, held so that the engine's checks follow it where it moves.
+  const readFrom = localFileGeneration?.fingerprint;
+  const sourceFolder = localFileGeneration && readFrom && localFileFs
+    ? heldBaseFolder(localFileFs, localFileGeneration.canonicalPath, readFrom)
+    : undefined;
   const engine = new WasmDatabaseEngine(
     wasmInstance,
     config.queryTimeout,
@@ -323,13 +478,17 @@ export async function createEngineFromModule(
       absoluteTimeoutMs: config.cellReadSessionAbsoluteTimeoutMs
     },
     undefined,
-    localFileGeneration
+    localFileGeneration,
+    sourceFolder
   );
+  if (config.editStatementLimitMs !== undefined) engine.setEditStatementLimitForTests(config.editStatementLimitMs);
 
+  const read = localFileGeneration?.fingerprint;
   return {
     operations: engine,
     isReadOnly: config.readOnlyMode ?? false,
-    storage: 'memory'
+    storage: 'memory',
+    file: read && `${read.dev}:${read.ino}`
   };
 }
 
@@ -350,6 +509,45 @@ class WalSafetyError extends Error {
 
 const PAGED_FILE_CHANGED_MESSAGE =
   'Database file changed on disk; reload the document.';
+
+const NOT_A_REGULAR_FILE = 'it is not a regular file';
+
+/**
+ * The bytes of an opened database file, read no further than the size its
+ * descriptor reported and the checks above admitted. A regular file that
+ * reports no size is read to one byte past maxSize, which the size check then
+ * refuses, and a file that is not a regular file to one byte.
+ */
+async function readDatabaseImage(
+  handle: import('fs/promises').FileHandle,
+  stats: import('fs').BigIntStats,
+  maxSize: number
+): Promise<Uint8Array> {
+  const size = Number(stats.size);
+  if (stats.isFile() && size > 0 && size <= 2 ** 31 - 1) {
+    const image = Buffer.allocUnsafeSlow(size);
+    let filled = 0;
+    while (filled < size) {
+      const { bytesRead } = await handle.read(image, filled, Math.min(size - filled, 512 * 1024), null);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    return filled === size ? image : image.subarray(0, filled);
+  }
+  // Past 2 GiB readFile refuses the file before reading it, with its own error.
+  if (stats.isFile() && (size > 0 || !(maxSize > 0))) return handle.readFile();
+  const limit = stats.isFile() ? maxSize + 1 : 1;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < limit) {
+    const chunk = new Uint8Array(Math.min(limit - total, 64 * 1024));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.byteLength, null);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  return Buffer.concat(chunks, total);
+}
 
 function pagedFileIdentityFromStats(stats: {
   dev: bigint;
@@ -386,6 +584,19 @@ function samePagedFileIdentity(
 }
 
 /**
+ * The path a database path resolves to, or the path as given when it cannot
+ * be resolved: the open of the file itself decides what happens to a path
+ * that is gone.
+ */
+function resolvedDatabasePath(fs: NodeFsModule, filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+/**
  * Defensive re-check of the sibling `-wal` immediately before a paged
  * open. The host classifies frame-bearing siblings before permitting the
  * fallback, but a frame could appear between that check and this open (a
@@ -393,8 +604,17 @@ function samePagedFileIdentity(
  * rows. This is terminal for every WASM rung: the in-memory constructor also
  * receives only the main-file bytes.
  */
-function assertNoSiblingWalFrames(fs: NodeFsModule, filePath: string): void {
-  const walPath = `${filePath}-wal`;
+function assertNoSiblingWalFrames(fs: NodeFsModule, filePath: string, besideTargetAccepted = false): void {
+  // SQLite keeps the -wal beside the file a linked path resolves to.
+  const resolvedPath = resolvedDatabasePath(fs, filePath);
+  assertNoWalFramesAt(fs, `${filePath}-wal`);
+  // A read-only view the host opened through a link, saying so (walFramesBesideTargetOnly).
+  if (resolvedPath !== filePath && !besideTargetAccepted) {
+    assertNoWalFramesAt(fs, `${resolvedPath}-wal`);
+  }
+}
+
+function assertNoWalFramesAt(fs: NodeFsModule, walPath: string): void {
   let walSize: number;
   try {
     walSize = fs.statSync(walPath).size;
@@ -423,18 +643,53 @@ function assertNoSiblingWalFrames(fs: NodeFsModule, filePath: string): void {
  * hot-journal test is not safely available through Node's file APIs, so a
  * recovery-bearing header is treated conservatively as potentially hot.
  * Empty, header-only, and zeroed PERSIST-mode leftovers remain openable.
+ *
+ * SQLite, and a save's lock, open the journal beside the file's resolved
+ * path, while the name the file was opened by can be a link to it, so the
+ * journal beside each is checked. A path that cannot be resolved is checked
+ * as given.
  */
 function assertNoRecoveryBearingRollbackJournal(
   fs: NodeFsModule,
-  filePath: string
+  filePath: string,
+  openDeadline?: number,
+  readOnly = false
 ): void {
-  const journalPath = `${filePath}-journal`;
-  let fd: number;
-  try {
-    fd = fs.openSync(journalPath, 'r');
-  } catch (error) {
+  const resolvedPath = resolvedDatabasePath(fs, filePath);
+  assertNoRecoveryBearingJournalAt(fs, `${filePath}-journal`, openDeadline, readOnly);
+  if (resolvedPath !== filePath) {
+    assertNoRecoveryBearingJournalAt(fs, `${resolvedPath}-journal`, openDeadline, readOnly);
+  }
+}
+
+/**
+ * A name that holds a link, a pipe, a socket or a device (`journalNameNotAFile`)
+ * is not opened. A read-only open, which the host makes of such a database,
+ * reads the main file only; a writable one is refused.
+ */
+function assertNoRecoveryBearingJournalAt(
+  fs: NodeFsModule,
+  journalPath: string,
+  openDeadline: number | undefined,
+  readOnly: boolean
+): void {
+  const notARegularFile = (kind?: string): void => {
+    if (readOnly) return;
+    throw new RollbackJournalSafetyError(
+      `Cannot verify rollback journal '${journalPath}': ${kind?.endsWith('under another name') ? `it is ${kind}` : NOT_A_REGULAR_FILE}. ` +
+      'The WebAssembly backend cannot safely recover sibling journals.'
+    );
+  };
+  // Never the database or its log index under a second name, nor on Windows
+  // a file other than the one looked at (`openJournalName`).
+  const opened = openJournalName(fs, journalPath, () => openForReadingSync(fs, journalPath, openDeadline, true));
+  if (opened.kind !== undefined) return notARegularFile(opened.kind);
+  if (opened.error !== undefined) {
+    const error = opened.error;
     const code = (error as { code?: string } | undefined)?.code;
     if (code === 'ENOENT') return;
+    // A link at the name, which the open did not follow.
+    if (code === 'ELOOP') return notARegularFile();
     const reason = error instanceof Error ? error.message : String(error);
     throw new RollbackJournalSafetyError(
       `Cannot verify rollback journal '${journalPath}': ${reason}. ` +
@@ -442,11 +697,22 @@ function assertNoRecoveryBearingRollbackJournal(
       { cause: error }
     );
   }
+  // Nor is the null device or a link whose text is /dev/null, which SQLite
+  // reads as an empty journal: no transaction.
+  if (opened.fd === undefined) return;
+  const fd = opened.fd;
 
   let failure: RollbackJournalSafetyError | undefined;
   try {
-    const journalSize = fs.fstatSync(fd).size;
-    if (!Number.isSafeInteger(journalSize) || journalSize < 0) {
+    const journalStats = fs.fstatSync(fd);
+    const journalSize = journalStats.size;
+    // A pipe or a device that the open finds under the name is refused.
+    if (notAFile(fs, journalStats) !== undefined) {
+      failure = new RollbackJournalSafetyError(
+        `Cannot verify rollback journal '${journalPath}': ${NOT_A_REGULAR_FILE}. ` +
+        'The WebAssembly backend cannot safely recover sibling journals.'
+      );
+    } else if (!Number.isSafeInteger(journalSize) || journalSize < 0) {
       failure = new RollbackJournalSafetyError(
         `Cannot verify rollback journal '${journalPath}': its size is not a safe integer. ` +
         'The WebAssembly backend cannot safely recover sibling journals.'
@@ -519,19 +785,21 @@ function openPagedDatabaseEngine(
   filePath: string,
   config: DatabaseInitConfig,
   mode: 'writable' | 'readOnly',
-  logger?: WasmEngineLogHandler
+  logger?: WasmEngineLogHandler,
+  openDeadline?: number
 ): DatabaseInitResult {
-  assertNoRecoveryBearingRollbackJournal(fs, filePath);
-  assertNoSiblingWalFrames(fs, filePath);
+  assertNoRecoveryBearingRollbackJournal(fs, filePath, openDeadline, config.readOnlyMode === true);
+  assertNoSiblingWalFrames(fs, filePath, config.readOnlyMode === true && config.walFramesBesideTargetOnly === true);
 
-  let fd: number | undefined = fs.openSync(filePath, 'r');
+  let fd: number | undefined = openForReadingSync(fs, filePath, openDeadline);
   let engineOwnsFd = false;
+  let baseFolder: HeldFolder | undefined;
   const closeFd = (context: string, propagateFailure = false): void => {
     if (fd === undefined) return;
     const closingFd = fd;
     fd = undefined;
     try {
-      fs.closeSync(closingFd);
+      closeHere(fs, closingFd);
     } catch (closeError) {
       if (propagateFailure) throw closeError;
       // Descriptor release must never mask the open's outcome.
@@ -541,7 +809,28 @@ function openPagedDatabaseEngine(
 
   try {
     const openedIdentity = readPagedFileIdentity(fs, fd);
+    // The snapshot is pinned to a size only a regular file has.
+    if ((openedIdentity.mode & BigInt(fs.constants.S_IFMT)) !== BigInt(fs.constants.S_IFREG)) {
+      throw new Error(NOT_A_REGULAR_FILE);
+    }
     const canonicalBasePath = fs.realpathSync(filePath);
+    // The folder the base is in, held so that a look at the base by its path
+    // follows that folder where it moves; where it is not held, the path, as before.
+    baseFolder = heldBaseFolder(fs, canonicalBasePath, openedIdentity);
+    const basePathNow = (): string => {
+      if (baseFolder === undefined) return canonicalBasePath;
+      let atPath: string | undefined;
+      try {
+        const folder = fs.statSync(path.dirname(canonicalBasePath), { bigint: true });
+        atPath = `${folder.dev}:${folder.ino}`;
+      } catch {
+        // Nothing there: the held folder answers.
+      }
+      if (atPath === baseFolder.identity) return canonicalBasePath;
+      // Where that folder no longer has a file under its name, by its path, as before.
+      const name = path.basename(canonicalBasePath);
+      return baseFolder.entry(name)?.isFile ? baseFolder.inside(name) ?? canonicalBasePath : canonicalBasePath;
+    };
     const snapshotFileSizeBytes = Number(openedIdentity.size);
     if (!Number.isSafeInteger(snapshotFileSizeBytes) || snapshotFileSizeBytes < 0) {
       throw new Error(`paged database size is not a safe integer: ${openedIdentity.size}`);
@@ -553,7 +842,7 @@ function openPagedDatabaseEngine(
       let pathIdentity: PagedFileIdentity;
       try {
         descriptorIdentity = fd === undefined ? undefined : readPagedFileIdentity(fs, fd);
-        pathIdentity = readPagedPathIdentity(fs, canonicalBasePath);
+        pathIdentity = readPagedPathIdentity(fs, basePathNow());
       } catch (error) {
         pagedReadError = new Error(PAGED_FILE_CHANGED_MESSAGE, { cause: error });
         throw pagedReadError;
@@ -580,7 +869,7 @@ function openPagedDatabaseEngine(
       if (pagedReadError) throw pagedReadError;
       if (fd === undefined) {
         try {
-          fd = fs.openSync(canonicalBasePath, 'r');
+          fd = openForReadingSync(fs, basePathNow());
         } catch (error) {
           pagedReadError = new Error(PAGED_FILE_CHANGED_MESSAGE, { cause: error });
           throw pagedReadError;
@@ -646,8 +935,8 @@ function openPagedDatabaseEngine(
       // Close the stat/open race: a writer can create a frame-bearing WAL
       // or recovery-bearing rollback journal while openPaged is initializing
       // even when the pre-open checks missed it.
-      assertNoRecoveryBearingRollbackJournal(fs, filePath);
-      assertNoSiblingWalFrames(fs, filePath);
+      assertNoRecoveryBearingRollbackJournal(fs, filePath, openDeadline, config.readOnlyMode === true);
+      assertNoSiblingWalFrames(fs, filePath, config.readOnlyMode === true && config.walFramesBesideTargetOnly === true);
       const engine = new WasmDatabaseEngine(
         instance,
         config.queryTimeout,
@@ -674,11 +963,18 @@ function openPagedDatabaseEngine(
               throw pagedReadError;
             }
           },
-          dispose: () => closeFd('shutdown')
+          dispose: () => {
+            closeFd('shutdown');
+            baseFolder?.close();
+          }
         }
       );
       engineOwnsFd = true;
-      return { operations: engine, isReadOnly: !writable, storage: 'paged' };
+      if (config.editStatementLimitMs !== undefined) engine.setEditStatementLimitForTests(config.editStatementLimitMs);
+      return {
+        operations: engine, isReadOnly: !writable, storage: 'paged',
+        file: `${openedIdentity.dev}:${openedIdentity.ino}`
+      };
     } catch (engineError) {
       try {
         instance.close();
@@ -688,8 +984,29 @@ function openPagedDatabaseEngine(
       throw engineError;
     }
   } finally {
-    if (!engineOwnsFd) closeFd('failed open');
+    if (!engineOwnsFd) {
+      closeFd('failed open');
+      baseFolder?.close();
+    }
   }
+}
+
+/**
+ * The folder of `basePath`, held (`holdFolder`) where it has the file
+ * `opened` under that name.
+ */
+function heldBaseFolder(fs: NodeFsModule, basePath: string, opened: { dev: bigint; ino: bigint }): HeldFolder | undefined {
+  try {
+    const folderPath = path.dirname(basePath);
+    const folder = fs.statSync(folderPath, { bigint: true });
+    const held = holdFolder(fs, folderPath, `${folder.dev}:${folder.ino}`);
+    const entry = held?.entry(path.basename(basePath));
+    if (entry?.isFile && entry.dev === opened.dev && entry.ino === opened.ino) return held;
+    held?.close();
+  } catch {
+    // Not held.
+  }
+  return undefined;
 }
 
 // ============================================================================
@@ -702,6 +1019,7 @@ function openPagedDatabaseEngine(
  * This factory creates an object with methods that can be exposed
  * to the extension host via the IPC module.
  */
+
 export function createWorkerEndpoint(logger?: WasmEngineLogHandler) {
   let activeEngine: WasmDatabaseEngine | null = null;
   let writablePagedOperations = false;
@@ -760,7 +1078,8 @@ export function createWorkerEndpoint(logger?: WasmEngineLogHandler) {
       // The actual database operations are accessed via the worker endpoint methods below.
       return {
         isReadOnly: result.isReadOnly,
-        storage: result.storage
+        storage: result.storage,
+        file: result.file
       };
     });
     // A rejected initialization must not poison later queue entries.
@@ -1099,9 +1418,35 @@ export function createWorkerEndpoint(logger?: WasmEngineLogHandler) {
 
     async writeToFile(
       path: string,
-      cancellation?: WasmOperationCancellation
+      cancellation?: WasmOperationCancellation,
+      // What the extension host knows of the bundled runtime, in the place the
+      // worker thread takes it from (databaseWorker.ts); not used here.
+      _runtime?: unknown,
+      expected?: SaveDestination
     ): Promise<DatabaseWriteResult | void> {
-      return requireEngine().writeToFile(path, cancellation);
+      return requireEngine().writeToFile(path, cancellation, expected);
+    },
+
+    /**
+     * Runs one edit method again without the limit of an edit statement, as
+     * the user asked after it stopped there; `cancellation` stops it.
+     */
+    /**
+     * Runs one edit method that the extension host waits for until `at`
+     * (Date.now()), `afterMs` after it sent it: the engine stops it there.
+     */
+    async withinHostWait(method: string, args: unknown[], at: number, afterMs: number): Promise<unknown> {
+      if (!EDIT_METHODS_WITHOUT_LIMIT.has(method)) throw new Error(`${method} is not an edit`);
+      if (!Number.isFinite(at) || !Number.isFinite(afterMs) || afterMs <= 0) throw new Error('An edit needs the moment its host stops waiting');
+      const operation = (endpoint as unknown as Record<string, (...given: unknown[]) => unknown>)[method];
+      return requireEngine().withinHostWait(at, afterMs, () => operation.apply(endpoint, args));
+    },
+
+    async withoutEditLimit(method: string, args: unknown[], cancellation: Int32Array): Promise<unknown> {
+      if (!EDIT_METHODS_WITHOUT_LIMIT.has(method)) throw new Error(`${method} is not an edit`);
+      if (!(cancellation instanceof Int32Array)) throw new Error('An edit is run without its time limit only where it can be cancelled');
+      const operation = (endpoint as unknown as Record<string, (...given: unknown[]) => unknown>)[method];
+      return requireEngine().withEditLimitLifted(cancellation, () => operation.apply(endpoint, args));
     },
 
     /**

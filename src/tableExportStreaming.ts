@@ -25,10 +25,17 @@ import {
   createCsvTextInspection,
   encodeCsvExportCell,
   encodeCsvExportText,
+  encodeCsvFirstField,
+  encodeCsvFirstRecord,
   encodeJsonExportCell,
   encodeSqlExportCell,
   getUnrepresentableTextExportEnvelope,
+  guardCsvInnerLines,
+  guardExcelFieldText,
   inspectCsvTextChunk,
+  quotedCsvField,
+  quotesExcelTextField,
+  scanCsvSeparatorLine,
   type CsvTextInspection
 } from './core/export-encoding';
 import {
@@ -218,11 +225,16 @@ function buildCellProjection(
       `'t:' || CAST(${byteLength} AS TEXT) || ':' || ` +
       `CASE WHEN ${byteLength} <= ${inlineBytes} ` +
       `THEN hex(CAST(${escaped} AS BLOB)) ELSE '' END `;
+    // SQLite writes a REAL -0.0 as 0.0. atan2(-0.0, -1) is -pi where
+    // atan2(0.0, -1) is pi; the zero test keeps it off every other value.
+    const realText =
+      `CASE WHEN ${escaped} = 0 AND atan2(${escaped}, -1.0) < 0 ` +
+      `THEN '-0.0' ELSE printf('%!.17g', ${escaped}) END `;
     return (
       `CASE ${storageClass} ` +
       `WHEN 'null' THEN 'n:0:' ` +
       `WHEN 'integer' THEN 'i:0:' || CAST(${escaped} AS TEXT) ` +
-      `WHEN 'real' THEN 'r:0:' || printf('%!.17g', ${escaped}) ` +
+      `WHEN 'real' THEN 'r:0:' || ${realText}` +
       `WHEN 'text' THEN ` +
       (plainTextCells
         ? `CASE WHEN sqlite_explorer_cell_text_check(${escaped}, ${inlineBytes}) IS NULL ` +
@@ -1631,12 +1643,20 @@ async function writeSqlQuotedText(
 async function inspectCsvText(
   operations: DatabaseOperations,
   input: ExportCellSession,
-  cancellation?: ExportCancellation
+  cancellation?: ExportCancellation,
+  firstField = false
 ): Promise<{ representable: boolean; inspection: CsvTextInspection }> {
   const inspection = createCsvTextInspection();
+  const separatorLine = firstField ? { kept: '' } : undefined;
   const representable = await inspectDecodedText(operations, input, cancellation, async text => {
     inspectCsvTextChunk(inspection, text);
+    if (separatorLine) scanCsvSeparatorLine(separatorLine, text);
   });
+  // See CsvSeparatorLineScan: decided by the whole value.
+  if (separatorLine && scanCsvSeparatorLine(separatorLine, '')) {
+    inspection.dangerousPrefix = true;
+    inspection.needsQuotes = true;
+  }
   return { representable, inspection };
 }
 
@@ -1651,7 +1671,10 @@ async function writeCsvCell(
   operations: DatabaseOperations,
   cell: ExportCell,
   sink: AsyncExportSink,
-  cancellation?: ExportCancellation
+  cancellation?: ExportCancellation,
+  firstField = false,
+  excel = false,
+  quoted = false
 ): Promise<void> {
   if (cell.storageClass === 'blob') {
     // CSV intentionally exposes only the established placeholder. No BLOB read
@@ -1660,26 +1683,30 @@ async function writeCsvCell(
     return;
   }
   if (!needsCellStream(cell)) {
-    await emit(sink, encodeCsvExportCell(cell), cancellation);
+    const encoded = encodeCsvExportCell(cell, excel);
+    await emit(sink, quoted ? quotedCsvField(encoded) : encoded, cancellation);
     return;
   }
   await withCellSession(operations, cell, cancellation, async input => {
-    const inspected = await inspectCsvText(operations, input, cancellation);
+    const inspected = await inspectCsvText(operations, input, cancellation, firstField);
     if (!inspected.representable) {
       await writeUnrepresentableText(operations, input, sink, 'csv', cancellation);
       return;
     }
     const inspection = inspected.inspection;
-    if (inspection.needsQuotes) await emit(sink, '"', cancellation);
+    const needsQuotes = quoted || inspection.needsQuotes;
+    if (needsQuotes) await emit(sink, '"', cancellation);
     if (inspection.dangerousPrefix) await emit(sink, "'", cancellation);
-    await forEachDecodedText(operations, input, cancellation, async text => {
+    const guard = excel ? { open: false } : undefined;
+    await forEachDecodedText(operations, input, cancellation, async decoded => {
+      const text = guard ? guardExcelFieldText(guard, decoded) : decoded;
       await emit(
         sink,
-        inspection.needsQuotes ? text.replace(/"/g, '""') : text,
+        needsQuotes ? text.replace(/"/g, '""') : text,
         cancellation
       );
     });
-    if (inspection.needsQuotes) await emit(sink, '"', cancellation);
+    if (needsQuotes) await emit(sink, '"', cancellation);
   });
 }
 
@@ -1786,28 +1813,45 @@ async function writeCsvRows(
     // A record of one empty field is written as "". As a blank line it would be
     // no record at all to CSV readers at the end of the file (a trailing
     // newline ends the last record), and to many readers anywhere.
-    await emit(sink, columns.map(encodeCsvExportText).join(',') || '""', cancellation);
+    const header = columns.map(column => encodeCsvExportText(column, excel));
+    await emit(sink, encodeCsvFirstRecord(header) || '""', cancellation);
   }
   let text = '';
+  // Without a header the first row is the first record: it passes through a
+  // CsvInnerLineGuard as written, which holds back at most six code units.
+  const lines = { carry: '' };
+  let out: AsyncExportSink = includeHeader
+    ? sink
+    : { write: chunk => emit(sink, guardCsvInnerLines(lines, chunk, false)) };
   for await (const row of rows) {
     if (includeHeader || rowCount > 0) text += '\n';
     for (let index = 0; index < row.cells.length; index++) {
       if (index > 0) text += ',';
       const cell = row.cells[index];
+      const firstField = out !== sink && row.cells.length === 1;
+      // See quotesExcelTextField.
+      const quoted = excel && index > 0 && quotesExcelTextField(row.cells[0], cell);
       if (cell.storageClass === 'blob') {
         // CSV intentionally exposes only the established placeholder.
         text += '[BLOB]';
       } else if (!needsCellStream(cell)) {
         // Streamed cells are never empty; see the header for why "".
-        const encoded = encodeCsvExportCell(cell);
-        text += encoded === '' && row.cells.length === 1 ? '""' : encoded;
+        const encoded = encodeCsvExportCell(cell, excel);
+        text += encoded === '' && row.cells.length === 1
+          ? '""'
+          : firstField ? encodeCsvFirstField(encoded) : quoted ? quotedCsvField(encoded) : encoded;
       } else {
-        await emit(sink, text, cancellation);
+        await emit(out, text, cancellation);
         text = '';
-        await writeCsvCell(operations, cell, sink, cancellation);
+        await writeCsvCell(operations, cell, out, cancellation, firstField, excel, quoted);
       }
     }
     rowCount++;
+    if (out !== sink) {
+      // The first row ends here; the text it still holds passes the guard whole.
+      text = guardCsvInnerLines(lines, text, true);
+      out = sink;
+    }
     if (text.length >= EXPORT_TEXT_BATCH_UNITS) {
       await emit(sink, text, cancellation);
       text = '';

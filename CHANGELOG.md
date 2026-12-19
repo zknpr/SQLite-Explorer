@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.9.2
+
+### Security
+
+- Fix several security issues.
+
+### Features
+
+- The Export dialog has a **Copy for Spreadsheet** button. It copies the selected cells, or the selected rows with their column names, as tab-separated text for pasting into a spreadsheet. Tabs and line breaks in text become spaces, so that each value pastes into one cell, and text that a spreadsheet would read as a formula gets an apostrophe in front, so that it pastes as text. A BLOB is copied as `[BLOB]` and NULL as an empty cell.
+- An edit, undo or redo stopped at the time limit for edits can be run again without one. That limit is 30 seconds, or `sqliteExplorer.queryTimeout` where it is longer, and such an edit was rolled back. A dialog now asks whether to run it again without a limit. The edit then runs under a notification whose Cancel stops it and leaves the database as it was before the edit. An undo or redo run again this way keeps VS Code's undo history in step with the database. VS Code for the Web does not offer it.
+- In the web demo, the SQL editor has a Cancel query button while a query runs, and closing the editor stops the query. A table export runs without the query time limit and, where the browser lets the demo stop it, shows Cancel beside its status once it has run for a moment.
+
+### Changes
+
+- The WebAssembly engine enforces foreign keys from the open, as the native engine does, so an edit that breaks a foreign key fails on both engines and changes nothing. Settings can turn foreign keys off for the session, and a save keeps that setting.
+- A delete from a table that an ON DELETE CASCADE, SET NULL or SET DEFAULT action reaches goes through, with undo, where it changes no rows but the ones it deletes, on both engines and in the web demo. Where it would change another row, it is refused as a whole with a message, and nothing changes. A key edit that an ON UPDATE SET NULL or SET DEFAULT action reaches follows the same rule. Before, the native engine refused every such delete and key edit.
+- The tables SQLite keeps for a virtual table, such as the shadow tables of an FTS5 index, are read-only in the grid, which says why: a change made to them directly leaves the virtual table out of step with them. Import does not offer them, and the SQL editor changes them as before.
+- Some databases that could not be opened for editing now open read-only, with a notification that says why. Save As writes a copy that opens for edits, and Save As over the database itself is refused with the reason:
+  - On the desktop, a database whose rollback journal holds a transaction that was not finished now opens with the WebAssembly engine, as it was before that transaction. SQLite Explorer copies the file and its journal into a folder of your own and rolls the copy back, as SQLite would roll back the file. Before, the WebAssembly engine refused such a database. A journal that ends in a record of a transaction across several databases is handled the same way.
+  - In VS Code for the Web, a database whose rollback journal holds a transaction, or whose journal the web cannot read, opens read-only from its main file, with a notice that it may be part way through a transaction.
+  - In a remote or virtual workspace, a database whose file system marks it as a link opens read-only. A file system that follows the link without marking it opens the database for edits as before.
+- On Linux, a large file opened page by page through a link whose target's `-wal` holds changes opens as a read-only snapshot of its main file, with the notification that the WAL changes are not shown, as a smaller file does.
+- When the native engine does not use a file beside a database and the database opens read-only without the changes in its write-ahead log, the notice now says how to open it for editing instead of advising a checkpoint. A table export of a database opened without those changes, and Save As where it is offered, now ask before they write a copy that leaves those changes out.
+
+### Fixes
+
+- On Linux, a save onto a database on an SMB (CIFS) share no longer risks leaving no file under the database's name. Tested with kernel 6.8 (Ubuntu 24.04) against Samba 4.19.5, a save that renamed its copy onto the open database left no file there once it closed. In 1.9.1 that happened to saves on the WebAssembly engine and to Save As on both engines. With kernel 7.2 against Samba 4.17, the file was kept. Such a save now writes the database in place, so the file keeps its identity and its permissions, and then waits about 2 seconds for the server to settle the file's times, so each save there takes about 2 seconds longer. Where it cannot write in place (the share shows the file read-only to your account, or the system does not show file locks), the save is refused before anything is written, and the message says to use Save As to a new file. NFS v3 and v4.2, sshfs and rclone mounts replaced the file safely in the same tests and are unchanged.
+- On Windows, saving a database on a FAT or exFAT drive works after the first save. Windows gives a file there a new number when a rename moves it, so the second save of a WebAssembly document failed as changed on disk, a large file opened page by page became read-only after its save, and so did a Save As onto an open document.
+- After Save, Undo and a new edit, the tab shows unsaved changes. Before, it showed none, so closing it asked nothing, the edit of a WebAssembly document was lost, and File: Revert did nothing.
+- An Undo or Redo that fails shows its error and keeps VS Code's undo history. Before, VS Code dropped the document's whole undo history and showed the tab without unsaved changes, so closing it asked nothing.
+- Undoing a column drop puts back each column's declared type and stored name as they were, and the table's `sqlite_stat1` rows. Where those rows do not fit the undo memory, ANALYZE computes them again. Undo also works beside rows that the table's CHECK constraints refuse, where a definition is stored with a final semicolon, and where the table's schema text is not UTF-8. After a column-drop undo or a history replay is stopped, the connection's foreign-key and ALTER TABLE settings are restored. A column drop is refused before anything changes in two cases: a NOT NULL column holds NULL, which only an edited schema can leave, or a key column of a WITHOUT ROWID table has a name that is not UTF-8.
+- On the native engine, a view preview is read within the same limits as on WebAssembly. A preview of values too large for one response is refused with the same message. An ordinary preview runs its view once.
+- A save that starts a helper process waits for it without blocking the extension host, so VS Code stays responsive while the save runs. A helper that has not finished in 20 seconds is ended, and the save fails.
+- Ctrl/Cmd+C of several cells or of rows keeps each value in one cell when pasted into a spreadsheet: a value that holds a tab or a line break, or starts with a double quote, is copied in double quotes. A copy of a range turned tabs and line breaks into spaces, and a copy of rows wrote them as they were.
+- A SQL export writes a REAL negative zero as `-0.0`, so that it keeps its sign when the export is run, also in the web demo. SQLite writes it as `0.0`, which the export copied.
+- On the native engine, after a File Revert that the engine did not answer in time, an edit made right away no longer fails with "database is locked", and closing the file no longer leaves behind the empty `-wal` and `-shm` files that opening it created.
+
+### Runtime
+
+- Update SQLite to 3.55.0 on both engines. The native runtime is now the txiki.js fork's commit `39192544`, and the WebAssembly runtime is built from the SQLite 3.55.0 amalgamation.
+- A package for Windows on Arm (`win32-arm64`) carries the x86_64 runtime, which Windows 11 on Arm runs under its x64 emulation, and uses it only to save. The native engine is not used there. Where the runtime cannot be started, as on Windows 10 on Arm, saves work as in the universal package.
+
 ## 1.9.1
 
 ### Performance

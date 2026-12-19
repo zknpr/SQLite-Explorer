@@ -384,6 +384,57 @@ export function sendRpcError(correlationId, error) {
     parentWindow.postMessage(message, requireTargetOrigin());
 }
 
+/**
+ * Whether the worker follows a stop URL (probeExportStop in the demo worker),
+ * learned at the first export that offers Cancel.
+ * @type {Promise<boolean> | undefined}
+ */
+let exportStopAvailable;
+
+/**
+ * An export that `extras.signal` can stop. The worker reads no message while
+ * it steps SQLite, so it reads a blob: URL made here instead, which the signal
+ * revokes. A second URL, revoked only once the export has ended, tells the
+ * worker that a stop URL it cannot read was revoked before it began.
+ * `extras.onStoppable` runs once the worker is known to follow that URL. A
+ * stopped export resolves as `{ success: false, cancelled: true }`.
+ */
+async function exportTableStoppable(dbParams, columns, dbOptions, tableStore, exportOptions, extras) {
+    const { signal, onStoppable } = extras;
+    const cancelled = { success: false, cancelled: true };
+    if (signal.aborted) return cancelled;
+    const stopToken = URL.createObjectURL(new Blob([]));
+    const revoke = () => URL.revokeObjectURL(stopToken);
+    let liveToken;
+    signal.addEventListener('abort', revoke, { once: true });
+    try {
+        exportStopAvailable ??= sendRpcRequest('probeExportStop', [stopToken]).then(
+            available => available === true,
+            () => {
+                exportStopAvailable = undefined;
+                return false;
+            }
+        );
+        const stoppable = await exportStopAvailable;
+        if (signal.aborted) return cancelled;
+        if (stoppable) {
+            liveToken = URL.createObjectURL(new Blob([]));
+            onStoppable?.();
+        }
+        return await sendRpcRequest('exportTable', [
+            dbParams, columns, dbOptions, tableStore, exportOptions,
+            stoppable ? { stopToken, liveToken } : undefined
+        ]);
+    } catch (error) {
+        if (signal.aborted) return cancelled;
+        throw error;
+    } finally {
+        signal.removeEventListener('abort', revoke);
+        revoke();
+        if (liveToken !== undefined) URL.revokeObjectURL(liveToken);
+    }
+}
+
 // Backend API proxy
 export const backendApi = {
     initialize: () => sendRpcRequest('initialize', []),
@@ -393,7 +444,11 @@ export const backendApi = {
     // lifecycle callable without pretending the width persists outside it.
     saveSidebarState: async () => undefined,
     exportTable: (dbParams, columns, dbOptions, tableStore, exportOptions, extras) =>
-        sendRpcRequest('exportTable', [dbParams, columns, dbOptions, tableStore, exportOptions, extras]),
+        extras?.signal instanceof AbortSignal
+            ? exportTableStoppable(dbParams, columns, dbOptions, tableStore, exportOptions, extras)
+            : sendRpcRequest('exportTable', [dbParams, columns, dbOptions, tableStore, exportOptions, extras]),
+    // The viewer offers Cancel on a running export (exportTableStoppable).
+    exportCanStop: true,
 
     // Database operations
     updateCell: async (table, rowId, column, value, _originalValue, options = {}) => {

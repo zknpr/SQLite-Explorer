@@ -3,7 +3,7 @@
   "name": "sqlite-explorer",
   "displayName": "SQLite Explorer",
   "description": "A powerful SQLite database viewer and editor for VS Code",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "publisher": "zknpr",
   "license": "MIT",
   "repository": {
@@ -59,6 +59,12 @@
     "ui"
   ],
   "l10n": "./l10n",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Opens and edits database files of the workspace."
+    }
+  },
   "contributes": {
     "languages": [
       {
@@ -162,17 +168,19 @@
         },
         "sqliteExplorer.queryTimeout": {
           "type": "number",
+          "scope": "application",
           "minimum": 1000,
           "maximum": 600000,
           "default": 30000,
-          "markdownDescription": "Maximum time in milliseconds for query execution before timeout. Prevents runaway queries from freezing the extension. Set to a higher value for complex queries on large databases."
+          "markdownDescription": "Maximum time in milliseconds for query execution before timeout. Prevents runaway queries from freezing the extension. Set to a higher value for complex queries on large databases. Read from user settings."
         },
         "sqliteExplorer.maxInlineCellBytes": {
           "type": "number",
+          "scope": "application",
           "minimum": 1024,
           "maximum": 16777216,
           "default": 1048576,
-          "markdownDescription": "Maximum source bytes fetched inline for one TEXT or BLOB grid cell. The 1 MiB default keeps ordinary values inline while containing the 609–896 MiB RSS amplification observed when a 256 MiB cell crossed the grid/IPC path. A fixed 16 MiB page budget may reduce the effective preview for wide or large pages."
+          "markdownDescription": "Maximum source bytes fetched inline for one TEXT or BLOB grid cell. The 1 MiB default keeps ordinary values inline while containing the 609–896 MiB RSS amplification observed when a 256 MiB cell crossed the grid/IPC path. A fixed 16 MiB page budget may reduce the effective preview for wide or large pages. Read from user settings."
         },
         "sqliteExplorer.maxUndoMemory": {
           "type": "number",
@@ -290,21 +298,21 @@
     "test:runtime-sanitizers": "node scripts/test-runtime-sanitizers.mjs && node scripts/test-runtime-sanitizers.mjs --mutations"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/vscode": "=1.110.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "esbuild-plugin-polyfill-node": "^0.3.0",
     "mocha": "^12.0.3",
-    "ovsx": "1.4.0",
-    "playwright-core": "1.65.1",
+    "ovsx": "1.5.0",
+    "playwright-core": "1.66.0",
     "ts-node": "^10.9.2",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3"
   },
   "dependencies": {
-    "@scure/base": "^2.4.0",
+    "@scure/base": "^2.5.1",
     "@vscode/codicons": "^0.0.45",
     "@vscode/extension-telemetry": "^1.5.2",
     "sql.js": "^1.17.0"

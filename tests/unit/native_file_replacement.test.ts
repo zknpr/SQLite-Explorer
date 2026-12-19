@@ -306,3 +306,213 @@ it('keeps an explicitly read-only native connection read-only with identity chec
     await assert.rejects(operations.executeQuery('UPDATE entries SET value = ? WHERE id = 1', ['forbidden']), /readonly|read-only/i);
     assert.deepEqual(fs.readFileSync(f.source), sourceBytes);
 });
+
+type Redirect = 'file link' | 'renamed file' | 'folder link';
+
+/** The database's name in a folder of its own, and a file of the same name in another folder. */
+function sameNameElsewhere(f: { directory: string; source: string; replacement: string }) {
+    const name = path.join(f.directory, 'shared', 'source.sqlite');
+    const elsewhere = path.join(f.directory, 'elsewhere', 'source.sqlite');
+    for (const [from, to] of [[f.source, name], [f.replacement, elsewhere]]) {
+        fs.mkdirSync(path.dirname(to));
+        fs.copyFileSync(from, to);
+    }
+    return { name, elsewhere };
+}
+
+/** Point `name` at `elsewhere` and return the function that puts both back. */
+function redirectName(name: string, elsewhere: string, form: Redirect): () => void {
+    const entry = form === 'folder link' ? path.dirname(name) : name;
+    const other = form === 'folder link' ? path.dirname(elsewhere) : elsewhere;
+    const aside = `${entry}-aside`;
+    fs.renameSync(entry, aside);
+    try {
+        if (form === 'renamed file') fs.renameSync(other, entry);
+        else fs.symlinkSync(other, entry, form === 'folder link' ? 'junction' : 'file');
+    } catch (error) {
+        fs.renameSync(aside, entry);
+        throw error;
+    }
+    return () => {
+        if (form === 'renamed file') fs.renameSync(entry, other);
+        else fs.unlinkSync(entry);
+        fs.renameSync(aside, entry);
+    };
+}
+
+/** redirectName around the first worker request `method`. */
+function redirectDuring(t: TestContext, method: string, name: string, elsewhere: string, form: Redirect | null) {
+    const originalCall = NativeWorkerProcess.prototype.call;
+    const state = { redirected: false, osRefused: false, done: false };
+    const hook = mock.method(NativeWorkerProcess.prototype, 'call', async function (this: NativeWorkerProcess, ...args: Parameters<typeof originalCall>) {
+        if (args[0] !== method || state.done) return originalCall.apply(this, args);
+        state.done = true;
+        let restore = () => {};
+        if (form) {
+            try { restore = redirectName(name, elsewhere, form); state.redirected = true; }
+            catch (error) {
+                if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+                state.osRefused = true;
+            }
+        }
+        try { return await originalCall.apply(this, args); }
+        finally { restore(); }
+    });
+    t.after(() => hook.mock.restore());
+    return { state, hook };
+}
+
+function storedValue(bytes: Uint8Array, directory: string): unknown {
+    const copy = path.join(directory, 'snapshot-copy.sqlite');
+    fs.writeFileSync(copy, bytes);
+    const reader = new DatabaseSync(copy, { readOnly: true });
+    try { return reader.prepare('SELECT value FROM entries').get()?.value; }
+    finally { reader.close(); }
+}
+
+/**
+ * Off Windows the worker opens further connections by the database's bare
+ * name from inside the folder it opened the database in, so another folder
+ * at the path leaves them on the opened file.
+ */
+const opensInHeldFolder = (form: Redirect | null) => form === 'folder link' && process.platform !== 'win32';
+
+const renameUndoBlocked = (form: Redirect | null) => process.platform === 'win32' && form === 'renamed file'
+    && 'Windows refuses to rename a file another process has open';
+
+for (const form of ['file link', 'renamed file', 'folder link', null] as const) {
+    const label = form ?? 'name left in place';
+    it(`opens a native database only on the file its name was admitted as (${label})`, { skip: renameUndoBlocked(form) }, async t => {
+        const f = await fixture(t); if (!f) return;
+        const { name, elsewhere } = sameNameElsewhere(f);
+        const nameBytes = fs.readFileSync(name), elsewhereBytes = fs.readFileSync(elsewhere);
+        const { state, hook } = redirectDuring(t, 'open', name, elsewhere, form);
+        const outcome = await Promise.resolve(f.open(name)).then(value => ({ value }), error => ({ error }));
+        hook.mock.restore();
+        assert.equal(state.done, true);
+        if (state.osRefused) {
+            t.diagnostic(`The OS refused the ${form} without privilege.`);
+            return;
+        }
+        assert.deepEqual(fs.readFileSync(name), nameBytes);
+        assert.deepEqual(fs.readFileSync(elsewhere), elsewhereBytes);
+        if (form) {
+            assert.ok('error' in outcome, 'the open must not be admitted');
+            assert.match(String(outcome.error), reloadRequired);
+        } else {
+            assert.ok('value' in outcome, String((outcome as { error?: unknown }).error));
+            assert.deepEqual((await outcome.value.databaseOps.executeQuery('SELECT value FROM entries'))[0].rows, [['original']]);
+        }
+    });
+
+    it(`keeps the native second connection on the opened file (${label})`, { skip: renameUndoBlocked(form) }, async t => {
+        const f = await fixture(t); if (!f) return;
+        const { name, elsewhere } = sameNameElsewhere(f);
+        const { databaseOps: operations } = await f.open(name);
+        const { state, hook } = redirectDuring(t, 'setJournalMode', name, elsewhere, form);
+        await operations.setPragma('journal_mode', 'delete');
+        hook.mock.restore();
+        if (state.osRefused) {
+            t.diagnostic(`The OS refused the ${form} while the database was open.`);
+            return;
+        }
+        assert.equal(state.redirected, form !== null);
+        const snapshot = await f.bundle.workerMethods.exportDatabase().then(value => ({ value }), error => ({ error }));
+        if (form && !opensInHeldFolder(form)) {
+            assert.ok('error' in snapshot, `the snapshot must be refused: ${'value' in snapshot ? storedValue(snapshot.value, f.directory) : ''}`);
+            assert.match(String(snapshot.error), /snapshots are unavailable/);
+        } else {
+            assert.ok('value' in snapshot, String((snapshot as { error?: unknown }).error));
+            assert.equal(storedValue(snapshot.value, f.directory), 'original');
+        }
+        assert.deepEqual((await operations.executeQuery('SELECT value FROM entries'))[0].rows, [['original']]);
+    });
+
+    it(`opens native cell read sessions only on the opened file (${label})`, { skip: renameUndoBlocked(form) }, async t => {
+        const f = await fixture(t); if (!f) return;
+        const { name, elsewhere } = sameNameElsewhere(f);
+        const { databaseOps: operations } = await f.open(name);
+        const { state, hook } = redirectDuring(t, 'openCellReadSession', name, elsewhere, form);
+        const session = await operations.openCellReadSession({ table: 'entries', column: 'value', rowId: 1 })
+            .then(value => ({ value }), error => ({ error }));
+        hook.mock.restore();
+        if (state.osRefused) {
+            t.diagnostic(`The OS refused the ${form} while the database was open.`);
+            return;
+        }
+        if (form && !opensInHeldFolder(form)) {
+            assert.ok('error' in session, 'the cell read session must be refused');
+            assert.match(String(session.error), /database file changed/);
+        } else {
+            assert.ok('value' in session, String((session as { error?: unknown }).error));
+            const chunk = await operations.readCellChunk(session.value.sessionId, 0, 64);
+            assert.equal(Buffer.from(chunk.bytes).toString(), 'original');
+            await operations.closeCellReadSession(session.value.sessionId);
+        }
+        assert.deepEqual((await operations.executeQuery('SELECT value FROM entries'))[0].rows, [['original']]);
+    });
+}
+
+/** The bundled runtime's binary and library for this platform. */
+function bundledNative() {
+    const directory = process.platform === 'darwin'
+        ? process.arch === 'arm64' ? 'aarch64-macos' : 'x86_64-macos'
+        : process.platform === 'linux'
+            ? process.arch === 'arm64' ? 'aarch64-linux-gnu' : 'x86_64-linux-gnu'
+            : 'x86_64-windows';
+    const natives = path.join(process.cwd(), 'natives', directory);
+    return {
+        binary: path.join(natives, process.platform === 'win32' ? 'tjs.exe' : 'tjs'),
+        library: path.join(natives, `query-plan.${process.platform === 'darwin' ? 'dylib' : process.platform === 'win32' ? 'dll' : 'so'}`)
+    };
+}
+
+it('reports the device and inode of the file a native connection opened, through a link too', async t => {
+    const f = await fixture(t); if (!f) return;
+    const { binary, library } = bundledNative();
+    const { name, elsewhere } = sameNameElsewhere(f);
+    const link = path.join(f.directory, 'link.sqlite');
+    let linked = true;
+    try { fs.symlinkSync(elsewhere, link); }
+    catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        linked = false;
+        t.diagnostic('The OS refused file symlink creation without privilege.');
+    }
+    const workers: NativeWorkerProcess[] = [];
+    const startWorker = async () => {
+        const worker = new NativeWorkerProcess(binary, path.join(process.cwd(), 'natives/native-worker.js'));
+        workers.push(worker);
+        await worker.start();
+        return worker;
+    };
+    const identity = (file: string) => {
+        const stats = fs.statSync(file, { bigint: true });
+        return `${BigInt.asUintN(64, stats.dev)}:${BigInt.asUintN(64, stats.ino)}`;
+    };
+    try {
+        const worker = await startWorker();
+        const opens: [string, string][] = [[name, name], ...(linked ? [[link, elsewhere] as [string, string]] : [])];
+        for (const [opened, file] of opens) {
+            if (process.platform === 'win32' && opened === link) {
+                // Windows: the runtime opens a database only by its own path, never through a link.
+                await assert.rejects(worker.call('open', [opened, true, 0, library]), reloadRequired);
+                continue;
+            }
+            const result = await worker.call<{ file?: unknown }>('open', [opened, true, 0, library]);
+            assert.equal(result.file, identity(file));
+        }
+        // Control: a worker without its runtime library reports no file; on Windows it opens nothing.
+        const missing = path.join(f.directory, 'missing-library');
+        if (process.platform === 'win32') {
+            await assert.rejects((await startWorker()).call('open', [name, true, 0, missing]), /opens no database on Windows without its runtime library/);
+        } else {
+            const unchecked = await (await startWorker()).call<Record<string, unknown>>('open', [name, true, 0, missing]);
+            assert.equal(unchecked.success, true);
+            assert.equal('file' in unchecked, false);
+        }
+    } finally {
+        // Before the fixture removes its folder, which Windows refuses while a worker has a file in it open.
+        for (const worker of workers) worker.stop();
+    }
+});

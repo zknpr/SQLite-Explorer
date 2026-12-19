@@ -4,6 +4,7 @@ import { runReadSnapshot } from './operation-serializer';
 import { estimateUndoMemoryBytes, SharedStorageClassLists } from './undo-history';
 import { isUndoSnapshotBudgetError, undoSnapshotBudgetAdmittedRows } from './delete-history';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from './cell-edit-policy';
+import { unguardExcelFieldText } from './export-encoding';
 
 export const IMPORT_MAX_BYTES = 64 * 1024 * 1024;
 export const IMPORT_MAX_ROWS = 100_000;
@@ -25,13 +26,14 @@ function validateColumns(columns: string[]): void {
     if (new Set(columns).size !== columns.length) throw new Error('Import contains duplicate column names.');
 }
 
-function parseCsv(text: string): ImportData {
+function parseCsv(text: string, excelExport: boolean): ImportData {
     const rows: Record<string, CellValue>[] = [];
     let columns: string[] | undefined, cells = 0;
     const delimiter = /[,"\r\n]/g;
     let record: string[] = [], field = '', quoted = false, afterQuote = false;
     const finishField = () => {
-        record.push(field); field = ''; afterQuote = false;
+        // An Excel-format export reads back as the text it exported.
+        record.push(excelExport ? unguardExcelFieldText(field) : field); field = ''; afterQuote = false;
         if (record.length > IMPORT_MAX_COLUMNS) throw new Error('Import supports at most 256 columns.');
     };
     const finishRecord = () => {
@@ -130,9 +132,13 @@ export function parseImport(input: string, format: 'csv' | 'json'): ImportData {
     if (exceedsSourceBytes(input)) {
         throw new Error('Import source exceeds the 64 MiB limit. Split the file into smaller imports.');
     }
-    const text = input.replace(/^\ufeff/, '');
+    // The Excel format starts with a byte order mark and the CSV format does
+    // not. Only a CSV file that starts with one has the U+200C that
+    // unguardExcelFieldText removes taken out; any other keeps each it holds.
+    const excelExport = input.startsWith('\ufeff');
+    const text = excelExport ? input.slice(1) : input;
     let parsed: ImportData;
-    if (format === 'csv') parsed = parseCsv(text);
+    if (format === 'csv') parsed = parseCsv(text, excelExport);
     else {
         checkJsonStructureBudget(text);
         const value: unknown = JSON.parse(text);

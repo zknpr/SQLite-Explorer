@@ -296,7 +296,7 @@ describe('WITHOUT ROWID primary-key identity', () => {
         assert.strictEqual(offsetSecond.keysetAnchors, undefined);
     });
 
-    it('treats a leading UTF-8 BOM as identity-significant bytes', async () => {
+    it('keeps a leading UTF-8 BOM in a TEXT key\'s identity and edits that row', async () => {
         await engine.executeQuery(
             'CREATE TABLE bom_text_identity (' +
             'key TEXT PRIMARY KEY, value TEXT' +
@@ -312,18 +312,16 @@ describe('WITHOUT ROWID primary-key identity', () => {
         const bomRow = page.rows.find(row => row[2] === 'bom');
         const plainRow = page.rows.find(row => row[2] === 'plain');
         assert.ok(bomRow && plainRow);
-        assert.match(String(bomRow[0]), /^readonly-pk:/);
+        // The key reads back whole, so both rows have an editable identity.
+        assert.match(String(bomRow[0]), /^pk:/);
         assert.match(String(plainRow[0]), /^pk:/);
         assert.notStrictEqual(bomRow[0], plainRow[0]);
-        await assert.rejects(
-            engine.updateCell('bom_text_identity', bomRow[0] as RecordId, 'value', 'wrong'),
-            /byte-faithful|stored bytes/i
-        );
+        await engine.updateCell('bom_text_identity', bomRow[0] as RecordId, 'value', 'edited');
         assert.deepStrictEqual(
             (await engine.executeQuery(
                 'SELECT hex(CAST(key AS BLOB)), value FROM bom_text_identity ORDER BY 1'
             ))[0].rows,
-            [['41', 'plain'], ['EFBBBF41', 'bom']]
+            [['41', 'plain'], ['EFBBBF41', 'edited']]
         );
     });
 

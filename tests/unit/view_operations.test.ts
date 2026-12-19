@@ -10,13 +10,21 @@ import {
     normalizeIntegerRowsForTransport
 } from '../../src/core/integer-utils';
 import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-db';
-import type { DatabaseOperations, ViewDefinition } from '../../src/core/types';
+import type { DatabaseOperations, QueryResultSet, ViewDefinition } from '../../src/core/types';
+import {
+    MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+    MAX_WEBVIEW_BINARY_VALUE_BYTES,
+    measureWebviewTransportPayload,
+    WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE,
+    WEBVIEW_TRANSPORT_SURFACES,
+    WebviewPayloadLimitError
+} from '../../src/core/webview-transport';
 import {
     normalizeViewDefinitionError,
     normalizeViewSelectSql
 } from '../../src/core/view-utils';
 import { MAX_SCHEMA_DEPENDENCY_PROBES } from '../../src/core/schema-dependency';
-import { HostBridge } from '../../src/hostBridge';
+import { HostBridge, toWebviewQueryResultSet } from '../../src/hostBridge';
 
 async function createEngine(): Promise<DatabaseOperations> {
     const result = await createDatabaseEngine({
@@ -30,6 +38,183 @@ async function createEngine(): Promise<DatabaseOperations> {
 async function readScalar(engine: DatabaseOperations, sql: string): Promise<unknown> {
     const result = await engine.executeQuery(sql);
     return result[0]?.rows[0]?.[0];
+}
+
+/** A preview body of `count` rows, each with an id and one `expression` value. */
+function previewRows(count: number, expression: string): string {
+    return `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) ` +
+        `SELECT i AS id, ${expression} AS value FROM n`;
+}
+
+/** The SQL a read-only preview of `body` reads, at the view editor's 50 rows. */
+function previewSql(view: string, body: string): string {
+    return `WITH "${view}" AS (${body}\n) SELECT * FROM "${view}" LIMIT 50`;
+}
+
+/**
+ * Run `read` and count what sql.js statements copy out of the engine meanwhile:
+ * TEXT and BLOB value bytes from get(), and column-name characters.
+ */
+async function countStatementCopies(
+    engine: DatabaseOperations,
+    read: () => Promise<QueryResultSet>
+): Promise<{ result?: QueryResultSet; error?: unknown; valueBytes: number; nameCharacters: number }> {
+    const instance = (engine as any).instance;
+    const probe = instance.prepare('SELECT 1');
+    const prototype = Object.getPrototypeOf(probe);
+    probe.free();
+    const get = prototype.get;
+    const getColumnNames = prototype.getColumnNames;
+    const counts = { valueBytes: 0, nameCharacters: 0 };
+    prototype.get = function (this: unknown, ...args: unknown[]) {
+        const row = get.apply(this, args);
+        for (const value of row ?? []) {
+            if (typeof value === 'string') counts.valueBytes += value.length;
+            else if (value instanceof Uint8Array) counts.valueBytes += value.byteLength;
+        }
+        return row;
+    };
+    prototype.getColumnNames = function (this: unknown) {
+        const names: string[] = getColumnNames.call(this);
+        for (const name of names) counts.nameCharacters += name.length;
+        return names;
+    };
+    try {
+        return { result: await read(), ...counts };
+    } catch (error) {
+        return { error, ...counts };
+    } finally {
+        prototype.get = get;
+        prototype.getColumnNames = getColumnNames;
+    }
+}
+
+/**
+ * Read a preview's SQL whole, as the engine's own read does when nothing
+ * passes a limit, and return what the host's response guard says about it.
+ */
+function readPreviewThroughResponseGuard(
+    engine: DatabaseOperations,
+    sql: string
+): { result: QueryResultSet; refusal?: WebviewPayloadLimitError } {
+    const instance = (engine as any).instance;
+    const source = instance.prepare(sql);
+    const headers: string[] = source.getColumnNames();
+    source.free();
+    const transportQuery = buildExactNumericTextQuery(sql, headers.length);
+    const statement = instance.prepare(transportQuery.sql);
+    const sourceRows: unknown[][] = [];
+    try {
+        while (statement.step()) sourceRows.push(statement.get(null, { useBigInt: true }));
+    } finally {
+        statement.free();
+    }
+    const { rows, exactIntegerTexts } = normalizeIntegerRowsForTransport(
+        sourceRows as never,
+        transportQuery.valueColumnCount
+    );
+    const result: QueryResultSet = { headers, rows, columns: headers, values: rows, exactIntegerTexts };
+    return { result, refusal: responseGuardRefusal(result) };
+}
+
+/** What the host's response guard says about a preview's result. */
+function responseGuardRefusal(result: QueryResultSet): WebviewPayloadLimitError | undefined {
+    try {
+        measureWebviewTransportPayload({
+            channel: 'rpc',
+            content: { kind: 'response', messageId: 'rpc_1', success: true, data: toWebviewQueryResultSet(result) }
+        }, { surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse });
+        return undefined;
+    } catch (error) {
+        if (!(error instanceof WebviewPayloadLimitError)) throw error;
+        return error;
+    }
+}
+
+/**
+ * Run `read` and record the longest TEXT (in characters) and the largest BLOB
+ * copied out of the engine meanwhile: by a TextDecoder, by a Uint8Array slice,
+ * or as a value of the result.
+ */
+async function largestValueCopy(
+    read: () => Promise<QueryResultSet>
+): Promise<{ result?: QueryResultSet; error?: unknown; largest: number }> {
+    const decoder = TextDecoder.prototype as any;
+    const bytes = Uint8Array.prototype as any;
+    const decode = decoder.decode;
+    const ownSlice = Object.prototype.hasOwnProperty.call(bytes, 'slice');
+    const slice = bytes.slice;
+    let largest = 0;
+    decoder.decode = function (this: TextDecoder, ...args: unknown[]) {
+        const text: string = decode.apply(this, args);
+        largest = Math.max(largest, text.length);
+        return text;
+    };
+    bytes.slice = function (this: Uint8Array, ...args: unknown[]) {
+        const copy: Uint8Array = slice.apply(this, args);
+        largest = Math.max(largest, copy.byteLength);
+        return copy;
+    };
+    try {
+        const result = await read();
+        for (const row of result.rows) {
+            for (const value of row) {
+                if (typeof value === 'string') largest = Math.max(largest, value.length);
+                else if (value instanceof Uint8Array) largest = Math.max(largest, value.byteLength);
+            }
+        }
+        return { result, largest };
+    } catch (error) {
+        return { error, largest };
+    } finally {
+        decoder.decode = decode;
+        if (ownSlice) bytes.slice = slice;
+        else delete bytes.slice;
+    }
+}
+
+/** The refusal a preview read ends in: the engine's own, or the host's response guard's. */
+function previewRefusal(
+    read: { result?: QueryResultSet; error?: unknown },
+    label: string
+): WebviewPayloadLimitError {
+    if (read.error !== undefined) {
+        assert.ok(read.error instanceof WebviewPayloadLimitError, `${label}: ${String(read.error)}`);
+        return read.error;
+    }
+    const refusal = responseGuardRefusal(read.result!);
+    assert.ok(refusal, `${label}: the preview was not refused`);
+    return refusal;
+}
+
+function assertResponseLimitRefusal(
+    error: unknown,
+    kind: 'aggregate-payload' | 'binary-value',
+    label: string
+): WebviewPayloadLimitError {
+    assert.ok(error instanceof WebviewPayloadLimitError, `${label}: ${String(error)}`);
+    assert.strictEqual(error.code, WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE, label);
+    assert.strictEqual(error.surface, WEBVIEW_TRANSPORT_SURFACES.hostResponse, label);
+    assert.strictEqual(error.kind, kind, label);
+    assert.strictEqual(
+        error.limitBytes,
+        kind === 'binary-value' ? MAX_WEBVIEW_BINARY_VALUE_BYTES : MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+        label
+    );
+    assert.ok(error.actualBytes > error.limitBytes, label);
+    return error;
+}
+
+/** A writable UTF-8 engine, the same file opened read-only, and a writable UTF-16 engine. */
+async function createPreviewEngines(setupSql?: string): Promise<Array<[string, DatabaseOperations]>> {
+    const writable = await createEngine();
+    if (setupSql) await writable.executeQuery(setupSql);
+    const content = await writable.serializeDatabase();
+    const readOnly = (await createDatabaseEngine({ content, maxSize: 0, readOnlyMode: true })).operations!;
+    const utf16 = await createEngine();
+    await utf16.executeQuery("PRAGMA encoding = 'UTF-16le'");
+    if (setupSql) await utf16.executeQuery(setupSql);
+    return [['writable', writable], ['read-only', readOnly], ['UTF-16', utf16]];
 }
 
 function createViewDefinition(overrides: Partial<ViewDefinition> = {}): ViewDefinition {
@@ -1211,6 +1396,186 @@ describe('view operations', () => {
         );
     });
 
+    it('locates a stored column list and body by line comments that end at a line feed', async () => {
+        const engine = await createEngine();
+        try {
+            await engine.executeQuery(
+                'CREATE TABLE ledger (amount INTEGER); CREATE TABLE archive (amount INTEGER); ' +
+                'INSERT INTO ledger VALUES (4); INSERT INTO archive VALUES (9)'
+            );
+            await engine.executeQuery(
+                'CREATE VIEW totals (amount --\r(\n) AS SELECT amount FROM ledger'
+            );
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM totals'))[0].rows, [[4]]);
+
+            const totals = await engine.getViewDefinition('totals');
+            assert.strictEqual(totals.columnListSql, '(amount --\r(\n)');
+            assert.strictEqual(totals.selectSql, 'SELECT amount FROM ledger');
+
+            const preview = await engine.previewViewDefinition('totals', 'SELECT amount * 10 FROM archive', 10);
+            assert.deepStrictEqual(preview.headers, ['amount']);
+            assert.deepStrictEqual(preview.rows, [[90]]);
+            const readOnly = (await createDatabaseEngine({
+                content: await engine.serializeDatabase(),
+                maxSize: 0,
+                readOnlyMode: true
+            })).operations!;
+            try {
+                const readOnlyPreview = await readOnly.previewViewDefinition(
+                    'totals',
+                    'SELECT amount * 10 FROM archive',
+                    10
+                );
+                assert.deepStrictEqual(readOnlyPreview.headers, ['amount']);
+                assert.deepStrictEqual(readOnlyPreview.rows, [[90]]);
+            } finally {
+                (readOnly as WasmDatabaseEngine).shutdown();
+            }
+
+            await engine.editView('totals', 'SELECT amount * 10 FROM archive', true);
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM totals'))[0].rows, [[90]]);
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('shows a carriage return inside a stored line comment as a space', async () => {
+        const engine = await createEngine();
+        try {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4)');
+            await engine.executeQuery('CREATE VIEW noted AS SELECT amount FROM ledger --\rWHERE amount > 5');
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM noted'))[0].rows, [[4]]);
+
+            // Inside a line comment a carriage return is shown as a space.
+            const noted = await engine.getViewDefinition('noted');
+            assert.strictEqual(noted.selectSql, 'SELECT amount FROM ledger -- WHERE amount > 5');
+            const edit = await engine.editView('noted', noted.selectSql, true);
+            assert.strictEqual(edit.after.selectSql, noted.selectSql);
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM noted'))[0].rows, [[4]]);
+
+            // A carriage return that starts another line comment is kept.
+            await engine.executeQuery(
+                'CREATE VIEW noted_lines AS SELECT amount FROM ledger -- first\r-- second\rWHERE amount > 5'
+            );
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM noted_lines'))[0].rows, [[4]]);
+            assert.strictEqual(
+                (await engine.getViewDefinition('noted_lines')).selectSql,
+                'SELECT amount FROM ledger -- first\r-- second WHERE amount > 5'
+            );
+
+            // A block comment after such a carriage return is still part of the
+            // line comment, and is shown on the line comment's line.
+            for (const [view, body, shown] of [
+                [
+                    'noted_block',
+                    'SELECT amount FROM ledger\r-- note\r/* end */\rWHERE amount > 5',
+                    'SELECT amount FROM ledger\r-- note /* end */ WHERE amount > 5'
+                ],
+                [
+                    'noted_open_block',
+                    'SELECT amount FROM ledger -- note\r/* end\rWHERE amount > 5',
+                    'SELECT amount FROM ledger -- note /* end WHERE amount > 5'
+                ]
+            ]) {
+                await engine.executeQuery(`CREATE VIEW ${view} AS ${body}`);
+                assert.deepStrictEqual((await engine.executeQuery(`SELECT amount FROM ${view}`))[0].rows, [[4]]);
+                assert.strictEqual((await engine.getViewDefinition(view)).selectSql, shown);
+            }
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('shows each carriage return of a run inside a stored line comment as a space', async () => {
+        const engine = await createEngine();
+        try {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4), (9)');
+            for (const [view, body, shown] of [
+                [
+                    'noted_twice',
+                    'SELECT amount FROM ledger --x\r\rWHERE amount > 5',
+                    'SELECT amount FROM ledger --x  WHERE amount > 5'
+                ],
+                [
+                    'noted_spaced',
+                    'SELECT amount FROM ledger --x\r \rWHERE amount > 5',
+                    'SELECT amount FROM ledger --x   WHERE amount > 5'
+                ],
+                [
+                    'noted_after_lines',
+                    'SELECT amount FROM ledger -- first\r\r-- second\r\rWHERE amount > 5',
+                    'SELECT amount FROM ledger -- first\r\r-- second  WHERE amount > 5'
+                ]
+            ]) {
+                await engine.executeQuery(`CREATE VIEW ${view} AS ${body}`);
+                assert.deepStrictEqual(
+                    (await engine.executeQuery(`SELECT amount FROM ${view} ORDER BY amount`))[0].rows,
+                    [[4], [9]]
+                );
+                const definition = await engine.getViewDefinition(view);
+                assert.strictEqual(definition.selectSql, shown);
+                assert.strictEqual(normalizeViewSelectSql(shown), shown);
+                const edit = await engine.editView(view, definition.selectSql, true);
+                assert.strictEqual(edit.after.selectSql, shown);
+            }
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('shows stored view text with LF and CRLF line endings exactly as stored', async () => {
+        const engine = await createEngine();
+        try {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4), (9)');
+            for (const [view, lineEnd] of [['totals_lf', '\n'], ['totals_crlf', '\r\n']]) {
+                const body = `SELECT amount FROM ledger -- note${lineEnd}WHERE amount > 5`;
+                await engine.executeQuery(`CREATE VIEW ${view} (amount -- note${lineEnd}) AS ${body}`);
+                const definition = await engine.getViewDefinition(view);
+                assert.strictEqual(definition.columnListSql, `(amount -- note${lineEnd})`);
+                assert.strictEqual(definition.selectSql, body);
+                const edit = await engine.editView(view, definition.selectSql, true);
+                assert.strictEqual(edit.after.selectSql, body);
+                assert.deepStrictEqual((await engine.executeQuery(`SELECT amount FROM ${view}`))[0].rows, [[9]]);
+            }
+            // A carriage return outside a line comment, and a NUL made by SQL, stay as stored.
+            for (const [view, body] of [
+                ['shapes', "SELECT 'a\rb' AS \"c\rd\", amount /* e\rf */\rFROM ledger"],
+                ['tagged', 'SELECT amount || char(0) AS tagged FROM ledger']
+            ]) {
+                await engine.executeQuery(`CREATE VIEW ${view} AS ${body}`);
+                assert.strictEqual((await engine.getViewDefinition(view)).selectSql, body);
+            }
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('keeps carriage returns in a stored line comment that start blank or comment lines', async () => {
+        const engine = await createEngine();
+        try {
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4), (9)');
+            for (const [view, body] of [
+                ['cr_notes', 'SELECT amount FROM ledger -- first\r-- second\r  -- third'],
+                ['cr_blank', 'SELECT amount FROM ledger -- note\r\r\nWHERE amount > 5'],
+                ['cr_blank_notes', 'SELECT amount FROM ledger -- first\r\r-- second\r \r-- third']
+            ]) {
+                await engine.executeQuery(`CREATE VIEW ${view} AS ${body}`);
+                const definition = await engine.getViewDefinition(view);
+                assert.strictEqual(definition.selectSql, body);
+                assert.strictEqual(normalizeViewSelectSql(body), body);
+                const edit = await engine.editView(view, definition.selectSql, true);
+                assert.strictEqual(edit.after.selectSql, body);
+            }
+            assert.deepStrictEqual(
+                (await engine.executeQuery('SELECT amount FROM cr_notes ORDER BY amount'))[0].rows,
+                [[4], [9]]
+            );
+            assert.deepStrictEqual((await engine.executeQuery('SELECT amount FROM cr_blank'))[0].rows, [[9]]);
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
     it('normalizes a nonspecific logic error only for a target self-reference', () => {
         const engineError = new Error('[querySingle] SQL logic error');
         const normalized = normalizeViewDefinitionError(
@@ -1573,6 +1938,268 @@ describe('view operations', () => {
             assert.notStrictEqual(sqliteText, String(preview.rows[0][0]));
         } finally {
             (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('refuses a WASM view preview past the response limit with the response guard\'s error, reading at most one row past the limit', async () => {
+        // 40 rows of 1,000,000-byte values pass the host's 32 MiB response limit.
+        const bodies: Array<[string, string, number]> = [
+            ['blob', previewRows(40, 'zeroblob(1000000)'), 1_000_000],
+            ['text', previewRows(40, "replace(hex(zeroblob(500000)), '0', 'x')"), 1_000_000],
+            ['blob past the binary value limit',
+                previewRows(30, 'CASE WHEN i = 30 THEN zeroblob(17000000) ELSE zeroblob(1000000) END'), 17_000_000]
+        ];
+        for (const [engineLabel, engine] of await createPreviewEngines()) {
+            try {
+                for (const [valueLabel, body, largestRow] of bodies) {
+                    const label = `${engineLabel}, ${valueLabel}`;
+                    const view = 'large_preview';
+                    const read = await countStatementCopies(
+                        engine,
+                        () => engine.previewViewDefinition(view, body, 50, 'create')
+                    );
+                    const refusal = previewRefusal(read, label);
+                    const unmeasured = readPreviewThroughResponseGuard(engine, previewSql(view, body));
+                    assert.ok(unmeasured.refusal, label);
+                    assert.strictEqual(refusal.message, unmeasured.refusal.message, label);
+                    assert.ok(
+                        read.valueBytes <= MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES + largestRow,
+                        `${label}: ${read.valueBytes}`
+                    );
+                }
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('refuses a WASM view preview past the response limit in a build without the heap export', async () => {
+        // Without the heap export the values are counted as each row is
+        // copied, so at most one row more than the limit is read.
+        const engine = await createEngine();
+        try {
+            (engine as any).packHeap = () => undefined;
+            const body = previewRows(40, 'zeroblob(1000000)');
+            const read = await countStatementCopies(
+                engine,
+                () => engine.previewViewDefinition('large_preview', body, 50, 'create')
+            );
+            const refusal = previewRefusal(read, 'without the heap export');
+            const unmeasured = readPreviewThroughResponseGuard(engine, previewSql('large_preview', body));
+            assert.strictEqual(refusal.message, unmeasured.refusal?.message);
+            assert.ok(read.valueBytes > MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES, String(read.valueBytes));
+            assert.ok(read.valueBytes <= MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES + 1_000_000, String(read.valueBytes));
+        } finally {
+            (engine as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('refuses a WASM view preview with a BLOB past the binary value limit with the response guard\'s error', async () => {
+        const cases = [40_000_000, MAX_WEBVIEW_BINARY_VALUE_BYTES + 1];
+        for (const [label, engine] of await createPreviewEngines()) {
+            try {
+                for (const blobBytes of cases) {
+                    const body = `SELECT 1 AS id, zeroblob(${blobBytes}) AS value`;
+                    const read = await countStatementCopies(
+                        engine,
+                        () => engine.previewViewDefinition('binary_preview', body, 50, 'create')
+                    );
+                    const refusal = previewRefusal(read, label);
+                    assertResponseLimitRefusal(refusal, 'binary-value', label);
+                    assert.strictEqual(refusal.actualBytes, blobBytes, label);
+                    assert.ok(read.valueBytes < blobBytes + 1024, `${label}: ${read.valueBytes}`);
+                    const unmeasured = readPreviewThroughResponseGuard(engine, previewSql('binary_preview', body));
+                    assert.strictEqual(refusal.message, unmeasured.refusal?.message, label);
+                }
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('does not read a WASM view preview value that one response cannot carry', async () => {
+        const cases: Array<[string, string, number, 'aggregate-payload' | 'binary-value']> = [
+            ['TEXT one byte past the aggregate limit',
+                `SELECT 1 AS id, replace(hex(zeroblob(${MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES / 2})), '0', 'x') || 'y' AS value`,
+                MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES + 1, 'aggregate-payload'],
+            ['TEXT of 40,000,000 bytes',
+                "SELECT 1 AS id, replace(hex(zeroblob(20000000)), '0', 'x') AS value", 40_000_000, 'aggregate-payload'],
+            ['BLOB of 40,000,000 bytes', 'SELECT 1 AS id, zeroblob(40000000) AS value', 40_000_000, 'binary-value'],
+            // Past the binary value limit and within the aggregate limit.
+            ['BLOB of 20,000,000 bytes', 'SELECT 1 AS id, zeroblob(20000000) AS value', 20_000_000, 'binary-value']
+        ];
+        for (const [engineLabel, engine] of await createPreviewEngines()) {
+            try {
+                for (const [valueLabel, body, valueBytes, kind] of cases) {
+                    const label = `${engineLabel}, ${valueLabel}`;
+                    const read = await largestValueCopy(
+                        () => engine.previewViewDefinition('large_value', body, 50, 'create')
+                    );
+                    const refusal = assertResponseLimitRefusal(read.error, kind, label);
+                    assert.ok(read.largest < 1 << 16, `${label}: ${read.largest}`);
+                    const unmeasured = readPreviewThroughResponseGuard(engine, previewSql('large_value', body));
+                    assert.strictEqual(unmeasured.refusal?.kind, kind, label);
+                    if (kind === 'binary-value') {
+                        assert.strictEqual(refusal.message, unmeasured.refusal?.message, label);
+                    } else {
+                        // The preview's own count: at least the value, at most
+                        // what the guard counts for the whole response.
+                        assert.ok(refusal.actualBytes >= valueBytes, `${label}: ${refusal.actualBytes}`);
+                        assert.ok(refusal.actualBytes <= unmeasured.refusal!.actualBytes, `${label}: ${refusal.actualBytes}`);
+                    }
+                }
+
+                // Values before it already pass the guard's limit (each '"'
+                // takes two bytes in the response): the guard refuses within
+                // them, with the message it gives the whole preview.
+                const body = previewRows(
+                    20,
+                    "CASE WHEN i = 20 THEN replace(hex(zeroblob(20000000)), '0', 'x') " +
+                    "ELSE replace(hex(zeroblob(500000)), '0', '\"') END"
+                );
+                const read = await largestValueCopy(
+                    () => engine.previewViewDefinition('large_value', body, 50, 'create')
+                );
+                const refusal = previewRefusal(read, `${engineLabel}, values before it`);
+                const unmeasured = readPreviewThroughResponseGuard(engine, previewSql('large_value', body));
+                assert.strictEqual(refusal.message, unmeasured.refusal?.message, engineLabel);
+                assert.ok(read.largest <= 1_000_000, `${engineLabel}: ${read.largest}`);
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('checks only the values read of a WASM view preview row whose value is left unread', async () => {
+        // The values before the unread one come 100 bytes short of the
+        // response limit; the 101 columns after it would pass it as NULLs.
+        const trailing = Array.from({ length: 100 }, (_, index) => `0 AS c${index}`);
+        const headers = ['a', 'b', ...trailing.map((_, index) => `c${index}`)];
+        const empty = measureWebviewTransportPayload(
+            { headers, rows: [['']] },
+            { surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse, maxAggregateBytes: Number.MAX_SAFE_INTEGER }
+        ).bytes;
+        const length = MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES - empty - 100;
+        const body = `SELECT substr(replace(hex(zeroblob(${MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES / 2})), '0', 'x'), 1, ${length}) AS a, ` +
+            `replace(hex(zeroblob(20000000)), '0', 'x') AS b, ${trailing.join(', ')}`;
+        for (const [label, engine] of await createPreviewEngines()) {
+            try {
+                const read = await countStatementCopies(
+                    engine,
+                    () => engine.previewViewDefinition('partly_read', body, 50, 'create')
+                );
+                const refusal = assertResponseLimitRefusal(read.error, 'aggregate-payload', label);
+                assert.ok(refusal.actualBytes >= length + 40_000_000, `${label}: ${refusal.actualBytes}`);
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('reads a WASM view preview value that one response can carry as before', async () => {
+        // A TEXT of exactly the aggregate limit passes the limit with the
+        // column names, and the guard refuses the response it is read into.
+        const body = `SELECT 1 AS id, replace(hex(zeroblob(${MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES / 2})), '0', 'x') AS value`;
+        for (const [label, engine] of await createPreviewEngines()) {
+            try {
+                const read = await largestValueCopy(
+                    () => engine.previewViewDefinition('limit_value', body, 50, 'create')
+                );
+                const refusal = previewRefusal(read, label);
+                const unmeasured = readPreviewThroughResponseGuard(engine, previewSql('limit_value', body));
+                assert.strictEqual(refusal.message, unmeasured.refusal?.message, label);
+                assert.deepStrictEqual(read.result?.rows, unmeasured.result.rows, label);
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('reports an error in a later row of a WASM view preview past the response limit', async () => {
+        const body = previewRows(40, 'CASE WHEN i = 40 THEN abs(-9223372036854775808) ELSE zeroblob(1000000) END');
+        for (const [label, engine] of await createPreviewEngines()) {
+            try {
+                const read = await countStatementCopies(
+                    engine,
+                    () => engine.previewViewDefinition('later_error_preview', body, 50, 'create')
+                );
+                assert.match(String(read.error), /integer overflow/, label);
+                assert.ok(read.valueBytes <= MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES + 1_000_000, `${label}: ${read.valueBytes}`);
+                assert.throws(
+                    () => readPreviewThroughResponseGuard(engine, previewSql('later_error_preview', body)),
+                    /integer overflow/,
+                    label
+                );
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('stops a WASM view preview read at its row limit', async () => {
+        const setup = 'CREATE TABLE numbers (i INTEGER); ' +
+            'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO numbers SELECT i FROM n';
+        for (const [label, engine] of await createPreviewEngines(setup)) {
+            try {
+                const readPreview = (sql: string): QueryResultSet =>
+                    (engine as any).executeSingleQuery(sql, undefined, 10);
+                assert.throws(
+                    () => readPreview('SELECT i, i * 2 AS twice FROM numbers'),
+                    /more than its 10 rows/,
+                    label
+                );
+
+                // A read that keeps to its limit, as every preview's SQL does.
+                const limited = 'SELECT i, i * 2 AS twice FROM numbers LIMIT 10';
+                assert.deepStrictEqual(
+                    readPreview(limited),
+                    readPreviewThroughResponseGuard(engine, limited).result,
+                    label
+                );
+                for (const limit of [10, 600]) {
+                    const view = `numbers_${limit}`;
+                    const preview = await engine.previewViewDefinition(view, 'SELECT i FROM numbers', limit, 'create');
+                    assert.strictEqual(preview.rows.length, Math.min(limit, 100), label);
+                    const unmeasured = readPreviewThroughResponseGuard(
+                        engine,
+                        `WITH "${view}" AS (SELECT i FROM numbers\n) SELECT * FROM "${view}" LIMIT ${Math.min(limit, 100)}`
+                    );
+                    assert.deepStrictEqual(preview, unmeasured.result, label);
+                }
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
+        }
+    });
+
+    it('returns WASM view previews within the response limit as it read them before', async () => {
+        const name = 'c'.repeat(1 << 20);
+        const setup =
+            `CREATE TABLE long_name ("${name}" INTEGER); INSERT INTO long_name VALUES (1); ` +
+            'CREATE TABLE short_names (a INTEGER, b TEXT); INSERT INTO short_names VALUES (1, \'one\')';
+        const cases: Array<[string, string]> = [
+            ['mixed', "SELECT 7 AS i, 2.5 AS r, CAST(1 AS REAL) AS ir, 9007199254740993 AS big, " +
+                "'h\u00e9llo \u4e16\u754c' AS t, X'00FF10' AS b, NULL AS n, 'a' || char(0) || 'b' AS z, " +
+                "CAST(X'EFBBBF41' AS TEXT) AS mark"],
+            ['text near the limit', previewRows(30, "replace(hex(zeroblob(500000)), '0', 'x')")],
+            ['blobs', previewRows(20, 'zeroblob(1000000)')],
+            ['blob at the binary value limit', `SELECT zeroblob(${MAX_WEBVIEW_BINARY_VALUE_BYTES}) AS value`],
+            ['repeated columns', 'SELECT *, * FROM short_names'],
+            ['long column name', 'SELECT * FROM long_name']
+        ];
+        for (const [engineLabel, engine] of await createPreviewEngines(setup)) {
+            try {
+                for (const [caseLabel, body] of cases) {
+                    const label = `${engineLabel}, ${caseLabel}`;
+                    const view = 'ordinary_preview';
+                    const preview = await engine.previewViewDefinition(view, body, 50, 'create');
+                    const unmeasured = readPreviewThroughResponseGuard(engine, previewSql(view, body));
+                    assert.strictEqual(unmeasured.refusal, undefined, label);
+                    assert.deepStrictEqual(preview, unmeasured.result, label);
+                }
+            } finally {
+                (engine as WasmDatabaseEngine).shutdown();
+            }
         }
     });
 

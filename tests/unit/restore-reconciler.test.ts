@@ -44,11 +44,18 @@ const roundTripTracker = (
 describe('reconcileRestoredDatabase', () => {
   it('hot-exit round-trip retains a complete within-cap barrier segment for WASM replay', async () => {
     const applied: LabeledModification[] = [];
+    // A backup without a recorded setting replays with foreign keys off.
+    let foreignKeys = 1;
     const operations = {
       applyModifications: async (entries: LabeledModification[]) => {
         applied.push(...entries);
       },
-      undoModification: async () => {}
+      undoModification: async () => {},
+      executeQuery: async (sql: string) => {
+        const set = /^PRAGMA foreign_keys = (ON|OFF)$/.exec(sql);
+        if (set) foreignKeys = set[1] === 'ON' ? 1 : 0;
+        return set ? [] : [{ headers: ['foreign_keys'], rows: [[foreignKeys]] }];
+      }
     } as unknown as DatabaseOperations;
     const tracker = new ModificationTracker<LabeledModification>(300);
     tracker.recordBarrier({

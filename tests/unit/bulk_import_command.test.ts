@@ -14,6 +14,9 @@ import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-
 import { createNativeDatabaseConnection } from '../../src/nativeWorker';
 import { serializeOperations } from '../../src/core/operation-serializer';
 import { NO_FILE_SYMLINKS } from './helpers/symlinks';
+import { getFormatHelper } from '../../src/tableExporter';
+import { startPipeWriter } from './helpers/pipe-writer';
+import { execFileSync } from 'node:child_process';
 
 interface Scenario {
     source?: string | Uint8Array;
@@ -264,6 +267,34 @@ it('native import keeps its schema snapshot through the first write after an ext
     });
 });
 
+it('import command reads an Excel-format export back as the values exported', async () => {
+    const values = ['Temps: 5; -3; -7', 'Steps:\n- open\n- save', 'a\u200Cb', 'x;a\u200C-b'];
+    const source = getFormatHelper('excel', 'items', true, true)
+        .exportMemory(['id', 'value'], values.map((value, index) => [index + 1, value]));
+    assert.ok(source.startsWith('\uFEFF') && source.includes('; \u200C-3'));
+    await runWizard('wasm', {
+        source,
+        verify: async ({ ops, errors, edits }) => {
+            assert.deepEqual(errors, []);
+            assert.equal(edits.length, 1);
+            assert.deepEqual((await ops.executeQuery('SELECT value FROM items ORDER BY id'))[0].rows, values.map(value => [value]));
+        }
+    });
+});
+
+it('import command keeps every U+200C of a CSV file without a byte order mark', async () => {
+    const values = ['s;\u200C=1', 'x\n\u200C-3', 'a\t\u200C+b'];
+    const source = 'id,value\n' + values.map((value, index) => `${index + 1},"${value}"`).join('\n') + '\n';
+    await runWizard('wasm', {
+        source,
+        verify: async ({ ops, errors, edits }) => {
+            assert.deepEqual(errors, []);
+            assert.equal(edits.length, 1);
+            assert.deepEqual((await ops.executeQuery('SELECT value FROM items ORDER BY id'))[0].rows, values.map(value => [value]));
+        }
+    });
+});
+
 for (const change of ['truncated', 'overwritten with restored mtime'] as const) {
     it(`import command rejects a source ${change} while reading`, async () => {
         await runWizard('wasm', {
@@ -326,6 +357,34 @@ it('import command keeps the held descriptor when the selected source symlink is
         }
     });
 });
+
+for (const linked of [false, true]) {
+    it(`import command refuses a pipe${linked ? ', reached through a link,' : ''} chosen as the source before reading it`, { skip: process.platform === 'win32' ? 'POSIX file kinds' : false }, async () => {
+        let writer: ReturnType<typeof startPipeWriter> | undefined;
+        try {
+            await runWizard('wasm', {
+                sourceUri: file => {
+                    const pipe = path.join(path.dirname(file), 'pipe.csv');
+                    execFileSync('mkfifo', [pipe]);
+                    writer = startPipeWriter(pipe);
+                    if (!linked) return vscode.Uri.file(pipe);
+                    const link = path.join(path.dirname(file), 'linked.csv');
+                    fs.symlinkSync(pipe, link);
+                    return vscode.Uri.file(link);
+                },
+                verify: async ({ ops, errors, edits }) => {
+                    await writer?.stop();
+                    assert.equal(writer?.opened(), false, 'the source was held open for reading');
+                    assert.match(errors[0] ?? '', /regular CSV\/JSON file/);
+                    assert.deepEqual(edits, []);
+                    assert.deepEqual((await ops.executeQuery('SELECT id FROM items'))[0].rows, []);
+                }
+            });
+        } finally {
+            await writer?.stop();
+        }
+    });
+}
 
 for (const remoteName of ['ssh-remote', 'dev-container', 'codespaces']) {
     it(`import command accepts the file URI returned to a ${remoteName} workspace extension host`, async () => {

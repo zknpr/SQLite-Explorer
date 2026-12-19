@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
 /**
- * Publish the six GitHub-release VSIX assets to the Microsoft Marketplace.
+ * Publish the GitHub-release VSIX assets (one per entry of PACKAGE_VARIANTS) to the Microsoft Marketplace.
  *
  * The PAT is read from macOS Keychain service `vsce.k` and passed only in the
  * child process environment expected by VSCE. It is never placed in argv, an
  * environment file, or logs. If automation is unavailable, the Microsoft web
- * portal remains the manual fallback: drag all six VSIX files into one release.
+ * portal remains the manual fallback: drag all the VSIX files into one release.
  */
 
 import { resolve } from 'node:path';
@@ -88,7 +88,7 @@ export async function run(argv = process.argv.slice(2), options = {}) {
       for (const asset of prepared.assets) {
         log(`Would run: vsce publish --packagePath ${asset.name}`);
       }
-      log('Dry run complete; all six assets passed content and SHA-256 gates; nothing was published.');
+      log('Dry run complete; all assets passed content and SHA-256 gates; nothing was published.');
       return;
     }
 

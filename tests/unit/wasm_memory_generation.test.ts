@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
-import { stagedSnapshotAccess } from '../../src/atomicDatabaseWrite';
+import { leftoverSweeps, stagedSnapshotAccess } from '../../src/atomicDatabaseWrite';
 import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-db';
 
 // These tests intercept the save's snapshot by the name of its private directory. On Linux a
@@ -17,6 +17,12 @@ const changed = /database file changed on disk|database save target changed/i;
 let directory: string;
 const engines = new Set<WasmDatabaseEngine>();
 const warnings: unknown[][] = [];
+
+/** A save's answer: whether its engine must reopen, and the file now at `target`. */
+function answerFor(target: string, requiresReopen: boolean) {
+  const now = fs.statSync(target, { bigint: true });
+  return { requiresReopen, installed: { dev: now.dev, ino: now.ino } };
+}
 
 function fixture(name = 'source.db', value = 'original') {
   const file = path.join(directory, name);
@@ -73,7 +79,9 @@ async function memoryValue(engine: WasmDatabaseEngine) {
   return (await engine.executeQuery('SELECT value FROM items WHERE id=1'))[0].rows[0][0];
 }
 
-function assertNoTemporaryFiles() {
+/** After the sweep a successful save starts, whose hold on the folder is a file of its own there (Windows). */
+async function assertNoTemporaryFiles() {
+  await leftoverSweeps.pending;
   assert.deepEqual(fs.readdirSync(directory).filter(name => name.includes('.sqlite-explorer-')), []);
 }
 
@@ -102,11 +110,11 @@ describe('small local WASM file generations', () => {
     assert.deepEqual(fs.readFileSync(source), externalBytes);
     assert.equal(await memoryValue(engine), 'unsaved overlay');
     const recovery = path.join(directory, 'recovered.db');
-    assert.deepEqual(await engine.writeToFile(recovery), { requiresReopen: false });
+    assert.deepEqual(await engine.writeToFile(recovery), answerFor(recovery, false));
     assert.equal(diskValue(recovery), 'unsaved overlay');
     assert.deepEqual(fs.readFileSync(source), externalBytes);
     await assert.rejects(() => engine.writeToFile(source), changed);
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('saves a WAL database as a WAL database that SQLite reads back intact', async () => {
@@ -170,12 +178,12 @@ describe('small local WASM file generations', () => {
     for (const value of ['first save', 'second save', 'third save']) {
       const inode = fs.statSync(source).ino;
       await edit(engine, value);
-      assert.deepEqual(await engine.writeToFile(source), { requiresReopen: false });
+      assert.deepEqual(await engine.writeToFile(source), answerFor(source, false));
       assert.equal(diskValue(source), value);
       assert.equal(await memoryValue(engine), value);
       assert.notEqual(fs.statSync(source).ino, inode);
     }
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('saves unchanged file bytes after metadata-only changes, including after its own prior saves', async () => {
@@ -189,7 +197,7 @@ describe('small local WASM file generations', () => {
       assert.equal(diskValue(source), value);
       assert.equal(await memoryValue(engine), value);
     }
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('keeps a view draft usable when only the source metadata changed', async () => {
@@ -226,7 +234,7 @@ describe('small local WASM file generations', () => {
     const recovery = path.join(directory, 'metadata-recovery.db');
     await engine.writeToFile(recovery);
     assert.equal(diskValue(recovery), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('checks the complete content after a metadata-only mismatch, not just the first hash chunk', async () => {
@@ -245,7 +253,7 @@ describe('small local WASM file generations', () => {
     await assert.rejects(() => engine.writeToFile(source), changed);
     assert.deepEqual(fs.readFileSync(source), externalBytes);
     assert.equal(await memoryValue(engine), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('retains the source and overlay when metadata verification cannot read the file, then allows retry', async () => {
@@ -264,7 +272,7 @@ describe('small local WASM file generations', () => {
     assert.equal(await memoryValue(engine), 'unsaved overlay');
     await engine.writeToFile(source);
     assert.equal(diskValue(source), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('does not accept the old descriptor when the pathname is replaced during metadata verification', async t => {
@@ -291,7 +299,7 @@ describe('small local WASM file generations', () => {
     assert.equal(diskValue(source), 'replacement during verification');
     assert.equal(await memoryValue(engine), 'unsaved overlay');
     await assert.rejects(() => engine.writeToFile(source), changed);
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('preserves connection PRAGMAs and foreign-key enforcement across exports and repeated saves', async () => {
@@ -400,7 +408,7 @@ describe('small local WASM file generations', () => {
     assert.equal(await memoryValue(engine), 'unsaved overlay');
     await engine.writeToFile(source);
     assert.equal(diskValue(source), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('does not advance the source generation for early or mid-save cancellation and can retry', async () => {
@@ -419,7 +427,7 @@ describe('small local WASM file generations', () => {
     assert.deepEqual(fs.readFileSync(source), before);
     await engine.writeToFile(source);
     assert.equal(diskValue(source), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('preserves an external replacement that arrives while the temporary snapshot is being written', async () => {
@@ -433,7 +441,7 @@ describe('small local WASM file generations', () => {
     await assert.rejects(() => engine.writeToFile(source), changed);
     assert.equal(diskValue(source), 'late external replacement');
     assert.equal(await memoryValue(engine), 'unsaved overlay');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('checks source symlink retargeting at the final commit gate and preserves both databases', async t => {
@@ -452,7 +460,7 @@ describe('small local WASM file generations', () => {
     await assert.rejects(() => engine.writeToFile(link), changed);
     assert.deepEqual(fs.readFileSync(original), before);
     assert.equal(diskValue(external), 'other database');
-    assertNoTemporaryFiles();
+    await assertNoTemporaryFiles();
   });
 
   it('preserves a stable source symlink across repeated saves', async t => {
@@ -485,6 +493,10 @@ describe('small local WASM file generations', () => {
         mock.method(handle, 'readFile', async (...readArgs: Parameters<typeof readHandle>) => {
           const bytes = await readHandle(...readArgs); changeAfterRead(); return bytes;
         });
+        const readChunk = handle.read.bind(handle) as (...readArgs: unknown[]) => Promise<unknown>;
+        mock.method(handle, 'read', async (...readArgs: unknown[]) => {
+          const result = await readChunk(...readArgs); changeAfterRead(); return result;
+        });
       }
       return handle;
     });
@@ -497,12 +509,33 @@ describe('small local WASM file generations', () => {
     const source = fixture(); const incoming = fixture('incoming.db', 'post-commit replacement');
     const engine = await open(source); await edit(engine);
     const rename = fs.renameSync;
+    const stat = fs.statSync;
+    // Windows refuses a rename onto the file while the save holds the copy it
+    // put in place (renameHoldingCopy): there the other generation takes the
+    // name at the save's first look at it once that hold is let go.
+    let substitution: 'not yet' | 'refused' | 'done' = 'not yet';
     const intercept = mock.method(fs, 'renameSync', (...args: Parameters<typeof rename>) => {
       rename(...args);
-      if (String(args[0]).includes('.sqlite-explorer-') && String(args[1]) === source) rename(incoming, source);
+      if (substitution !== 'not yet' || !String(args[0]).includes('.sqlite-explorer-') || String(args[1]) !== source) return;
+      try {
+        rename(incoming, source);
+        substitution = 'done';
+      } catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        substitution = 'refused';
+      }
     });
+    const afterHold = mock.method(fs, 'statSync', ((file: fs.PathLike, ...rest: unknown[]) => {
+      if (substitution === 'refused' && String(file) === source) {
+        rename(incoming, source);
+        substitution = 'done';
+      }
+      return (stat as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.statSync);
     await engine.writeToFile(source);
     intercept.mock.restore();
+    afterHold.mock.restore();
+    assert.equal(substitution, 'done');
     assert.equal(diskValue(source), 'post-commit replacement');
     await assert.rejects(() => engine.writeToFile(source), changed);
     assert.ok(warnings.some(args => args.some(value => /generation.*verif/i.test(String(value)))));

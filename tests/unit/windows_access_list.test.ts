@@ -9,15 +9,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { captureDatabaseFileGeneration, writeDatabaseSnapshotAtomically } from '../../src/atomicDatabaseWrite';
+import { captureDatabaseFileGeneration, leftoverSweeps, writeDatabaseSnapshotAtomically } from '../../src/atomicDatabaseWrite';
 import { createDatabaseEngine, type WasmDatabaseEngine } from '../../src/core/sqlite-db';
 import { writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
+import { runtimeWriteLock } from '../../src/runtimeWriteLock';
 import {
     parseAccessList,
     ReplacedFileAccessList,
     sameAccessList,
     type AccessListHost
 } from '../../src/windowsAccessList';
+import { unfinishedTransactionJournal, writeDatabase } from './helpers/rollback-journal';
+import { readerElsewhere } from './helpers/save-lock';
+import { withChildHook, withoutChild } from './helpers/save-child';
 
 /**
  * A save that replaces a file by rename leaves a new file under the old name,
@@ -333,13 +337,17 @@ async function snapshotSave(
 // The route is chosen by the list alone, so it can be taken on every platform:
 // the model answers as Windows would, and the save's files are real.
 describe('a save that writes into its target', () => {
-    const setup = () => {
-        const directory = scratch();
+    const setup = (base?: string) => {
+        const directory = base === undefined ? scratch() : fs.mkdtempSync(path.join(base, 'windows-access-list-'));
         const target = path.join(directory, 'a.db');
         database(target, 'old');
         return { directory, target: fs.realpathSync(target) };
     };
-    const leftovers = (directory: string) => fs.readdirSync(directory).filter(name => name !== 'a.db');
+    // After the sweep a successful save starts, whose hold on the folder is a file of its own there.
+    const leftovers = async (directory: string) => {
+        await leftoverSweeps.pending;
+        return fs.readdirSync(directory).filter(name => name !== 'a.db');
+    };
 
     it('keeps the file, and writes the snapshot in the account\'s temporary folder', async () => {
         const { directory, target } = setup();
@@ -368,15 +376,17 @@ describe('a save that writes into its target', () => {
             // In the account's temporary folder, in a directory of its own, and gone afterwards.
             assert.equal(path.dirname(path.dirname(snapshotPath)), fs.realpathSync.native(os.tmpdir()));
             assert.equal(fs.existsSync(path.dirname(snapshotPath)), false);
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
             assert.deepEqual(warnings.filter(message => !/durability/.test(message)), []);
             // Nothing but reads was asked of a program.
             assert.ok(windows.calls.length > 0 && windows.calls.every(call => call.args[1] === '/save'));
             // The file was held twice: while its list was read, and again for the copy. That second hold
             // comes before the save's last look at the file and lasts until it has looked once more,
             // after the copy: a check made before the hold says nothing about the file that is held.
+            // A copy made in this process looks once more, right before it.
             const held = windows.events.filter(event => event.endsWith(' a.db') && event !== 'read a.db');
-            assert.deepEqual(held.slice(held.lastIndexOf('hold a.db')), ['hold a.db', 'look at a.db', 'look at a.db', 'let go of a.db']);
+            const looks = runtimeWriteLock.binary !== null ? 2 : 3;
+            assert.deepEqual(held.slice(held.lastIndexOf('hold a.db')), ['hold a.db', ...Array<string>(looks).fill('look at a.db'), 'let go of a.db']);
             assert.equal(held.filter(event => event === 'hold a.db').length, 2);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
@@ -410,7 +420,7 @@ describe('a save that writes into its target', () => {
             assert.equal(tablesOf(target), 'fresh');
             assert.notEqual(fs.statSync(target, { bigint: true }).ino, before.ino);
             assert.equal(fs.realpathSync(path.dirname(snapshotPath)), fs.realpathSync(directory));
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -436,7 +446,7 @@ describe('a save that writes into its target', () => {
             try { other.exec('CREATE TABLE theirs(x)'); } finally { other.close(); }
             await assert.rejects(snapshotSave(target, { host: windows.host, opened }), /changed|Reload/i);
             assert.equal(tablesOf(target), 'fresh,theirs');
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -478,7 +488,7 @@ describe('a save that writes into its target', () => {
             // So the next save does not write over what the other program added.
             await assert.rejects(snapshotSave(target, { host: windows.host, opened, rows: 9 }), /changed on disk/);
             assert.equal(tablesOf(target), 'fresh,theirs');
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -492,13 +502,16 @@ describe('a save that writes into its target', () => {
             const windows = fakeWindows();
             windows.lists.set(target, CUT_OFF);
             // The model's hold keeps nothing in place, as a real one does: the name is re-pointed after
-            // the save's last look at its snapshot, which follows its last look at the target.
+            // the save's last look at its snapshot, which follows its last look at the target. A copy
+            // made in this process looks once more, right before it.
+            const throughRuntime = runtimeWriteLock.binary !== null;
+            const lastLook = throughRuntime ? 2 : 3;
             let looks = 0;
             const files = new Proxy(fs, {
                 get(real, key) {
                     if (key !== 'lstatSync') return Reflect.get(real, key);
                     return (file: fs.PathLike, options?: fs.StatSyncOptions) => {
-                        if (String(file).endsWith('snapshot.db') && ++looks === 2) {
+                        if (String(file).endsWith('snapshot.db') && ++looks === lastLook) {
                             real.renameSync(target, `${target}.moved`);
                             real.renameSync(theirs, target);
                         }
@@ -507,11 +520,52 @@ describe('a save that writes into its target', () => {
                 }
             });
 
-            await assert.rejects(snapshotSave(target, { host: windows.host, files }), /was replaced while it was written into\./);
+            // Found before the copy: by the copy's own handle (the runtime's), or by a look at the name in
+            // one step with SQLite's open of it (in a child of the save's, or in this process).
+            await assert.rejects(snapshotSave(target, { host: windows.host, files }), /Database save target changed during the save; retry\./);
 
-            assert.equal(looks >= 2, true);
+            assert.equal(looks >= lastLook, true);
             assert.equal(tablesOf(`${target}.moved`), 'old', 'the file the save resolved was not written');
             assert.ok(windows.events.includes('hold a.db') && windows.events.at(-1) === 'let go of a.db', windows.events.join(', '));
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('fails when the target\'s name leads to another file at this process\'s SQLite open for the copy, and leaves the file resolved as it was', async (t) => {
+        // The copy in this process: its SQLite opens the name, which leads to another file.
+        const binary = runtimeWriteLock.binary;
+        runtimeWriteLock.binary = null;
+        t.after(() => { runtimeWriteLock.binary = binary; });
+        // On the temporary folder's drive: a copy in this process makes its journal there, and
+        // on another drive (a CI runner's checkout) it is refused first, with a message of its own.
+        const { directory, target } = setup(os.tmpdir());
+        try {
+            const theirs = path.join(directory, 'theirs.db');
+            database(theirs, 'theirs');
+            const windows = fakeWindows();
+            windows.lists.set(target, CUT_OFF);
+            const sqlite = require('node:sqlite') as { backup: (...args: unknown[]) => Promise<unknown> };
+            const real = sqlite.backup;
+            let moved = false;
+            sqlite.backup = (...args: unknown[]) => {
+                if (!moved) {
+                    moved = true;
+                    fs.renameSync(target, `${target}.moved`);
+                    fs.renameSync(theirs, target);
+                }
+                return real(...args);
+            };
+            t.after(() => { sqlite.backup = real; });
+
+            // Found by the copy's first step where the system shows its locks (Linux), after the copy otherwise.
+            await withoutChild(() => assert.rejects(
+                snapshotSave(target, { host: windows.host }),
+                /Database save target changed during the save; retry\.|was replaced while it was written into\./
+            ));
+
+            assert.equal(moved, true);
+            assert.equal(tablesOf(`${target}.moved`), 'old', 'the file the save resolved was not written');
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -533,7 +587,7 @@ describe('a save that writes into its target', () => {
             await assert.rejects(snapshotSave(target, { host: windows.host }), /Cannot write into '.*': sharing violation\. The file was not changed\./);
 
             assert.equal(tablesOf(target), 'old');
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -584,31 +638,24 @@ describe('a save that writes into its target', () => {
             const target = fs.realpathSync(directory) + path.sep + 'a.db';
             const windows = fakeWindows();
             windows.lists.set(target, CUT_OFF);
-            const holding = (): DatabaseSync => {
-                const reader = new DatabaseSync(target, { readOnly: true });
-                reader.exec('BEGIN');
-                reader.prepare('SELECT count(*) FROM sqlite_schema').get();
-                return reader;
-            };
 
             fs.writeFileSync(target, '');
-            const brief = holding();
-            setTimeout(() => { brief.exec('COMMIT'); brief.close(); }, 100);
+            const brief = await readerElsewhere(target);
+            setTimeout(() => { void brief.letGo(); }, 100);
             const started = performance.now();
             await snapshotSave(target, { host: windows.host });
             assert.ok(performance.now() - started >= 80, 'it waited for the reader');
             assert.equal(tablesOf(target), 'fresh');
 
             fs.writeFileSync(target, '');
-            const lasting = holding();
+            const lasting = await readerElsewhere(target);
             try {
                 await assert.rejects(snapshotSave(target, { host: windows.host }), /Another program has '.*' open or locked: close the database there and save again\. The file was not changed\./);
                 assert.equal(fs.statSync(target).size, 0);
             } finally {
-                lasting.exec('COMMIT');
-                lasting.close();
+                await lasting.letGo();
             }
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -619,30 +666,28 @@ describe('a save that writes into its target', () => {
         try {
             const windows = fakeWindows();
             windows.lists.set(target, CUT_OFF);
-            const holding = (): DatabaseSync => {
-                const reader = new DatabaseSync(target, { readOnly: true });
-                reader.exec('BEGIN');
-                reader.prepare('SELECT count(*) FROM sqlite_schema').get();
-                return reader;
-            };
 
-            const brief = holding();
-            setTimeout(() => { brief.exec('COMMIT'); brief.close(); }, 100);
+            const brief = await readerElsewhere(target);
+            setTimeout(() => { void brief.letGo(); }, 100);
             await snapshotSave(target, { host: windows.host });
             assert.equal(tablesOf(target), 'fresh');
 
-            const lasting = holding();
+            const lasting = await readerElsewhere(target);
             try {
                 const started = performance.now();
                 await assert.rejects(snapshotSave(target, { host: windows.host, rows: 9 }), /exclusive SQLite lock|open or locked/);
                 assert.ok(performance.now() - started >= 500, 'it tried again for a while first');
-                // What the reader has is what was there.
-                assert.equal(lasting.prepare('SELECT count(*) AS n FROM fresh').get()?.n, 3);
             } finally {
-                lasting.exec('COMMIT');
-                lasting.close();
+                await lasting.letGo();
             }
-            assert.deepEqual(leftovers(directory), []);
+            // The file is what the first save wrote.
+            const after = new DatabaseSync(path.toNamespacedPath(target), { readOnly: true });
+            try {
+                assert.equal(after.prepare('SELECT count(*) AS n FROM fresh').get()?.n, 3);
+            } finally {
+                after.close();
+            }
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -662,7 +707,7 @@ describe('a save that writes into its target', () => {
                 /Cannot write into '.*': attempt to write a readonly database\. The file was not changed\. It is read-only, or a WAL file with another page size/);
 
             assert.deepEqual(fs.readFileSync(target), before);
-            assert.deepEqual(leftovers(directory).filter(name => !/-(wal|shm)$/.test(name)), []);
+            assert.deepEqual((await leftovers(directory)).filter(name => !/-(wal|shm)$/.test(name)), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -679,7 +724,152 @@ describe('a save that writes into its target', () => {
             await assert.rejects(snapshotSave(target, { host: windows.host }), /is not a SQLite database, and its permissions are its own/);
 
             assert.deepEqual(fs.readFileSync(target), Buffer.alloc(20000, 0x41));
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('takes its lock on a target another program wrote into before it, and stops after it', async () => {
+        // At the same moment: nothing, or another connection's write into the file where it is, left
+        // unfinished: the lock's open recovers its journal.
+        for (const write of [false, true]) {
+            const { directory, target } = setup();
+            try {
+                let looked = false;
+                const files = new Proxy(fs, {
+                    get(real, key) {
+                        if (key !== 'statSync') return Reflect.get(real, key);
+                        return (file: fs.PathLike, options?: fs.StatSyncOptions) => {
+                            if (write && !looked && String(file) === `${target}-wal`) {
+                                looked = true;
+                                const other = new DatabaseSync(target);
+                                let journal: Buffer;
+                                try {
+                                    other.exec('INSERT INTO old VALUES (4); PRAGMA synchronous = OFF; BEGIN; INSERT INTO old VALUES (5)');
+                                    journal = real.readFileSync(`${target}-journal`);
+                                } finally {
+                                    other.close();
+                                }
+                                real.writeFileSync(`${target}-journal`, journal);
+                            }
+                            return real.statSync(file, options);
+                        };
+                    }
+                });
+
+                const saved = snapshotSave(target, { host: fakeWindows().host, files });
+
+                if (write) {
+                    await assert.rejects(saved, /Database save target changed during the save; retry\./);
+                    assert.equal(looked, true);
+                    assert.equal(fs.existsSync(`${target}-journal`), false);
+                    assert.equal(tablesOf(target), 'old');
+                } else {
+                    await saved;
+                    assert.equal(tablesOf(target), 'fresh');
+                }
+                assert.deepEqual(await leftovers(directory), []);
+            } finally {
+                fs.rmSync(directory, { recursive: true, force: true });
+            }
+        }
+    });
+
+    it('writes into a file beside the journal of a transaction that did not finish', async () => {
+        const directory = scratch();
+        try {
+            const target = fs.realpathSync(directory) + path.sep + 'a.db';
+            writeDatabase(target);
+            fs.writeFileSync(`${target}-journal`, unfinishedTransactionJournal(target));
+            const windows = fakeWindows();
+            windows.lists.set(target, CUT_OFF);
+
+            // The lock recovers the journal, which changes the file under the save: the first save
+            // stops there and the next one goes through.
+            await assert.rejects(snapshotSave(target, { host: windows.host }), /Database save target changed during the save; retry\./);
+            assert.equal(fs.existsSync(`${target}-journal`), false);
+            await snapshotSave(target, { host: windows.host });
+
+            assert.equal(tablesOf(target), 'fresh');
+            assert.deepEqual(await leftovers(directory), []);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('writes into a file that holds no database yet, beside the journal of its first transaction', async () => {
+        // What a first transaction leaves when the file got its size but none of its pages: SQLite recovers
+        // the journal, which empties the file, and the copy goes into it.
+        const directory = scratch();
+        try {
+            const target = fs.realpathSync(directory) + path.sep + 'a.db';
+            const made = path.join(directory, 'made.db');
+            const writer = new DatabaseSync(made);
+            let journal: Buffer;
+            try {
+                writer.exec('PRAGMA synchronous = OFF; BEGIN; CREATE TABLE t (v)');
+                journal = fs.readFileSync(`${made}-journal`);
+            } finally {
+                writer.close();
+            }
+            fs.rmSync(made);
+            fs.writeFileSync(target, Buffer.alloc(4096));
+            fs.writeFileSync(`${target}-journal`, journal);
+            const windows = fakeWindows();
+            windows.lists.set(target, CUT_OFF);
+
+            await snapshotSave(target, { host: windows.host });
+
+            assert.equal(tablesOf(target), 'fresh');
+            assert.deepEqual(await leftovers(directory), []);
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('holds the journal\'s name for itself while it copies into a file beside a journal SQLite plays back', { skip: process.platform === 'win32' && 'the names are held off Windows' }, async (t) => {
+        // The extension host makes the copy.
+        const binary = runtimeWriteLock.binary;
+        runtimeWriteLock.binary = null;
+        t.after(() => { runtimeWriteLock.binary = binary; });
+        const directory = scratch();
+        try {
+            const target = fs.realpathSync(directory) + path.sep + 'a.db';
+            const made = path.join(directory, 'made.db');
+            const writer = new DatabaseSync(made);
+            let journal: Buffer;
+            try {
+                writer.exec('PRAGMA synchronous = OFF; BEGIN; CREATE TABLE t (v)');
+                journal = fs.readFileSync(`${made}-journal`);
+            } finally {
+                writer.close();
+            }
+            fs.rmSync(made);
+            fs.writeFileSync(target, Buffer.alloc(4096));
+            fs.writeFileSync(`${target}-journal`, journal);
+            const windows = fakeWindows();
+            windows.lists.set(target, CUT_OFF);
+            // What is at the journal's name as the copy's SQLite opens the file.
+            const sqlite = require('node:sqlite') as { backup: (...args: unknown[]) => Promise<unknown> };
+            const real = sqlite.backup;
+            let seen: fs.BigIntStats | undefined;
+            sqlite.backup = (...args: unknown[]) => {
+                seen ??= fs.lstatSync(`${target}-journal`, { bigint: true });
+                return real(...args);
+            };
+            t.after(() => { sqlite.backup = real; });
+
+            // The copy made in this process, where the backup is seen; the next test makes it in a child of the save's.
+            await withoutChild(() => snapshotSave(target, { host: windows.host }));
+
+            assert.equal(tablesOf(target), 'fresh');
+            assert.ok(seen, 'the copy was made here');
+            // This save's own empty file, not the journal it found: SQLite does not remove it and make one again by name.
+            assert.equal(seen.isFile(), true);
+            assert.equal(seen.size, 0n);
+            assert.equal(seen.uid, BigInt(process.geteuid!()));
+            assert.deepEqual(await leftovers(directory), []);
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
         }
@@ -699,7 +889,7 @@ describe('a save that writes into its target', () => {
             );
 
             assert.deepEqual([...fs.readFileSync(target)], [1, 2, 3, 4, 5, 6, 7, 8]);
-            assert.deepEqual(leftovers(directory), []);
+            assert.deepEqual(await leftovers(directory), []);
             assert.ok(windows.calls.every(call => call.args[1] === '/save'));
 
             // When the lists could not be compared, it says that and why, not that the file has a list of its own.

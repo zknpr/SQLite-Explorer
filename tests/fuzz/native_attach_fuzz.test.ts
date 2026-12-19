@@ -87,7 +87,8 @@ function attachStatement(target: string, alias: string) {
 
 function vacuumStatement(target: string) {
     const file = filenameExpression(target);
-    const schema = pick(['', ' main', ' "main"', ' [main]', ' `main`', " 'main'"]);
+    // SQLite 3.55 copies the TEMP database for VACUUM temp INTO.
+    const schema = pick(['', ' main', ' "main"', ' [main]', ' `main`', " 'main'", ' temp', ' "temp"', ' TEMP']);
     return { sql: `${explainPrefix()}${caseVariant('vacuum')}${schema} ${trivia()}${caseVariant('into')} ${trivia()}${file.sql}`, params: file.params };
 }
 

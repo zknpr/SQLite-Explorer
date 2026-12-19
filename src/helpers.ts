@@ -234,6 +234,23 @@ const CC_REGEX = /\b(?:\d[ -]*?){13,16}\b/g;
 const SSN_REGEX = /\b\d{3}[-\s]?\d{2}[-\s]?\d{4}\b/g;
 
 /**
+ * Error text with the credentials a URI or a request can carry left out: the
+ * user part and the query of a URI, an authorization header's value, a
+ * secret-named parameter's value, a JSON web token and a GitHub token. The
+ * rest (hosts, paths, words, numbers) is kept as it is.
+ */
+export function maskCredentials(text: string): string {
+  return text
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]*@/gi, '$1***@')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#][^\s'"()<>\[\]{}]*/gi, '$1?***')
+    .replace(/\b(bearer|basic|token)(\s+)(?:(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{20,})/gi, '$1$2***')
+    .replace(/\b((?:access_|refresh_|id_)?token|password|passwd|pwd|secret|client_secret|api[_-]?key|sig|signature|auth)=[^\s&'"(),;]+/gi, '$1=***')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, '***')
+    .replace(/\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}/g, '***')
+    .replace(API_KEY_REGEX, '$1[REDACTED]');
+}
+
+/**
  * Masks sensitive data like emails, phone numbers, API keys, hex strings,
  * credit card numbers, and SSNs in a given string.
  *

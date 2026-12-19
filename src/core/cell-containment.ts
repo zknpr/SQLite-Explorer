@@ -216,6 +216,19 @@ function buildHelperMetadataExpression(columns: string[], byteLimit: number): st
 }
 
 /**
+ * The first WHEN of a value's preview CASE: a TEXT preview is at most
+ * byteLimit bytes. A longer preview is cut to the value's first byteLimit
+ * bytes, which begin with the same characters.
+ */
+function overlongTextPreviewCase(column: string, characterPreview: string, byteLimit: number): string {
+  return (
+    `WHEN typeof(${column}) = 'text' AND octet_length(${column}) > ${byteLimit} ` +
+    `AND octet_length(${characterPreview}) > ${byteLimit} ` +
+    `THEN CAST(substr(CAST(${column} AS BLOB), 1, ${byteLimit}) AS TEXT) `
+  );
+}
+
+/**
  * Wrap a filtered/ordered/paginated SELECT and project only bounded TEXT/BLOB
  * windows. The inner SELECT continues to own WHERE and ORDER BY semantics.
  *
@@ -259,9 +272,16 @@ export function buildCellContainmentQuery(
   const metadataUsesTrailer = columnCount + 1 > SQLITE_MAX_RESULT_COLUMNS;
   const projectedValues = quotedValues.map((column, index) => (
     usesCellHelpers
-      ? `sqlite_explorer_cell_preview(${column}, ${effectiveInlineCellBytes}, ${textCharacterWindow}) ` +
-        `AS ${escapeIdentifier(valueNames[index])}`
+      ? `CASE ` +
+        overlongTextPreviewCase(
+          column,
+          `sqlite_explorer_cell_preview(${column}, ${effectiveInlineCellBytes}, ${textCharacterWindow})`,
+          effectiveInlineCellBytes
+        ) +
+        `ELSE sqlite_explorer_cell_preview(${column}, ${effectiveInlineCellBytes}, ${textCharacterWindow}) ` +
+        `END AS ${escapeIdentifier(valueNames[index])}`
       : `CASE ` +
+        overlongTextPreviewCase(column, `substr(${column}, 1, ${textCharacterWindow})`, effectiveInlineCellBytes) +
         `WHEN typeof(${column}) = 'text' AND octet_length(${column}) > ${effectiveInlineCellBytes} ` +
         `THEN substr(${column}, 1, ${textCharacterWindow}) ` +
         `WHEN typeof(${column}) = 'blob' AND octet_length(${column}) > ${effectiveInlineCellBytes} ` +

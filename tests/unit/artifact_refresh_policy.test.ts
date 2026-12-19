@@ -28,8 +28,8 @@ const sourceRepositoryRoot = path.resolve(
 );
 
 const TXIKI_BRANCH = 'master';
-const TXIKI_COMMIT = 'bb489f886d96922f96df854b65a7d573ace5b690';
-const TXIKI_RUN = '46083982945';
+const TXIKI_COMMIT = '391925446adcec36452893b9dbcc47300c4c502a';
+const TXIKI_RUN = '48352136412';
 
 interface ScriptSpec {
     name: string;

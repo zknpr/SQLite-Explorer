@@ -1055,6 +1055,30 @@ button.section-title:focus-visible,
     white-space: nowrap;
 }
 
+.footer-action {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    padding: 1px 8px;
+    border-radius: 3px;
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.footer-action:hover {
+    background: var(--hover-bg);
+}
+
+.footer-action:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+}
+
+.footer-action[hidden] {
+    display: none;
+}
+
 .footer-right {
     margin-left: auto;
     display: flex;
@@ -1184,6 +1208,17 @@ button.section-title:focus-visible,
     flex-wrap: wrap;
 }
 
+/* Copy for Spreadsheet, beside Cancel and Export, takes only the room they
+   leave, up to its own width, so it does not move them to a second line. */
+#btnCopyForSpreadsheet {
+    flex: 1 1 0;
+    max-width: max-content;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .form-field {
     margin-bottom: 12px;
 }
@@ -1228,19 +1263,86 @@ input[type="checkbox"]:focus-visible {
     height: min(720px, 85vh);
 }
 
-.view-sql-editor {
-    box-sizing: border-box;
-    width: 100%;
-    min-height: 180px;
-    resize: vertical;
-    padding: 8px 10px;
-    border: 1px solid var(--border-color);
+/* Wide enough for formatted SQL to keep each line on one row. */
+.modal-dialog.view-editor-dialog {
+    width: min(960px, calc(100vw - 24px));
+    max-width: min(960px, calc(100vw - 24px));
+}
+
+/* The editor's background, under the comment layer and the editor. */
+.view-sql-field {
+    position: relative;
     border-radius: 3px;
     background: var(--vscode-editor-background, var(--bg-primary));
-    color: var(--vscode-editor-foreground, var(--text-primary));
+}
+
+/* The editor and the comment layer under it lay out text alike, so each
+   tinted comment sits under its text (views.js syncViewSqlEditor). */
+.view-sql-editor,
+.view-sql-backdrop {
+    box-sizing: border-box;
+    padding: 8px 10px;
     font-family: var(--vscode-editor-font-family, monospace);
     font-size: var(--vscode-editor-font-size, 13px);
+    font-style: normal;
+    font-weight: normal;
+    font-variant: normal;
+    font-stretch: normal;
     line-height: 1.5;
+    letter-spacing: normal;
+    word-spacing: normal;
+    text-transform: none;
+    text-indent: 0;
+    text-align: start;
+    tab-size: 8;
+    /* Lines wrap: a row that starts inside a comment is tinted as one. */
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    word-break: normal;
+}
+
+.view-sql-editor {
+    position: relative;
+    z-index: 1;
+    display: block;
+    width: 100%;
+    min-height: 180px;
+    margin: 0;
+    resize: vertical;
+    border: 1px solid var(--border-color);
+    border-radius: 3px;
+    background: transparent;
+    color: var(--vscode-editor-foreground, var(--text-primary));
+}
+
+.view-sql-backdrop {
+    position: absolute;
+    z-index: 0;
+    margin: 0;
+    border: 0;
+    overflow: hidden;
+    pointer-events: none;
+    color: transparent;
+}
+
+.view-sql-comment {
+    border-radius: 2px;
+    background-color: rgba(128, 128, 128, 0.28);
+}
+
+/* The scrollbar keeps one width, also where the system hides scrollbars
+   until they are used. */
+.view-sql-editor::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+
+.view-sql-editor::-webkit-scrollbar-thumb {
+    background-color: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
+}
+
+.view-sql-editor::-webkit-scrollbar-corner {
+    background-color: transparent;
 }
 
 .view-sql-editor:focus {
