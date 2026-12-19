@@ -14,6 +14,7 @@ import { freshImage, identity, noRuntime, posixOnly, readerElsewhere, root, runt
 import { entriesForOther, shareWithOther } from './helpers/access-entries';
 import { withoutChild } from './helpers/save-child';
 import { accessEntryTools } from '../../src/posixAccessEntries';
+import { powerShellEnvironment } from '../../src/windowsFolderAccess';
 
 // Linux reads a file's entries with getfacl alone, and a save says so when it is not there: what these
 // saves log must not depend on that. macOS reads them through the runtime, which the last describe covers.
@@ -1002,7 +1003,7 @@ describe('a save\'s lock taken in the extension host', () => {
             db.close();
             const accounts = (file: string): string[] => childProcess.execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
                 `(Get-Acl -LiteralPath '${file.replace(/'/g, "''")}').Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }`
-            ], { encoding: 'utf8' }).split(/\r?\n/).filter(Boolean);
+            ], { encoding: 'utf8', env: powerShellEnvironment() }).split(/\r?\n/).filter(Boolean);
             let atOpen: string[] | undefined;
             await withPutAtOpen(target, () => {
                 atOpen = accounts(`${target}-wal`);

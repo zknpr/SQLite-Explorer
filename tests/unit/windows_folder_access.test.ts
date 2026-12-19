@@ -11,7 +11,7 @@ import { assertSidecarsUsableHere } from '../../src/pagedWritableSave';
 import { runtimeWriteLock } from '../../src/runtimeWriteLock';
 import { noRuntime, posixOnly, standIn, withRuntime } from './helpers/save-lock';
 
-import { judgeWindowsFolder, parseDescriptor, powerShellReader, windowsBesideFileRefusals, windowsCurrentFolderPath, windowsFolderSecurity, windowsVolumes, type GroupMember } from '../../src/windowsFolderAccess';
+import { judgeWindowsFolder, parseDescriptor, powerShellEnvironment, powerShellReader, windowsBesideFileRefusals, windowsCurrentFolderPath, windowsFolderSecurity, windowsVolumes, type GroupMember } from '../../src/windowsFolderAccess';
 
 /** Who may change a folder on Windows, from the owners and lists of the folders on the way (lists as Get-Acl writes them). */
 
@@ -452,6 +452,24 @@ describe('what the reader of lists makes of PowerShell\'s answer', () => {
       assert.match(String((stub.mock.calls[0]!.arguments[2] as { input: string }).input), /^G\nVC\n/);
     } finally {
       stub.mock.restore();
+    }
+  });
+
+  it('starts Windows PowerShell without the module path of a PowerShell 7 that started this process', () => {
+    const was = process.env.PSModulePath;
+    process.env.PSModulePath = 'C:\\Program Files\\PowerShell\\7\\Modules;C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules';
+    const stub = answer(['U ' + ME, 'L O:' + ME + 'G:SYD:(A;;FA;;;BU)', '']);
+    try {
+      assert.ok(powerShellReader().read(['C:\\p\\a.db']));
+      const env = (stub.mock.calls[0]!.arguments[2] as { env?: NodeJS.ProcessEnv }).env;
+      assert.ok(env, 'PowerShell is given an environment of its own');
+      assert.deepEqual(Object.keys(env).filter(name => name.toLowerCase() === 'psmodulepath'), []);
+      assert.equal(env.PATH ?? env.Path, process.env.PATH ?? process.env.Path);
+      assert.deepEqual(Object.keys(powerShellEnvironment()).filter(name => name.toLowerCase() === 'psmodulepath'), []);
+    } finally {
+      stub.mock.restore();
+      if (was === undefined) delete process.env.PSModulePath;
+      else process.env.PSModulePath = was;
     }
   });
 

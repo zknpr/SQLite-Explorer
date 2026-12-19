@@ -270,6 +270,21 @@ const READ_SCRIPT = [
   '}'
 ].join('\n');
 
+/**
+ * The environment Windows PowerShell is started with: this process's, without
+ * PSModulePath. Windows PowerShell then finds its own modules, Get-Acl's among
+ * them. A module path inherited from PowerShell 7, as in an editor started
+ * from its terminal, lists that version's modules first, which Windows
+ * PowerShell cannot load.
+ */
+export function powerShellEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.toLowerCase() === 'psmodulepath') delete env[name];
+  }
+  return env;
+}
+
 /** The reader that starts PowerShell; `preamble` goes before its script (tests set a language mode there). */
 export function powerShellReader(preamble = ''): FolderSecurityReader {
   // Required here: this module is bundled for VS Code for the Web too, where this is never reached.
@@ -283,7 +298,7 @@ export function powerShellReader(preamble = ''): FolderSecurityReader {
       const answer = childProcess.spawnSync(
         path.win32.join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-        { input, encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 1 << 20 }
+        { input, encoding: 'utf8', windowsHide: true, timeout: 20_000, maxBuffer: 1 << 20, env: powerShellEnvironment() }
       );
       if (answer.status !== 0) return undefined;
       const all = answer.stdout.split(/\r?\n/);
