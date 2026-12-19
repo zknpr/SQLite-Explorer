@@ -256,14 +256,18 @@ jobs:
         run: node scripts/test-runtime-sanitizers.mjs
 
   # Control arm: each defect injected into a copy of the helpers must fail the
-  # same run. Each defect is a build of its own, which takes far longer than the
-  # run above, so it is a job of its own beside that one. It needs no result
-  # from it: the script first runs each driver with no defect injected and stops
-  # where one fails.
+  # same run. Each defect is a build and a run of its own, so they go side by
+  # side, in three jobs beside the one above. They need no result from it: the
+  # script first runs each driver with no defect injected and stops where one
+  # fails.
   runtime-mutations:
-    name: Injected defects are caught
+    name: Injected defects are caught (${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -273,5 +277,6 @@ jobs:
         with:
           node-version-file: .nvmrc
 
+      # Most of a copy driver's run is waiting (locks, leases), so more runs than processors.
       - name: Injected defects are caught
-        run: node scripts/test-runtime-sanitizers.mjs --mutations
+        run: node scripts/test-runtime-sanitizers.mjs --mutations --jobs 6 --shard ${{ matrix.shard }}/3

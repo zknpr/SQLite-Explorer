@@ -12,7 +12,9 @@
  *   node scripts/test-runtime-sanitizers.mjs              sanitized fuzz run
  *   node scripts/test-runtime-sanitizers.mjs --mutations  control arm: each
  *       injected defect below must make the same run fail, once each driver
- *       has passed with none injected
+ *       has passed with none injected; --jobs N builds and runs N at a time
+ *       (the processors by default), --shard K/N takes every Nth defect from
+ *       the Kth
  *   node scripts/test-runtime-sanitizers.mjs --windows-copy-driver DIR --zig PATH
  *       builds the copy driver for Windows, with and without each of its
  *       defects, to be run there (windowsCopyMutations)
@@ -41,6 +43,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { patchSqliteMath } from './lib/sqlite-math-patch.mjs';
@@ -106,12 +109,18 @@ function parseArguments(argv) {
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === '--mutations') { options.mutations = true; continue; }
+    if (argument === '--shard') {
+      const shard = /^([1-9]\d*)\/([1-9]\d*)$/.exec(argv[++index] ?? '');
+      if (!shard || Number(shard[1]) > Number(shard[2])) throw new Error('--shard needs K/N with 1 <= K <= N');
+      options.shard = [Number(shard[1]), Number(shard[2])];
+      continue;
+    }
     const key = {
       '--cc': 'cc', '--zig': 'zig', '--seed': 'seed', '--databases': 'databases', '--statements': 'statements',
-      '--windows-copy-driver': 'windowsCopyDriver'
+      '--jobs': 'jobs', '--windows-copy-driver': 'windowsCopyDriver'
     }[argument];
     if (!key || argv[index + 1] === undefined) {
-      throw new Error('Usage: node scripts/test-runtime-sanitizers.mjs [--mutations] [--cc PATH] [--zig PATH] [--seed N] [--databases N] [--statements N] [--windows-copy-driver DIR]');
+      throw new Error('Usage: node scripts/test-runtime-sanitizers.mjs [--mutations [--jobs N] [--shard K/N]] [--cc PATH] [--zig PATH] [--seed N] [--databases N] [--statements N] [--windows-copy-driver DIR]');
     }
     const text = ['cc', 'zig', 'windowsCopyDriver'].includes(key);
     options[key] = text ? argv[++index] : Number(argv[++index]);
@@ -126,6 +135,24 @@ function run(command, args) {
   const result = spawnSync(command, args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
   if (result.error) throw new Error(`${command} could not start: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed with ${result.status ?? result.signal}:\n${result.stderr || result.stdout}`);
+}
+
+/** run, without holding the thread, so that builds can go side by side. */
+async function runChecked(command, args) {
+  let result;
+  try {
+    result = await runAsync(command, args);
+  } catch (error) {
+    throw new Error(`${command} could not start: ${error.message}`);
+  }
+  if (result.code !== 0) throw new Error(`${command} ${args.join(' ')} failed with ${result.code ?? result.signal}:\n${result.output}`);
+}
+
+const making = new Map();
+/** Makes a file the builds share once, however many builds ask for it at the same time. */
+function once(file, make) {
+  if (!making.has(file)) making.set(file, fs.existsSync(file) ? Promise.resolve() : make());
+  return making.get(file);
 }
 
 function runAsync(command, args) {
@@ -1284,15 +1311,13 @@ const windowsTimeoutMutations = [
  * Compile query-plan.c (or a mutated copy) as the native library is, without
  * SQLITE_CORE, with the copy driver, which holds the amalgamation itself.
  */
-function buildCopyDriver(options, amalgamation, helperSource, tag) {
+async function buildCopyDriver(options, amalgamation, helperSource, tag) {
   const driverObject = path.join(work, 'copy-driver.o');
-  if (!fs.existsSync(driverObject)) {
-    run(options.cc, [...sanitize, '-DSQLITE_THREADSAFE=0', '-w', '-I', amalgamation, '-c', copyDriver, '-o', driverObject]);
-  }
+  await once(driverObject, () => runChecked(options.cc, [...sanitize, '-DSQLITE_THREADSAFE=0', '-w', '-I', amalgamation, '-c', copyDriver, '-o', driverObject]));
   const helperObject = path.join(work, `query-plan-copy-${tag}.o`);
-  run(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
+  await runChecked(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
   const binary = path.join(work, `copy-driver-${tag}`);
-  run(options.cc, [...sanitize, helperObject, driverObject, '-o', binary, '-lm']);
+  await runChecked(options.cc, [...sanitize, helperObject, driverObject, '-o', binary, '-lm']);
   return binary;
 }
 
@@ -1377,18 +1402,16 @@ function compileForWindows(options, amalgamation) {
 }
 
 /** Compile `source` (a patched amalgamation) with the driver and return the binary. */
-function buildMathDriver(options, amalgamation, source, tag, extraFlags = []) {
+async function buildMathDriver(options, amalgamation, source, tag, extraFlags = []) {
   const directory = path.join(work, `math-${tag}`);
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'sqlite3.c'), source);
   const sqliteObject = path.join(directory, 'sqlite3.o');
-  run(options.cc, [...sanitize, ...mathSqliteFlags, ...extraFlags, '-w', '-I', amalgamation, '-c', path.join(directory, 'sqlite3.c'), '-o', sqliteObject]);
+  await runChecked(options.cc, [...sanitize, ...mathSqliteFlags, ...extraFlags, '-w', '-I', amalgamation, '-c', path.join(directory, 'sqlite3.c'), '-o', sqliteObject]);
   const driverObject = path.join(work, 'math-driver.o');
-  if (!fs.existsSync(driverObject)) {
-    run(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', mathDriver, '-o', driverObject]);
-  }
+  await once(driverObject, () => runChecked(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', mathDriver, '-o', driverObject]));
   const binary = path.join(directory, 'math-driver');
-  run(options.cc, [...sanitize, sqliteObject, driverObject, '-o', binary, '-lm']);
+  await runChecked(options.cc, [...sanitize, sqliteObject, driverObject, '-o', binary, '-lm']);
   return binary;
 }
 
@@ -1413,20 +1436,16 @@ async function fetchAmalgamation() {
   return path.join(extracted, pin.name);
 }
 
-function buildVariant(options, amalgamation, name, helperSource, tag = name) {
+async function buildVariant(options, amalgamation, name, helperSource, tag = name) {
   const { flags } = variants[name];
   const sqliteObject = path.join(work, `sqlite3-${name}.o`);
-  if (!fs.existsSync(sqliteObject)) {
-    run(options.cc, [...sanitize, ...sqliteFlags, ...flags, '-w', '-I', amalgamation, '-c', path.join(amalgamation, 'sqlite3.c'), '-o', sqliteObject]);
-  }
+  await once(sqliteObject, () => runChecked(options.cc, [...sanitize, ...sqliteFlags, ...flags, '-w', '-I', amalgamation, '-c', path.join(amalgamation, 'sqlite3.c'), '-o', sqliteObject]));
   const driverObject = path.join(work, `driver-${name}.o`);
-  if (!fs.existsSync(driverObject)) {
-    run(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', driver, '-o', driverObject]);
-  }
+  await once(driverObject, () => runChecked(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', driver, '-o', driverObject]));
   const helperObject = path.join(work, `query-plan-${tag}.o`);
-  run(options.cc, [...sanitize, '-DSQLITE_CORE', '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
+  await runChecked(options.cc, [...sanitize, '-DSQLITE_CORE', '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
   const binary = path.join(work, `fuzz-${tag}`);
-  run(options.cc, [...sanitize, sqliteObject, helperObject, driverObject, '-o', binary, '-lm']);
+  await runChecked(options.cc, [...sanitize, sqliteObject, helperObject, driverObject, '-o', binary, '-lm']);
   return binary;
 }
 
@@ -1450,62 +1469,101 @@ async function main() {
   if (options.mutations) {
     const source = fs.readFileSync(helper, 'utf8');
     const patched = patchSqliteMath(fs.readFileSync(path.join(amalgamation, 'sqlite3.c'), 'utf8'));
+    const fuzzArguments = [String(options.seed ?? 1), String(options.databases ?? 12), String(options.statements ?? 600)];
+    const runGrid = async (file, tag) => runAsync(await buildVariant(options, amalgamation, 'release', file, tag), fuzzArguments);
+    const runMath = async (text, tag) => runAsync(await buildMathDriver(options, amalgamation, text, tag), []);
+    const runCopy = async (file, tag) => runCopyDriver(await buildCopyDriver(options, amalgamation, file, tag), tag);
+    // What each defect made is removed once it has run, so a run of them all needs no more room than a few.
+    const discard = (...names) => { for (const name of names) removeTree(path.join(work, name)); };
+    const defects = [
+      ...mutations.map(([label, from, to], index) => ({
+        label, kind: 'grid', matches: source.split(from).length === 2,
+        run: async () => {
+          const mutated = path.join(work, `mutation-${index}.c`);
+          fs.writeFileSync(mutated, source.replace(from, () => to));
+          try { return await runGrid(mutated, `mutation-${index}`); }
+          finally { discard(`mutation-${index}.c`, `query-plan-mutation-${index}.o`, `fuzz-mutation-${index}`); }
+        }
+      })),
+      ...mathMutations.map(([label, from, to], index) => ({
+        label, kind: 'math', matches: patched.split(from).length === 2,
+        run: async () => {
+          try { return await runMath(patched.replace(from, () => to), `mutation-${index}`); }
+          finally { discard(`math-mutation-${index}`); }
+        }
+      })),
+      ...copyMutations.map(([label, from, to], index) => ({
+        label, kind: 'copy', matches: source.split(from).length === 2,
+        run: async () => {
+          const mutated = path.join(work, `copy-mutation-${index}.c`);
+          fs.writeFileSync(mutated, source.replace(from, () => to));
+          try { return await runCopy(mutated, `mutation-${index}`); }
+          finally { discard(`copy-mutation-${index}.c`, `query-plan-copy-mutation-${index}.o`, `copy-driver-mutation-${index}`, `copy-mutation-${index}`); }
+        }
+      })),
+    ];
+    for (const defect of defects) {
+      if (!defect.matches) {
+        throw new Error(defect.kind === 'math'
+          ? `Mutation "${defect.label}" no longer matches the patched amalgamation exactly once; update it with the patch it guards`
+          : `Mutation "${defect.label}" no longer matches query-plan.c exactly once; update it with the code it guards`);
+      }
+    }
+    // --shard K/N takes every Nth defect from the Kth, so CI can spread them over jobs.
+    const [shard, shards] = options.shard ?? [1, 1];
+    const mine = defects.filter((_, position) => position % shards === shard - 1);
     // A defect counts as caught when its run fails, so each driver must first pass here with
     // none injected: one that already fails on this machine would count every defect as caught.
-    const controls = [
-      ['grid helpers', await runAsync(buildVariant(options, amalgamation, 'release', helper, 'control'),
-        [String(options.seed ?? 1), String(options.databases ?? 12), String(options.statements ?? 600)])],
-      ['math schema', await runAsync(buildMathDriver(options, amalgamation, patched, 'control'), [])],
-      ['copy', await runCopyDriver(buildCopyDriver(options, amalgamation, helper, 'control'), 'control')],
+    // These runs go first and beside the defects, under the same load.
+    const controls = { grid: () => runGrid(helper, 'control'), math: () => runMath(patched, 'control'), copy: () => runCopy(helper, 'control') };
+    const tasks = [
+      ...[...new Set(mine.map(defect => defect.kind))].map(kind => ({ control: kind, run: controls[kind] })),
+      // Each math defect builds all of SQLite: they start first, so that none is left running alone at the end.
+      ...mine.filter(defect => defect.kind === 'math'),
+      ...mine.filter(defect => defect.kind !== 'math'),
     ];
-    for (const [label, result] of controls) {
-      if (result.code !== 0 || result.signal !== null) {
-        throw new Error(`The ${label} driver fails here with no defect injected, so no defect can count as caught:\n${result.output.slice(-4000)}`);
-      }
-    }
-    console.log('Each driver passes with no defect injected.');
+    let failedControl;
+    let failure;
     let missed = 0;
-    for (const [index, [label, from, to]] of mutations.entries()) {
-      if (source.split(from).length !== 2) {
-        throw new Error(`Mutation "${label}" no longer matches query-plan.c exactly once; update it with the code it guards`);
+    let next = 0;
+    const worker = async () => {
+      while (next < tasks.length && !failedControl && !failure) {
+        const task = tasks[next++];
+        try {
+          const result = await task.run();
+          const failed = result.code !== 0 || result.signal !== null;
+          if (task.control) {
+            if (failed) failedControl ??= { kind: task.control, output: result.output };
+            else console.log(`The ${task.control} driver passes with no defect injected.`);
+            continue;
+          }
+          if (!failed) missed++;
+          console.log(`${failed ? 'caught' : 'MISSED'}: ${task.label}`);
+        } catch (error) {
+          failure ??= error;
+        }
       }
-      const mutated = path.join(work, `mutation-${index}.c`);
-      fs.writeFileSync(mutated, source.replace(from, () => to));
-      const binary = buildVariant(options, amalgamation, 'release', mutated, `mutation-${index}`);
-      const result = await runAsync(binary, [String(options.seed ?? 1), String(options.databases ?? 12), String(options.statements ?? 600)]);
-      const caught = result.code !== 0 || result.signal !== null;
-      if (!caught) missed++;
-      console.log(`${caught ? 'caught' : 'MISSED'}: ${label}`);
+    };
+    await Promise.all(Array.from({ length: Math.min(options.jobs ?? availableParallelism(), tasks.length) }, worker));
+    if (failedControl) {
+      throw new Error(`The ${failedControl.kind} driver fails here with no defect injected, so no defect can count as caught:\n${failedControl.output.slice(-4000)}`);
     }
-    for (const [index, [label, from, to]] of mathMutations.entries()) {
-      if (patched.split(from).length !== 2) {
-        throw new Error(`Mutation "${label}" no longer matches the patched amalgamation exactly once; update it with the patch it guards`);
-      }
-      const binary = buildMathDriver(options, amalgamation, patched.replace(from, () => to), `mutation-${index}`);
-      const result = await runAsync(binary, []);
-      const caught = result.code !== 0 || result.signal !== null;
-      if (!caught) missed++;
-      console.log(`${caught ? 'caught' : 'MISSED'}: ${label}`);
-    }
-    for (const [index, [label, from, to]] of copyMutations.entries()) {
-      if (source.split(from).length !== 2) {
-        throw new Error(`Mutation "${label}" no longer matches query-plan.c exactly once; update it with the code it guards`);
-      }
-      const mutated = path.join(work, `copy-mutation-${index}.c`);
-      fs.writeFileSync(mutated, source.replace(from, () => to));
-      const result = await runCopyDriver(buildCopyDriver(options, amalgamation, mutated, `mutation-${index}`), `mutation-${index}`);
-      const caught = result.code !== 0 || result.signal !== null;
-      if (!caught) missed++;
-      console.log(`${caught ? 'caught' : 'MISSED'}: ${label}`);
-    }
+    if (failure) throw failure;
     if (missed > 0) throw new Error(`${missed} injected defect(s) passed the sanitizer lane`);
-    console.log(`All ${mutations.length + mathMutations.length + copyMutations.length} injected defects were caught.`);
+    console.log(`All ${mine.length} injected defects${shards > 1 ? ` of shard ${shard}/${shards}` : ''} were caught.`);
     return;
   }
 
+  // The math schema and copy drivers build and run beside the fuzz runs.
+  const patched = patchSqliteMath(fs.readFileSync(path.join(amalgamation, 'sqlite3.c'), 'utf8'));
+  const mathRuns = [['release', []], ['debug', ['-DSQLITE_DEBUG', '-DSQLITE_ENABLE_API_ARMOR']]].map(([tag, extraFlags]) =>
+    buildMathDriver(options, amalgamation, patched, tag, extraFlags).then(binary => runAsync(binary, []))
+      .then(result => ({ tag, result }), error => ({ tag, error })));
+  const copyRun = buildCopyDriver(options, amalgamation, helper, 'release').then(binary => runCopyDriver(binary, 'release'))
+    .then(result => ({ result }), error => ({ error }));
   const runs = [];
   for (const [name, variant] of Object.entries(variants)) {
-    const binary = buildVariant(options, amalgamation, name, helper);
+    const binary = await buildVariant(options, amalgamation, name, helper);
     for (let index = 0; index < variant.seeds; index++) {
       const seed = (options.seed ?? 1) + index * 1000 + name.length;
       runs.push(runAsync(binary, [String(seed), String(options.databases ?? variant.databases), String(options.statements ?? variant.statements)])
@@ -1530,18 +1588,22 @@ async function main() {
   }
   // The amalgamation as the WebAssembly build patches it, without and with
   // SQLite's own assertions.
-  const patched = patchSqliteMath(fs.readFileSync(path.join(amalgamation, 'sqlite3.c'), 'utf8'));
-  for (const [tag, extraFlags] of [['release', []], ['debug', ['-DSQLITE_DEBUG', '-DSQLITE_ENABLE_API_ARMOR']]]) {
-    const result = await runAsync(buildMathDriver(options, amalgamation, patched, tag, extraFlags), []);
-    if (result.code !== 0 || result.signal !== null || !/math schema checks passed/.test(result.output)) {
+  for (const { tag, result, error } of await Promise.all(mathRuns)) {
+    if (error) {
+      failed++;
+      console.error(`--- math schema ${tag}: ${error instanceof Error ? error.message : error}`);
+    } else if (result.code !== 0 || result.signal !== null || !/math schema checks passed/.test(result.output)) {
       failed++;
       console.error(`--- math schema ${tag}: exit ${result.code ?? result.signal}\n${result.output.slice(-6000)}`);
     } else {
       console.log(`math schema ${tag}: ${result.output.trim().split('\n').pop()}`);
     }
   }
-  const copied = await runCopyDriver(buildCopyDriver(options, amalgamation, helper, 'release'), 'release');
-  if (copied.code !== 0 || copied.signal !== null || !/copy checks passed/.test(copied.output)) {
+  const { result: copied, error: copyError } = await copyRun;
+  if (copyError) {
+    failed++;
+    console.error(`--- copy: ${copyError instanceof Error ? copyError.message : copyError}`);
+  } else if (copied.code !== 0 || copied.signal !== null || !/copy checks passed/.test(copied.output)) {
     failed++;
     console.error(`--- copy: exit ${copied.code ?? copied.signal}\n${copied.output.slice(-6000)}`);
   } else {
