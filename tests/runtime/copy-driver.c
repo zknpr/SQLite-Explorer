@@ -1650,12 +1650,51 @@ static ino_t foreign_inode_too;
 static ino_t group_inode, group_inode_too;
 static unsigned group_gid;
 
+#if defined(__linux__)
+/* The files above are told by their inode number, and ext4 gives the number
+** of a file just removed to the next file made in its folder: SQLite removes
+** a journal and makes its own at once, which would then read as the other
+** account's. So each file the fakes apply to is held by a descriptor of the
+** driver's own until it ends, which keeps its number from being given again.
+** O_PATH: such a descriptor reads nothing and holds no lock or lease. */
+static struct { dev_t device; ino_t inode; } faked_kept[1024];
+static int faked_kept_count;
+static void keep_faked(const struct stat *stats, int fd, const char *path){
+  char name[64];
+  struct stat seen;
+  int keeper;
+  for( int at=0; at<faked_kept_count; at++ ){
+    if( faked_kept[at].device==stats->st_dev && faked_kept[at].inode==stats->st_ino ) return;
+  }
+  if( faked_kept_count>=(int) (sizeof faked_kept / sizeof faked_kept[0]) ){ fail("hold the files the fakes apply to", "too many"); return; }
+  if( !path ){
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    path = name;
+  }
+  keeper = open(path, O_PATH | O_CLOEXEC);
+  if( keeper<0 ) return;
+  if( fstat(keeper, &seen)!=0 || seen.st_dev!=stats->st_dev || seen.st_ino!=stats->st_ino ){
+    close(keeper);
+    return;
+  }
+  faked_kept[faked_kept_count].device = stats->st_dev;
+  faked_kept[faked_kept_count].inode = stats->st_ino;
+  faked_kept_count++;
+}
+#else
+#define keep_faked(stats, fd, path) ((void) 0)
+#endif
+
 static int fake_fstat(int fd, struct stat *stats){
   int rc = real_fstat(fd, stats);
   if( rc==0 && foreign_inode && stats->st_ino==foreign_inode ) stats->st_uid = foreign_uid;
   if( rc==0 && foreign_inode_too && stats->st_ino==foreign_inode_too ) stats->st_uid = foreign_uid;
   if( rc==0 && group_inode && stats->st_ino==group_inode ) stats->st_gid = group_gid;
   if( rc==0 && group_inode_too && stats->st_ino==group_inode_too ) stats->st_gid = group_gid;
+  if( rc==0 && ((foreign_inode && stats->st_ino==foreign_inode) || (foreign_inode_too && stats->st_ino==foreign_inode_too)
+             || (group_inode && stats->st_ino==group_inode) || (group_inode_too && stats->st_ino==group_inode_too)) ){
+    keep_faked(stats, fd, 0);
+  }
   return rc;
 }
 
@@ -1666,6 +1705,9 @@ static int fake_stat(const char *path, struct stat *stats){
   int rc = real_stat(path, stats);
   if( rc==0 && group_inode && stats->st_ino==group_inode ) stats->st_gid = group_gid;
   if( rc==0 && group_inode_too && stats->st_ino==group_inode_too ) stats->st_gid = group_gid;
+  if( rc==0 && ((group_inode && stats->st_ino==group_inode) || (group_inode_too && stats->st_ino==group_inode_too)) ){
+    keep_faked(stats, -1, path);
+  }
   return rc;
 }
 static void fake_stats(sqlite3_vfs *unix_vfs){
@@ -7782,6 +7824,21 @@ int main(int argc, char **argv){
   }
 #else
   driver_path = argv[0];
+  {
+    /* The checks make files with fopen and judge who may write them: they
+    ** are written for the modes a umask of 022 gives. */
+    mode_t was = umask(022);
+    if( argc==2 ){
+      printf("copy driver: uid %u, gid %u, umask was %03o", (unsigned) geteuid(), (unsigned) getegid(), (unsigned) was);
+#if defined(__linux__)
+      {
+        struct statfs volume;
+        if( statfs(argv[1], &volume)==0 ) printf(", volume kind %lx", (unsigned long) volume.f_type);
+      }
+#endif
+      printf("\n");
+    }
+  }
   if( argc==4 && strcmp(argv[1], "--write")==0 ){
     sqlite3 *writer = 0;
     rc = sqlite3_open_v2(argv[2], &writer, SQLITE_OPEN_READWRITE, "unix");
