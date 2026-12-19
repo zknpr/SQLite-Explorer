@@ -255,7 +255,23 @@ jobs:
       - name: Grid helpers under ASan and UBSan
         run: node scripts/test-runtime-sanitizers.mjs
 
-      # Control arm: each defect injected into a copy of the helpers must
-      # fail the same run.
+  # Control arm: each defect injected into a copy of the helpers must fail the
+  # same run. Each defect is a build of its own, which takes far longer than the
+  # run above, so it is a job of its own beside that one. It needs no result
+  # from it: the script first runs each driver with no defect injected and stops
+  # where one fails.
+  runtime-mutations:
+    name: Injected defects are caught
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
       - name: Injected defects are caught
         run: node scripts/test-runtime-sanitizers.mjs --mutations
