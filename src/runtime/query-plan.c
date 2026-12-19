@@ -706,11 +706,14 @@ static int read_file_index(HANDLE handle, unsigned *serial, sqlite3_uint64 *inde
 typedef struct stat opened_file_stat;
 _Static_assert(sizeof(struct stat) == 144 && offsetof(struct stat, st_ino) == 8, "64-bit inode struct stat");
 #elif defined(__linux__) && defined(__x86_64__)
-/* The kernel's and glibc's struct stat; this build has no libc headers. */
-typedef struct { sqlite3_uint64 st_dev, st_ino, st_nlink; unsigned st_mode, st_uid, st_gid, pad; sqlite3_uint64 rest[13]; } opened_file_stat;
+/* The kernel's and glibc's struct stat; this build has no libc headers. It is
+ * named stat: SQLite calls the "stat" this file gives it (folder_stat_call)
+ * through a type that takes a struct stat, and a call through the type of
+ * another struct is undefined behaviour. */
+typedef struct stat { sqlite3_uint64 st_dev, st_ino, st_nlink; unsigned st_mode, st_uid, st_gid, pad; sqlite3_uint64 rest[13]; } opened_file_stat;
 _Static_assert(sizeof(opened_file_stat) == 144, "x86_64 struct stat");
 #elif defined(__linux__) && defined(__aarch64__)
-typedef struct { sqlite3_uint64 st_dev, st_ino; unsigned st_mode, st_nlink, st_uid, st_gid; sqlite3_uint64 rest[12]; } opened_file_stat;
+typedef struct stat { sqlite3_uint64 st_dev, st_ino; unsigned st_mode, st_nlink, st_uid, st_gid; sqlite3_uint64 rest[12]; } opened_file_stat;
 _Static_assert(sizeof(opened_file_stat) == 128, "aarch64 struct stat");
 #else
 #error "No struct stat layout for this target"

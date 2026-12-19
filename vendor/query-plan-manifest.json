@@ -5,7 +5,7 @@
   "zig": "0.16.0",
   "zigClang": "clang version 21.1.0",
   "inputs": {
-    "src/runtime/query-plan.c": "04fe75047d057a10738556ece2e0ac529c213af71b21106f2be024de06b0a331",
+    "src/runtime/query-plan.c": "e3e3ecf77812935afa5b7bb1fcc8d36e6c34411d8800eab0e4f7e491666a1b28",
     "scripts/build-query-plan.mjs": "88d73883839b9a1046f195dc638a48f33f5e3f75f858f4db62ea18d0f74bd901",
     "scripts/lib/sqlite-math-patch.mjs": "3de0611cab095f5a69855abab2e7a9d63a592bd29d12e71a607014bb356c6ce5"
   },
