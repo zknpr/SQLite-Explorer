@@ -155,14 +155,19 @@ function once(file, make) {
   return making.get(file);
 }
 
-function runAsync(command, args) {
+function runAsync(command, args, timeoutMs) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
+    // A run that has not ended by then is ended, and fails: a lock that waits for itself never ends.
+    const timer = timeoutMs ? setTimeout(() => {
+      output += `\nended after ${timeoutMs / 1000} s\n`;
+      child.kill('SIGKILL');
+    }, timeoutMs) : undefined;
     child.stdout.on('data', chunk => { output += chunk; });
     child.stderr.on('data', chunk => { output += chunk; });
-    child.once('error', reject);
-    child.once('close', (code, signal) => resolve({ code, signal, output }));
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, output }); });
   });
 }
 
@@ -492,6 +497,16 @@ const copyMutations = [
   ['a log index whose name leads to a file this process holds opened',
     '    if (whole[0] && held_at_name(path)) {',
     '    if (whole[0] && held_at_name(path) && 0) {'],
+  // A descriptor SQLite closed holds nothing.
+  ["a log index's entry kept after SQLite closed its descriptor",
+    '            if (index_files[index].descriptor == fd) index_files[index].descriptor = -1;',
+    '            (void) index;'],
+  ["a database's entry kept after SQLite closed its descriptor",
+    '            if (folder_databases[index].descriptor == fd) folder_databases[index].descriptor = -1;',
+    '            (void) index;'],
+  ['the lock of the files beside a database taken twice by one thread waits for itself',
+    'sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE)',
+    'sqlite3_mutex_alloc(SQLITE_MUTEX_FAST)'],
   // A file beside a database that the rule refuses is replaced only where it holds nothing SQLite would recover,
   // under the database's lock, only where its name still leads to it, and said; otherwise it stays as it was.
   ["a journal that holds what SQLite would recover is replaced",
@@ -1313,11 +1328,13 @@ const windowsTimeoutMutations = [
  */
 async function buildCopyDriver(options, amalgamation, helperSource, tag) {
   const driverObject = path.join(work, 'copy-driver.o');
-  await once(driverObject, () => runChecked(options.cc, [...sanitize, '-DSQLITE_THREADSAFE=0', '-w', '-I', amalgamation, '-c', copyDriver, '-o', driverObject]));
+  // With SQLite's mutexes, as the native runtime has them: the library takes its
+  // own lock where SQLite holds one, and the same thread can come back to it.
+  await once(driverObject, () => runChecked(options.cc, [...sanitize, '-DSQLITE_THREADSAFE=1', '-w', '-I', amalgamation, '-c', copyDriver, '-o', driverObject]));
   const helperObject = path.join(work, `query-plan-copy-${tag}.o`);
   await runChecked(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
   const binary = path.join(work, `copy-driver-${tag}`);
-  await runChecked(options.cc, [...sanitize, helperObject, driverObject, '-o', binary, '-lm']);
+  await runChecked(options.cc, [...sanitize, helperObject, driverObject, '-o', binary, '-lm', '-lpthread']);
   return binary;
 }
 
@@ -1379,7 +1396,7 @@ function buildWindowsCopyDrivers(options, amalgamation) {
 function runCopyDriver(binary, tag) {
   const directory = path.join(work, `copy-${tag}`);
   fs.mkdirSync(directory, { recursive: true });
-  return runAsync(binary, [directory]);
+  return runAsync(binary, [directory], 120_000);
 }
 
 /**
@@ -1538,7 +1555,9 @@ async function main() {
             continue;
           }
           if (!failed) missed++;
-          console.log(`${failed ? 'caught' : 'MISSED'}: ${task.label}`);
+          // A run the time limit ended (runAsync) is caught by that alone: said, so that it can be read.
+          const unended = failed && /\nended after \d+ s\n/.test(result.output ?? '');
+          console.log(`${failed ? (unended ? 'caught (it did not end in time)' : 'caught') : 'MISSED'}: ${task.label}`);
         } catch (error) {
           failure ??= error;
         }

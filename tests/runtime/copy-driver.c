@@ -1937,6 +1937,16 @@ static void peek_is(sqlite3 *copier, const char *name, sqlite3_int64 offset, sql
 ** that holds the file keeps its lock, so another process's write stays
 ** refused, and nothing is written into the file.
 */
+/* The lowest descriptor of this process on the file `stats` describes, below
+** the keepers' numbers, or -1. */
+static int descriptor_on(const struct stat *stats){
+  struct stat open_stats;
+  for( int fd=0; fd<768; fd++ ){
+    if( fstat(fd, &open_stats)==0 && open_stats.st_dev==stats->st_dev && open_stats.st_ino==stats->st_ino ) return fd;
+  }
+  return -1;
+}
+
 static void held_name_checks(sqlite3 *copier, const char *directory){
   static const char *places[] = { "held-own", "held-shared" };
   for( int p=0; p<2; p++ ){
@@ -2053,6 +2063,49 @@ static void held_name_checks(sqlite3 *copier, const char *directory){
       unlink(kept_name);
       unlink(wal);
       unlink(index_name);
+    }
+
+    /* A descriptor SQLite has closed holds nothing. A file at a log's name
+    ** that has the number of a descriptor SQLite closed, and is the file that
+    ** descriptor was on (a filesystem may give a freed file's number to the
+    ** next file made), is opened: first a log index's, then a database's. */
+    for( int kind=0; kind<2; kind++ ){
+      char closed[1100], closed_index[1100], closed_wal[1100], kept_name[1100], fresh[1100];
+      struct stat stats;
+      int number = -1, again = -1;
+      snprintf(closed, sizeof closed, "%s/hc.db", folder);
+      snprintf(closed_index, sizeof closed_index, "%s-shm", closed);
+      snprintf(closed_wal, sizeof closed_wal, "%s-wal", closed);
+      snprintf(kept_name, sizeof kept_name, "%s/hc-kept", folder);
+      snprintf(fresh, sizeof fresh, "%s/hc-fresh.db", folder);
+      make_database(closed, "PRAGMA journal_mode=WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+      if( kind ) make_database(fresh, "PRAGMA journal_mode=WAL; CREATE TABLE t (v); INSERT INTO t VALUES (7)");
+      if( sqlite3_open_v2(closed, &held, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", closed);
+      exec_or_fail(held, "SELECT count(*) FROM t");
+      if( stat(kind ? closed : closed_index, &stats)==0 ) number = descriptor_on(&stats);
+      /* The file kept under another name; a database's replaced at its path. */
+      if( number<0 || link(kind ? closed : closed_index, kept_name)!=0 || (kind && rename(fresh, closed)!=0) ){
+        fail("keep the file of a connection's descriptor", strerror(errno));
+      }
+      sqlite3_close(held);
+      held = 0;
+      if( number>=0 && fcntl(number, F_GETFD)!=-1 ) fail("the connection closed its descriptor", closed);
+      if( rename(kept_name, closed_wal)==0 ) again = open(closed_wal, O_RDONLY);
+      if( number<0 || again<0 || (again!=number && dup2(again, number)!=number) ){
+        fail("open the file at its descriptor's number, at the log's name", strerror(errno));
+      }
+      if( again>=0 && again!=number ) close(again);
+      rc = run_on(closed, "SELECT count(*) FROM t");
+      snprintf(text, sizeof text, "a log at the number and on the file of %s closed since is opened (%s)", kind ? "a database's descriptor" : "a log index's descriptor", places[p]);
+      if( rc!=SQLITE_OK ) fail(text, sqlite3_errstr(rc));
+      if( number>=0 ) close(number);
+      snprintf(text, sizeof text, "the database keeps its value beside a log at a closed descriptor's number (%s)", places[p]);
+      if( value_of(closed)!=(kind ? 7 : 1) ) fail(text, 0);
+      unlink(closed_wal);
+      unlink(closed_index);
+      unlink(closed);
+      unlink(kept_name);
+      unlink(fresh);
     }
   }
 }
@@ -2213,6 +2266,51 @@ static void beside_checks(sqlite3 *copier, const char *directory){
       sqlite3_free(look);
     }
     if( open_descriptors()!=baseline ) fail("a descriptor kept for a database this process held is closed once it is not", 0);
+    /* The same where SQLite closes the database with its own close, as where
+    ** the library could not replace it (folder_close_call). */
+    {
+      sqlite3_syscall_ptr library_close = unix_vfs->xGetSystemCall(unix_vfs, "close");
+      char *look = sqlite3_mprintf("SELECT sqlite_explorer_peek(%Q, 0, 0)", plain_name);
+      sqlite3 *previous = 0;
+      sqlite3_file *handle = 0;
+      struct stat kept_stats, database_stats;
+      int number = -1, placeholder;
+      /* A connection SQLite closed with its own close, whose descriptor's
+      ** number the library's descriptor of the same file then takes. */
+      if( sqlite3_open_v2(database, &previous, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK
+       || sqlite3_exec(previous, "SELECT count(*) FROM t", 0, 0, 0)!=SQLITE_OK
+       || sqlite3_file_control(previous, "main", SQLITE_FCNTL_FILE_POINTER, &handle)!=SQLITE_OK || !handle ){
+        fail("open a database", database);
+      }else{
+        number = ((const struct { const sqlite3_io_methods *methods; sqlite3_vfs *vfs; void *inode; int h; } *) handle)->h;
+      }
+      unix_vfs->xSetSystemCall(unix_vfs, "close", 0);
+      sqlite3_close(previous);
+      unix_vfs->xSetSystemCall(unix_vfs, "close", library_close);
+      /* Held on the database's file, so that the entry SQLite's own close left
+      ** stays one of an open database and is not taken for the next. */
+      placeholder = open(database, O_RDONLY);
+      if( placeholder!=number ) fail("hold the number of the descriptor SQLite closed", 0);
+      if( sqlite3_open_v2(database, &held, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+      exec_or_fail(held, "BEGIN IMMEDIATE");
+      if( placeholder>=0 ) close(placeholder);
+      if( link(database, linked)!=0 ) fail("link a database under another name", strerror(errno));
+      lstat_shifted = linked;
+      peek_is(copier, linked, 0, 1, "other", "a look that opens a database this process holds under another name, closed by SQLite's own close");
+      lstat_shifted = 0;
+      if( number<0 || fstat(number, &kept_stats)!=0 || stat(database, &database_stats)!=0 || kept_stats.st_ino!=database_stats.st_ino ){
+        fail("the library's descriptor of the database takes the number SQLite closed", 0);
+      }
+      exec_or_fail(held, "ROLLBACK");
+      unix_vfs->xSetSystemCall(unix_vfs, "close", 0);
+      sqlite3_close(held);
+      unix_vfs->xSetSystemCall(unix_vfs, "close", library_close);
+      held = 0;
+      unlink(linked);
+      exec_or_fail(copier, look);
+      sqlite3_free(look);
+      if( open_descriptors()!=baseline ) fail("a descriptor kept for a database this process held is closed once it is not, closed by SQLite's own close", 0);
+    }
     /* Its log index. */
     make_database(wal_database, "PRAGMA journal_mode=WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)");
     if( sqlite3_open_v2(wal_database, &held, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", wal_database);
@@ -2761,8 +2859,10 @@ static void beside_checks(sqlite3 *copier, const char *directory){
       for( int i=0; i<10; i++ ) sqlite3_close(many[i]);
     }
     /* A database closed since does not decide once its descriptor's number
-    ** is another file's. */
-    {
+    ** is another file's: closed by the library's close, and by SQLite's own,
+    ** as where the library could not replace it (folder_close_call). */
+    for( int own_close=0; own_close<2; own_close++ ){
+      sqlite3_syscall_ptr library_close = unix_vfs->xGetSystemCall(unix_vfs, "close");
       sqlite3 *closed = 0, *again = 0;
       sqlite3_file *handle = 0;
       char plain[1024];
@@ -2775,7 +2875,9 @@ static void beside_checks(sqlite3 *copier, const char *directory){
       if( rc==SQLITE_OK ) rc = sqlite3_file_control(closed, "main", SQLITE_FCNTL_FILE_POINTER, &handle);
       if( rc!=SQLITE_OK || !handle ) fail("open a database", sqlite3_errmsg(closed));
       else descriptor = ((const struct { const sqlite3_io_methods *methods; sqlite3_vfs *vfs; void *inode; int h; } *) handle)->h;
+      if( own_close ) unix_vfs->xSetSystemCall(unix_vfs, "close", 0);
       sqlite3_close(closed);
+      if( own_close ) unix_vfs->xSetSystemCall(unix_vfs, "close", library_close);
       make_file(plain, 4);
       chmod(plain, 0644);
       other_fd = open(plain, O_RDONLY);
@@ -2788,13 +2890,18 @@ static void beside_checks(sqlite3 *copier, const char *directory){
       stat(index, &stats);
       foreign_inode = stats.st_ino;
       rc = sqlite3_exec(again, "SELECT count(*) FROM w", 0, 0, 0);
-      if( rc!=SQLITE_OK ) fail("a log index beside a database everyone may write is used after another file took a closed database's descriptor number", sqlite3_errmsg(again));
+      if( rc!=SQLITE_OK ) fail(own_close ? "a log index beside a database everyone may write is used after another file took the descriptor number of a database SQLite's own close closed" : "a log index beside a database everyone may write is used after another file took a closed database's descriptor number", sqlite3_errmsg(again));
       refused_is(copier, 0, "", "nothing is refused beside a database everyone may write");
       foreign_inode = 0;
       sqlite3_close(again);
       if( descriptor>=0 && other_fd!=descriptor ) close(descriptor);
       if( other_fd>=0 ) close(other_fd);
       unlink(index);
+      {
+        char left[1100];
+        snprintf(left, sizeof left, "%s-wal", name);
+        unlink(left);
+      }
     }
     /* Where the file at a database's path was replaced while a connection to
     ** the one before stays open, a file beside it must suit both. */
@@ -3116,7 +3223,8 @@ static void replace_checks(sqlite3 *copier, const char *directory){
     snprintf(command, sizeof command, "rm -f '%s'/r.db-journal.sqlite-explorer-*", folder);
     if( system(command)!=0 ) fail("remove what was left", folder);
   }
-  unix_vfs->xSetSystemCall(unix_vfs, "close", 0);
+  /* The close it replaced, the library's own (folder_close_call). */
+  unix_vfs->xSetSystemCall(unix_vfs, "close", (sqlite3_syscall_ptr) real_close);
   swap_inode = 0;
   foreign_inode = 0;
   if( value_of(database)!=8 ) fail("the database keeps its value where the journal's name changed", 0);

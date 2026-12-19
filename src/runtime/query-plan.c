@@ -1095,6 +1095,8 @@ typedef int *(*errno_call)(void);
 
 /* The unix VFS's "open" before this VFS replaced it, and the system's errno. */
 static open_call real_open;
+/* The unix VFS's "close" before this VFS replaced it (folder_close_call). */
+static close_call real_close;
 static errno_call errno_at;
 
 static sqlite3_syscall_ptr base_call(const char *name) {
@@ -1829,7 +1831,8 @@ static int still_open(const struct folder_database *entry, opened_file_stat *sta
  * descriptor SQLite keeps and the file it is on: SQLite keeps this process's
  * locks of a WAL database there. And the descriptors this library opened and
  * found on a file of locked_here, kept open by let_go. An entry whose
- * descriptor is -1, or no longer on its file, is free.
+ * descriptor is -1, or no longer on its file, is free; SQLite's close of a
+ * descriptor takes its entries off (folder_close_call).
  */
 struct held_file {
     int descriptor;
@@ -1911,6 +1914,29 @@ static void note_index_file(int fd) {
     if (folder_lock) sqlite3_mutex_enter(folder_lock);
     note_held(&index_files, &index_file_room, fd, &stats);
     if (folder_lock) sqlite3_mutex_leave(folder_lock);
+}
+
+/* The unix VFS's "close", through which SQLite closes every descriptor it
+ * opened, those of the databases open through this VFS and of the log
+ * indexes beside them among them. Their entries are taken off before the
+ * descriptor is closed: its number then goes to the next file opened, and
+ * on a filesystem that gives a freed file's number to the next file made
+ * (ext4), so do that file's device and number, and an entry left behind
+ * would take that file for one this process holds (held_at_name).
+ * folder_lock is recursive: the closes this library makes while it holds it
+ * come here too. */
+static int folder_close_call(int fd) {
+    if (fd >= 0) {
+        if (folder_lock) sqlite3_mutex_enter(folder_lock);
+        for (int index = 0; index < index_file_room; index++) {
+            if (index_files[index].descriptor == fd) index_files[index].descriptor = -1;
+        }
+        for (int index = 0; index < folder_database_room; index++) {
+            if (folder_databases[index].descriptor == fd) folder_databases[index].descriptor = -1;
+        }
+        if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    }
+    return real_close(fd);
 }
 
 /* Closes fd, a descriptor this library opened, unless its file is one of
@@ -4179,8 +4205,10 @@ static void register_folder_vfs(void) {
     void *program;
     if (folder_base || !base || base == &folder_vfs || !base->zName || !starts_with(base->zName, "unix")
         || base->iVersion < 3 || !base->xGetSystemCall || !base->xFullPathname) return;
-    /* A build without mutexes hands an extension none, and runs one thread. */
-    folder_lock = sqlite3_api->mutex_alloc ? sqlite3_mutex_alloc(SQLITE_MUTEX_FAST) : 0;
+    /* A build without mutexes hands an extension none, and runs one thread.
+     * Recursive: a descriptor this library closes while it holds it goes
+     * through SQLite's "close" (folder_close_call), which takes it too. */
+    folder_lock = sqlite3_api->mutex_alloc ? sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE) : 0;
     if (!folder_lock && sqlite3_api->xthreadsafe && sqlite3_threadsafe()) return;
     /* Field by field: this build has no memcpy for a structure copy. */
     folder_vfs.iVersion = base->iVersion;
@@ -4267,6 +4295,9 @@ static void register_folder_vfs(void) {
         && base->xSetSystemCall(base, "fchmod", (sqlite3_syscall_ptr) folder_fchmod_call) != SQLITE_OK) {
         real_fchmod = 0;
     }
+    /* Where it cannot be replaced, an entry stays until its descriptor is on another file. */
+    real_close = (close_call) base->xGetSystemCall(base, "close");
+    if (real_close && base->xSetSystemCall) base->xSetSystemCall(base, "close", (sqlite3_syscall_ptr) folder_close_call);
 }
 #endif
 

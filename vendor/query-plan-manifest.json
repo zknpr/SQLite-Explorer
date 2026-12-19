@@ -5,15 +5,15 @@
   "zig": "0.16.0",
   "zigClang": "clang version 21.1.0",
   "inputs": {
-    "src/runtime/query-plan.c": "e3e3ecf77812935afa5b7bb1fcc8d36e6c34411d8800eab0e4f7e491666a1b28",
+    "src/runtime/query-plan.c": "5b120cc7133251d5d0e38a63824e11ee5a7236ddc1452c50f64cb34f539c5b36",
     "scripts/build-query-plan.mjs": "88d73883839b9a1046f195dc638a48f33f5e3f75f858f4db62ea18d0f74bd901",
     "scripts/lib/sqlite-math-patch.mjs": "3de0611cab095f5a69855abab2e7a9d63a592bd29d12e71a607014bb356c6ce5"
   },
   "outputs": {
-    "natives/aarch64-macos/query-plan.dylib": "b323fdfd919995f9e8be9ff573a22f7ae083f2cff9ac0caf1c9a09cec2100604",
-    "natives/x86_64-macos/query-plan.dylib": "096a53678b8f2f253f5f3e3b0ec4cc6b56a907b61ff779d6b5c2d1f77bddcbea",
-    "natives/x86_64-linux-gnu/query-plan.so": "147d84f41c6dcd7b395a5e722a1cc1a21edd4aafff231961089da4794d874703",
-    "natives/aarch64-linux-gnu/query-plan.so": "5fdf7122928041687e68e7649320c037422996254d364b17cf49c49e9c88e3fc",
+    "natives/aarch64-macos/query-plan.dylib": "ab46ac4104c063b84c82ee27e84e22d2207a58f17553c2308c0ff8aa25ff018c",
+    "natives/x86_64-macos/query-plan.dylib": "c27ad53af162ec7ddc5b02de7b2afa86cefdcf6c4b0db7372822be393514dbb5",
+    "natives/x86_64-linux-gnu/query-plan.so": "4e20e6a51deef4cc1ae9c5bc644764af444237b9e590024b31a0f2a469d591da",
+    "natives/aarch64-linux-gnu/query-plan.so": "d46c053f46f94fa298ae743a2cd87a98267f68ac6f23af700889ed0d11e0a9a3",
     "natives/x86_64-windows/query-plan.dll": "e6dbae6e449ba5a812de6c3f6f091c98b4154004482f3375d4c3091b20344b20",
     "vendor/sql.js/sql-wasm.js": "53bc13b806c9b63e51fb61901eb842bba18d496ed03112941fd3fa24a4e16a20",
     "website/public/sqlite-viewer/sql-wasm.js": "53bc13b806c9b63e51fb61901eb842bba18d496ed03112941fd3fa24a4e16a20",
