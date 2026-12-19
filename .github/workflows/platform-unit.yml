@@ -55,6 +55,30 @@ jobs:
       - name: Build extension, worker & WASM
         run: node scripts/build.mjs
 
+      # The Windows checks of who may read or change a folder go by this
+      # account and by the lists of the folders a test uses: printed, so that a
+      # failure there can be read against them.
+      - name: Account and folder lists (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          whoami /user /groups
+          $made = Join-Path $env:TEMP ('lists-' + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $made | Out-Null
+          $file = Join-Path $made 'file.db'
+          Set-Content -LiteralPath $file -Value 'x'
+          $paths = @($file, $made)
+          foreach ($start in @($env:TEMP, $env:GITHUB_WORKSPACE)) {
+            for ($at = (Resolve-Path -LiteralPath $start).ProviderPath; $at; $at = Split-Path -Parent $at) { $paths += $at }
+          }
+          foreach ($path in ($paths | Select-Object -Unique)) {
+            $acl = Get-Acl -LiteralPath $path
+            "$path"
+            "  owner $($acl.Owner): $($acl.Sddl)"
+          }
+          Remove-Item -LiteralPath $made -Recurse -Force
+
       # FUZZ_EXPECT_TARGET makes a missing native binary a failure instead of
       # a skip. The removal statistics show, on Windows, how long tests waited
       # for a stopped worker to let go of its files.

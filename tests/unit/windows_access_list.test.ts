@@ -548,23 +548,28 @@ describe('a save that writes into its target', () => {
             const sqlite = require('node:sqlite') as { backup: (...args: unknown[]) => Promise<unknown> };
             const real = sqlite.backup;
             let moved = false;
+            let renameFailed: unknown;
             sqlite.backup = (...args: unknown[]) => {
                 if (!moved) {
                     moved = true;
-                    fs.renameSync(target, `${target}.moved`);
-                    fs.renameSync(theirs, target);
+                    try {
+                        fs.renameSync(target, `${target}.moved`);
+                        fs.renameSync(theirs, target);
+                    } catch (error) {
+                        renameFailed = error;
+                        throw error;
+                    }
                 }
                 return real(...args);
             };
             t.after(() => { sqlite.backup = real; });
 
-            // Found by the copy's first step where the system shows its locks (Linux), after the copy otherwise.
-            await withoutChild(() => assert.rejects(
-                snapshotSave(target, { host: windows.host }),
-                /Database save target changed during the save; retry\.|was replaced while it was written into\./
-            ));
+            const outcome = await withoutChild(() => snapshotSave(target, { host: windows.host }).then(() => undefined, (error: unknown) => error));
 
-            assert.equal(moved, true);
+            assert.equal(moved, true, 'the copy reached node:sqlite');
+            assert.equal(renameFailed, undefined, 'the target was moved away at the copy');
+            // Found by the copy's first step where the system shows its locks (Linux), after the copy otherwise.
+            assert.match(String(outcome), /Database save target changed during the save; retry\.|was replaced while it was written into\./);
             assert.equal(tablesOf(`${target}.moved`), 'old', 'the file the save resolved was not written');
         } finally {
             fs.rmSync(directory, { recursive: true, force: true });
