@@ -59,6 +59,12 @@ export interface FolderSecurityReader {
     kinds?: ReadonlyMap<string, 'user' | 'group'>;
     /** With `drive` (a letter), its kind as GetDriveTypeW numbers it; undefined where it could not be read. */
     driveType?: number;
+    /**
+     * Whether this account is this machine's built-in Administrator (RID
+     * 500), whose SID SDDL writes as LA, so that the lists name this account
+     * by that alias.
+     */
+    localAdministrator?: boolean;
   } | undefined;
 }
 
@@ -125,18 +131,19 @@ interface Descriptor {
   entries?: { allows: boolean; plain: boolean; known: boolean; inheritOnly: boolean; rights: number; account: string }[];
 }
 
-function sidOf(name: string): string {
-  return ALIASES[name] ?? name;
+/** `aliases`: the ones SDDL writes for accounts of this machine (LA), as this reading resolved them. */
+function sidOf(name: string, aliases?: Readonly<Record<string, string>>): string {
+  return aliases?.[name] ?? ALIASES[name] ?? name;
 }
 
 /** Reads SDDL text; undefined for text this does not read, which counts as a list that lets others in. */
-export function parseDescriptor(sddl: string): Descriptor | undefined {
+export function parseDescriptor(sddl: string, aliases?: Readonly<Record<string, string>>): Descriptor | undefined {
   const text = sddl.trim();
   const owner = /(?:^|[)\]])O:([A-Za-z0-9-]+?)(?=[GDS]:|$)/.exec(text)?.[1];
   const dacl = /D:([A-Z_]*)((?:\([^()]*\))*)(?=S:|$)/.exec(text);
   if (!dacl) return undefined;
   const [, flags, body] = dacl;
-  if (flags.includes('NO_ACCESS_CONTROL')) return { owner: owner && sidOf(owner) };
+  if (flags.includes('NO_ACCESS_CONTROL')) return { owner: owner && sidOf(owner, aliases) };
   const entries: NonNullable<Descriptor['entries']> = [];
   for (const entry of body ? body.slice(1, -1).split(')(') : []) {
     const [type, entryFlags, rightsText, , , account] = entry.split(';');
@@ -160,10 +167,10 @@ export function parseDescriptor(sddl: string): Descriptor | undefined {
       known,
       inheritOnly: entryFlags.includes('IO'),
       rights: rights >>> 0,
-      account: sidOf(account)
+      account: sidOf(account, aliases)
     });
   }
-  return { owner: owner && sidOf(owner), entries };
+  return { owner: owner && sidOf(owner, aliases), entries };
 }
 
 function trusted(account: string, me: string): boolean {
@@ -213,6 +220,10 @@ const READ_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "try { $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { $w = (& \"$env:SystemRoot\\System32\\whoami.exe\" /user /fo csv /nh) -join ''; $me = $w.Substring($w.LastIndexOf(',') + 1).Trim('\"') }",
   "'U ' + $me",
+  // SDDL writes the SID of this machine's built-in Administrator (RID 500) as LA:
+  // where that is this account, which Get-LocalUser finds only among this
+  // machine's accounts, the lists name this account so.
+  "if ($me -like 'S-1-5-21-*-500') { try { $null = Get-LocalUser -SID $me; 'A LA' } catch { } }",
   "$members = $false",
   "$drive = $null",
   "$first = $null",
@@ -308,7 +319,8 @@ export function powerShellReader(preamble = ''): FolderSecurityReader {
       const lists = lines.slice(1).map(line => (line === 'E' ? undefined : line.slice(2)));
       const typed = all.map(line => /^V ([0-9]+)$/.exec(line)).find(match => match);
       const driveType = typed ? Number(typed[1]) : undefined;
-      if (!members) return { account, lists, driveType };
+      const localAdministrator = (all.includes('A LA') && /^S-1-5-21-[0-9-]+-500$/.test(account)) || undefined;
+      if (!members) return { account, lists, driveType, localAdministrator };
       const kinds = new Map<string, 'user' | 'group'>();
       for (const line of all) {
         const kind = /^K (S-1-[0-9-]+) (user|group)$/.exec(line);
@@ -326,7 +338,7 @@ export function powerShellReader(preamble = ''): FolderSecurityReader {
         if (!member || !found.get(of)) found.set(of, undefined);
         else found.get(of)!.push({ sid: member[2]!, group: member[3] !== 'User' });
       }
-      return { account, lists, members: found, kinds, driveType };
+      return { account, lists, members: found, kinds, driveType, localAdministrator };
     }
   };
 }
@@ -348,7 +360,8 @@ function descriptors(paths: readonly string[], members = false, drive?: string):
 } | undefined {
   const read = drive === undefined ? readerOf().read(paths, members) : readerOf().read(paths, members, drive);
   if (!read) return undefined;
-  const parsed = new Map(paths.map((at, index) => [at, read.lists[index] === undefined ? undefined : parseDescriptor(read.lists[index]!)]));
+  const aliases = read.localAdministrator ? { LA: read.account } : undefined;
+  const parsed = new Map(paths.map((at, index) => [at, read.lists[index] === undefined ? undefined : parseDescriptor(read.lists[index]!, aliases)]));
   return { me: read.account, of: at => parsed.get(at), members: members ? read.members : undefined, kinds: members ? read.kinds : undefined, driveType: read.driveType };
 }
 

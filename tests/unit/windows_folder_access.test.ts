@@ -11,7 +11,7 @@ import { assertSidecarsUsableHere } from '../../src/pagedWritableSave';
 import { runtimeWriteLock } from '../../src/runtimeWriteLock';
 import { noRuntime, posixOnly, standIn, withRuntime } from './helpers/save-lock';
 
-import { judgeWindowsFolder, parseDescriptor, powerShellEnvironment, powerShellReader, windowsBesideFileRefusals, windowsCurrentFolderPath, windowsFolderSecurity, windowsVolumes, type GroupMember } from '../../src/windowsFolderAccess';
+import { judgeWindowsFolder, parseDescriptor, powerShellEnvironment, powerShellReader, windowsBesideFileRefusals, windowsCurrentFolderPath, windowsFileReaders, windowsFolderSecurity, windowsVolumes, type GroupMember } from '../../src/windowsFolderAccess';
 
 /** Who may change a folder on Windows, from the owners and lists of the folders on the way (lists as Get-Acl writes them). */
 
@@ -470,6 +470,25 @@ describe('what the reader of lists makes of PowerShell\'s answer', () => {
       stub.mock.restore();
       if (was === undefined) delete process.env.PSModulePath;
       else process.env.PSModulePath = was;
+    }
+  });
+
+  it('reads LA as this account where this account is the built-in Administrator of this machine, and as another account otherwise', () => {
+    // Windows writes the SID of this machine's built-in Administrator (RID 500) as LA, as in the
+    // list of a file that account makes in its temporary folder: GitHub's Windows runners run as it.
+    const ADMINISTRATOR = 'S-1-5-21-1111-2222-3333-500';
+    const made = 'O:BAG:S-1-5-21-1111-2222-3333-513D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;LA)';
+    for (const [said, readers] of [[true, 'none'], [false, 'others']] as const) {
+      const stub = answer(['U ' + ADMINISTRATOR, ...(said ? ['A LA'] : []), 'L ' + made, '']);
+      windowsFolderSecurity.reader = powerShellReader();
+      try {
+        assert.equal(windowsFileReaders('C:\\p\\copy.tmp'), readers, said ? 'LA is this account' : 'LA not said to be this account');
+        const script = Buffer.from(String((stub.mock.calls[0]!.arguments[1] as string[]).at(-1)), 'base64').toString('utf16le');
+        assert.match(script, /-like 'S-1-5-21-\*-500'/, 'the script asks about LA only for an account of RID 500');
+      } finally {
+        stub.mock.restore();
+        windowsFolderSecurity.reader = undefined;
+      }
     }
   });
 
