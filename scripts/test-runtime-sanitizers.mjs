@@ -11,7 +11,8 @@
  *
  *   node scripts/test-runtime-sanitizers.mjs              sanitized fuzz run
  *   node scripts/test-runtime-sanitizers.mjs --mutations  control arm: each
- *       injected defect below must make the same run fail
+ *       injected defect below must make the same run fail, once each driver
+ *       has passed with none injected
  *   node scripts/test-runtime-sanitizers.mjs --windows-copy-driver DIR --zig PATH
  *       builds the copy driver for Windows, with and without each of its
  *       defects, to be run there (windowsCopyMutations)
@@ -1448,6 +1449,21 @@ async function main() {
 
   if (options.mutations) {
     const source = fs.readFileSync(helper, 'utf8');
+    const patched = patchSqliteMath(fs.readFileSync(path.join(amalgamation, 'sqlite3.c'), 'utf8'));
+    // A defect counts as caught when its run fails, so each driver must first pass here with
+    // none injected: one that already fails on this machine would count every defect as caught.
+    const controls = [
+      ['grid helpers', await runAsync(buildVariant(options, amalgamation, 'release', helper, 'control'),
+        [String(options.seed ?? 1), String(options.databases ?? 12), String(options.statements ?? 600)])],
+      ['math schema', await runAsync(buildMathDriver(options, amalgamation, patched, 'control'), [])],
+      ['copy', await runCopyDriver(buildCopyDriver(options, amalgamation, helper, 'control'), 'control')],
+    ];
+    for (const [label, result] of controls) {
+      if (result.code !== 0 || result.signal !== null) {
+        throw new Error(`The ${label} driver fails here with no defect injected, so no defect can count as caught:\n${result.output.slice(-4000)}`);
+      }
+    }
+    console.log('Each driver passes with no defect injected.');
     let missed = 0;
     for (const [index, [label, from, to]] of mutations.entries()) {
       if (source.split(from).length !== 2) {
@@ -1461,7 +1477,6 @@ async function main() {
       if (!caught) missed++;
       console.log(`${caught ? 'caught' : 'MISSED'}: ${label}`);
     }
-    const patched = patchSqliteMath(fs.readFileSync(path.join(amalgamation, 'sqlite3.c'), 'utf8'));
     for (const [index, [label, from, to]] of mathMutations.entries()) {
       if (patched.split(from).length !== 2) {
         throw new Error(`Mutation "${label}" no longer matches the patched amalgamation exactly once; update it with the patch it guards`);
