@@ -341,7 +341,10 @@ describe('a save that writes into its target', () => {
         const directory = base === undefined ? scratch() : fs.mkdtempSync(path.join(base, 'windows-access-list-'));
         const target = path.join(directory, 'a.db');
         database(target, 'old');
-        return { directory, target: fs.realpathSync(target) };
+        // Spelled as a save resolves it (realpath.native): a temporary folder
+        // can be named by a short name (C:\Users\RUNNER~1\...), which only the
+        // native call turns into the long one.
+        return { directory, target: fs.realpathSync.native(target) };
     };
     // After the sweep a successful save starts, whose hold on the folder is a file of its own there.
     const leftovers = async (directory: string) => {
