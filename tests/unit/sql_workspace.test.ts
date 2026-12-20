@@ -151,7 +151,16 @@ it('enforces the configured query timeout in WASM', async () => {
     assert.ok(operations);
     try {
         await assert.rejects(operations.executeReadQuery('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000) SELECT sum(x) FROM n'), /timed out/i);
-        assert.deepEqual((await operations.executeReadQuery('SELECT 1 AS value')).rows, [[1]]);
+        // The connection still answers. Its clock stands still meanwhile: a stall of a loaded machine
+        // between two of the engine's readings would pass the 1 ms limit of a statement of one row.
+        const now = Date.now;
+        const at = now();
+        Date.now = () => at;
+        try {
+            assert.deepEqual((await operations.executeReadQuery('SELECT 1 AS value')).rows, [[1]]);
+        } finally {
+            Date.now = now;
+        }
     } finally { (operations as WasmDatabaseEngine).shutdown(); }
 });
 

@@ -5922,7 +5922,7 @@ static void empty_checks(sqlite3 *db, const char *directory){
 
 static void (*(*list_real_dlsym)(sqlite3_vfs *, void *, const char *))(void);
 static int (*list_real_fchmod)(int, mode_t);
-static char list_folder[1024];          /* the folder whose files are watched */
+static char list_folder[PATH_MAX];      /* the folder whose files are watched (realpath writes up to PATH_MAX) */
 static unsigned char list_wanted[4096]; /* the database's list, as read */
 static long list_wanted_length = -1;    /* -1: the database has none */
 static int list_fail;                   /* the next list set fails */
@@ -6809,8 +6809,12 @@ static void private_groups_checks(sqlite3 *copier){
   }
   if( !many ){ fail("room for many ids", 0); return; }
   for( int count=4096; count<=4097; count++ ){
-    int at = 0;
-    for( int id=0; id<count; id++ ) at += snprintf(many + at, (size_t) (4097 * 6 - at), id ? ",%d" : "%d", id + 1000);
+    size_t at = 0, room = 4097 * 6;
+    for( int id=0; id<count; id++ ){
+      int wrote = snprintf(many + at, room - at, id ? ",%d" : "%d", id + 1000);
+      if( wrote<0 || (size_t) wrote>=room - at ){ fail("room for many ids", 0); break; }
+      at += (size_t) wrote;
+    }
     answer = private_groups_set(copier, many, -1);
     if( answer!=(count==4096 ? 4096 : -1) ) fail(count==4096 ? "4,096 private groups are kept" : "4,097 private groups are refused", 0);
   }
