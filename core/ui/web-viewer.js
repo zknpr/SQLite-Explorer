@@ -128,6 +128,7 @@ const webviewMethods = {
                 state.selectedTable = null;
                 state.selectedTableType = null;
                 document.getElementById('tableNameLabel').textContent = 'No table selected';
+                document.getElementById('tableNameLabel').title = '';
                 showEmptyState();
                 persistState();
                 updateToolbarButtons();

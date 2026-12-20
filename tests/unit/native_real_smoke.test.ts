@@ -3,6 +3,7 @@ import './vscode_mock_setup'; // Must be first
 import assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, it } from 'node:test';
 import * as vscode from 'vscode';
 
@@ -42,10 +43,11 @@ import type {
 // Every request to the native engine is written by the extension itself (`nativeRequestFormat.ts`).
 after(() => { assert.strictEqual(nativeRequestsWrittenByV8.count, 0, 'no request was left to the editor\'s V8 to write'); });
 
-const BUNDLED_TXIKI_SQLITE_VERSION = '3.54.1';
+const BUNDLED_TXIKI_SQLITE_VERSION = '3.55.0';
 const DIVERGENT_REAL_TEXT_BY_NATIVE_SQLITE_VERSION: Record<string, string> = {
     '3.51.2': '9.6529377952985e+282',
-    '3.54.1': '9.6529377952984946e+282'
+    '3.54.1': '9.6529377952984946e+282',
+    '3.55.0': '9.6529377952984946e+282'
 };
 
 const USER_VIEW_BODY = `SELECT
@@ -122,6 +124,167 @@ async function captureNativeRowidTableState(
         schemaObjects: []
     };
 }
+
+it('copies a native database through another name of its file by folder number, and only of its file', { skip: process.platform !== 'darwin' }, async (testContext) => {
+    const repoRoot = path.resolve(__dirname, '../..');
+    const binary = getBundledNativeBinary(repoRoot);
+    if (!binary) {
+        testContext.skip('bundled txiki binary is not available for this platform');
+        return;
+    }
+    const workerScript = path.join(repoRoot, 'natives', 'native-worker.js');
+    const library = path.join(path.dirname(binary), 'query-plan.dylib');
+    const directory = fs.mkdtempSync(path.join(fs.realpathSync(require('node:os').tmpdir()), 'native-copy-source-'));
+    const workers: NativeWorkerProcess[] = [];
+    const writers: DatabaseSync[] = [];
+    const names = (file: string) => {
+        const reader = new DatabaseSync(file, { readOnly: true });
+        try { return reader.prepare('SELECT name FROM items').all().map(row => row.name).join(','); } finally { reader.close(); }
+    };
+    const worker = async (file: string) => {
+        const started = new NativeWorkerProcess(binary, workerScript);
+        workers.push(started);
+        await started.start();
+        await started.call('open', [file, false, 0, library]);
+        return started;
+    };
+    try {
+        const folder = path.join(directory, 'folder');
+        fs.mkdirSync(folder);
+        const { dev, ino } = fs.statSync(folder);
+        const byNumber = (name: string) => `/.vol/${dev}/${ino}/${name}`;
+        // WAL frames another connection keeps from the file.
+        const walFile = path.join(folder, 'wal.db');
+        const walWriter = new DatabaseSync(walFile);
+        writers.push(walWriter);
+        walWriter.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE items(name); INSERT INTO items VALUES ('mine')");
+        const other = path.join(folder, 'other.db');
+        const otherDb = new DatabaseSync(other);
+        otherDb.exec("CREATE TABLE items(name); INSERT INTO items VALUES ('theirs')");
+        otherDb.close();
+        const onWal = await worker(walFile);
+        walWriter.exec("INSERT INTO items VALUES ('in-wal')");
+        await onWal.call('vacuumInto', [path.join(directory, 'wal-copy.db'), 30000, byNumber('wal.db')]);
+        assert.strictEqual(names(path.join(directory, 'wal-copy.db')), 'mine,in-wal');
+        // Another file by number, and a source that is not by number, are refused.
+        await assert.rejects(onWal.call('vacuumInto', [path.join(directory, 'other-copy.db'), 30000, byNumber('other.db')]), /changed while it was open/);
+        assert.strictEqual(fs.existsSync(path.join(directory, 'other-copy.db')), false);
+        await assert.rejects(onWal.call('vacuumInto', [path.join(directory, 'by-name-copy.db'), 30000, walFile]), /by folder number/);
+        assert.strictEqual(fs.existsSync(path.join(directory, 'by-name-copy.db')), false);
+        // A name by number that does not open: no copy.
+        await assert.rejects(
+            onWal.call('vacuumInto', [path.join(directory, 'missing-copy.db'), 30000, `/.vol/${dev}/${ino}/missing.db`]),
+            /could not be read from the folder it was opened from/
+        );
+        assert.strictEqual(fs.existsSync(path.join(directory, 'missing-copy.db')), false);
+        // Control: without a source, the copy is made from the file's name.
+        await onWal.call('vacuumInto', [path.join(directory, 'named-copy.db'), 30000]);
+        assert.strictEqual(names(path.join(directory, 'named-copy.db')), 'mine,in-wal');
+
+        // Another connection holding the file exclusively: refused after the wait, then copied.
+        const lockedFile = path.join(folder, 'locked.db');
+        const lockWriter = new DatabaseSync(lockedFile);
+        writers.push(lockWriter);
+        lockWriter.exec("PRAGMA journal_mode = DELETE; CREATE TABLE items(name); INSERT INTO items VALUES ('mine')");
+        const onLocked = await worker(lockedFile);
+        lockWriter.exec("BEGIN EXCLUSIVE; INSERT INTO items VALUES ('pending')");
+        await assert.rejects(onLocked.call('vacuumInto', [path.join(directory, 'locked-copy.db'), 30000, byNumber('locked.db')]), /database is locked/);
+        lockWriter.exec('ROLLBACK');
+        await onLocked.call('vacuumInto', [path.join(directory, 'locked-copy.db'), 30000, byNumber('locked.db')]);
+        assert.strictEqual(names(path.join(directory, 'locked-copy.db')), 'mine');
+    } finally {
+        for (const started of workers) started.stop();
+        for (const writer of writers) writer.close();
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+it('runs no VACUUM INTO from the SQL workspace or a view definition, a TEMP schema included', async (testContext) => {
+    // SQLite 3.55 copies the TEMP database for VACUUM temp INTO, where 3.54
+    // wrote an empty file. No path that takes the user's SQL may run either.
+    const repoRoot = path.resolve(__dirname, '../..');
+    const binary = getBundledNativeBinary(repoRoot);
+    if (!binary) {
+        testContext.skip('bundled txiki binary is not available for this platform');
+        return;
+    }
+    const directory = fs.mkdtempSync(path.join(fs.realpathSync(require('node:os').tmpdir()), 'native-vacuum-temp-'));
+    const file = path.join(directory, 'source.db');
+    fs.closeSync(fs.openSync(file, 'w'));
+    const bundle = await createNativeDatabaseConnection(vscode.Uri.file(repoRoot));
+    const worker = new NativeWorkerProcess(binary, path.join(repoRoot, 'natives', 'native-worker.js'));
+    try {
+        const ops = (await bundle.establishConnection(vscode.Uri.file(file), 'source.db', false)).databaseOps;
+        await ops.executeQuery("CREATE TABLE m (x); CREATE TEMP TABLE tt (y); INSERT INTO tt VALUES ('temp row')");
+        const target = (name: string) => path.join(directory, name).replaceAll("'", "''");
+        const statements = [
+            `VACUUM temp INTO '${target('a.db')}'`, `VACUUM "temp" INTO '${target('b.db')}'`,
+            `vacuum /* c */ TEMP /* d */ into '${target('c.db')}'`, `VACUUM main INTO '${target('d.db')}'`,
+            `VACUUM INTO '${target('e.db')}'`
+        ];
+        for (const sql of statements) {
+            await assert.rejects(ops.executeReadQuery!(sql, []), /syntax error/, sql);
+            await assert.rejects(ops.executeReadQuery!(sql, [], true), /syntax error/, `EXPLAIN ${sql}`);
+            await assert.rejects(ops.executeQuery(sql), /refused a statement that would ATTACH, DETACH or VACUUM INTO/, sql);
+            const view = `SELECT 1; ${sql}`;
+            await assert.rejects(ops.previewViewDefinition!('v', view, 10, 'create'), /Exactly one SQL statement/);
+            await assert.rejects(ops.validateViewDefinition!('v', view, 'create'), /Exactly one SQL statement/);
+            await assert.rejects(ops.createView!('v', view), /Exactly one SQL statement/);
+        }
+        assert.deepStrictEqual(fs.readdirSync(directory).filter(name => !name.startsWith('source.db')), []);
+        // Control: the folder takes a copy the host itself asks for.
+        await worker.start();
+        await worker.call('open', [file, false, 0]);
+        await worker.call('vacuumInto', [path.join(directory, 'host-copy.db'), 30000]);
+        assert.ok(fs.existsSync(path.join(directory, 'host-copy.db')));
+    } finally {
+        worker.stop();
+        bundle.workerMethods[Symbol.dispose]();
+        fs.rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+it('copies the triggers of a database through its read-only second connection', async (testContext) => {
+    // SQLite 3.55 skips the triggers when a read-only connection reads the
+    // schema. VACUUM INTO copies them as rows of sqlite_schema, so a copy made
+    // through that connection (native Save As) still has them.
+    const repoRoot = path.resolve(__dirname, '../..');
+    const binary = getBundledNativeBinary(repoRoot);
+    if (!binary) {
+        testContext.skip('bundled txiki binary is not available for this platform');
+        return;
+    }
+    const directory = fs.mkdtempSync(path.join(fs.realpathSync(require('node:os').tmpdir()), 'native-copy-triggers-'));
+    const worker = new NativeWorkerProcess(binary, path.join(repoRoot, 'natives', 'native-worker.js'));
+    try {
+        const source = path.join(directory, 'source.db');
+        const writer = new DatabaseSync(source);
+        writer.exec(
+            'CREATE TABLE t (a); CREATE TABLE log (m); CREATE VIEW v AS SELECT a FROM t; ' +
+            "CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('row ' || new.a); END; " +
+            'CREATE TRIGGER v_insert INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES (new.a * 10); END;'
+        );
+        writer.close();
+        await worker.start();
+        await worker.call('open', [source, false, 0]);
+        const copy = path.join(directory, 'copy.db');
+        await worker.call('vacuumInto', [copy, 30000]);
+        const reader = new DatabaseSync(copy);
+        try {
+            assert.deepStrictEqual(
+                reader.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name").all().map(row => row.name),
+                ['t_log', 'v_insert']
+            );
+            reader.exec('INSERT INTO v VALUES (2)');
+            assert.deepStrictEqual(reader.prepare('SELECT m FROM log').all().map(row => row.m), ['row 20']);
+        } finally {
+            reader.close();
+        }
+    } finally {
+        worker.stop();
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
 
 it('passes the native view smoke lane through the bundled txiki worker', async (testContext) => {
     const repoRoot = process.cwd();
@@ -858,7 +1021,7 @@ it('passes the native view smoke lane through the bundled txiki worker', async (
             );
             await assert.rejects(
                 engine.deleteRows('native_delete_parent', [1]),
-                /foreign-key.*DELETE.*undo history/i
+                /has dependent rows that a foreign-key action would delete or change/
             );
             assert.deepStrictEqual(
                 (await engine.executeQuery(
@@ -900,11 +1063,11 @@ it('passes the native view smoke lane through the bundled txiki worker', async (
 
             await assert.rejects(
                 engine.updateCell('native_update_set_null_parent', 1, 'id', 2),
-                /foreign-key.*UPDATE.*undo history|UPDATE.*foreign-key.*undo history/i
+                /has dependent rows that a foreign-key action would change/
             );
             await assert.rejects(
                 engine.updateCell('native_update_set_default_parent', 1, 'id', 2),
-                /foreign-key.*UPDATE.*undo history|UPDATE.*foreign-key.*undo history/i
+                /has dependent rows that a foreign-key action would change/
             );
             assert.deepStrictEqual(
                 (await engine.executeQuery(
@@ -4968,6 +5131,38 @@ SELECT value AS x, value * 10 AS x FROM sequence`;
                 stored[0].rows[0][0],
                 `CREATE VIEW "order_summary" AS ${USER_VIEW_BODY}`
             );
+        });
+
+        await testContext.test('shows stored view text with LF and CRLF line endings exactly as stored', async () => {
+            const body = 'SELECT amount FROM ledger -- note\r\nWHERE amount > 5';
+            const shapes = "SELECT 'a\rb' AS \"c\rd\", amount /* e\rf */\rFROM ledger";
+            await engine.executeQuery('CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4), (9)');
+            try {
+                await engine.executeQuery(`CREATE VIEW totals_crlf (amount -- note\r\n) AS ${body}`);
+                await engine.executeQuery(`CREATE VIEW shapes AS ${shapes}`);
+                for (const [view, viewBody] of [
+                    ['cr_notes', 'SELECT amount FROM ledger -- first\r-- second\r  -- third'],
+                    ['cr_blank', 'SELECT amount FROM ledger -- note\r\r\nWHERE amount > 5']
+                ]) {
+                    await engine.executeQuery(`CREATE VIEW ${view} AS ${viewBody}`);
+                    assert.strictEqual((await engine.getViewDefinition(view)).selectSql, viewBody);
+                }
+                const control = await engine.getViewDefinition('totals_crlf');
+                assert.strictEqual(control.columnListSql, '(amount -- note\r\n)');
+                assert.strictEqual(control.selectSql, body);
+                assert.strictEqual((await engine.getViewDefinition('shapes')).selectSql, shapes);
+                const edit = await engine.editView('totals_crlf', control.selectSql, true);
+                assert.strictEqual(edit.after.selectSql, body);
+                assert.deepStrictEqual(
+                    (await engine.executeQuery('SELECT amount FROM totals_crlf'))[0].rows,
+                    [[9]]
+                );
+            } finally {
+                await engine.executeQuery(
+                    'DROP VIEW IF EXISTS totals_crlf; DROP VIEW IF EXISTS shapes; ' +
+                    'DROP VIEW IF EXISTS cr_notes; DROP VIEW IF EXISTS cr_blank; DROP TABLE ledger'
+                );
+            }
         });
 
         await testContext.test('atomically rejects a stale expected view definition', async () => {

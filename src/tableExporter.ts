@@ -11,9 +11,9 @@ import type { CellValue, DbParams, ExportOptions } from './core/types';
 import type { DatabaseDocument } from './databaseModel';
 import { DocumentRegistry } from './documentRegistry';
 import { escapeIdentifier, cellValueToSql } from './core/sql-utils';
-import { encodeCsvExportText } from './core/export-encoding';
+import { encodeCsvExportText, encodeCsvFirstRecord, quotedCsvField } from './core/export-encoding';
 import { getNodeFs } from './core/sqlite-db';
-import { confirmFileReplacement } from './fileReplacementConfirmation';
+import { assertDatabaseFolderUnchanged, assertMadeInFolder, confirmFileReplacement, replacedFileElsewhere } from './fileReplacementConfirmation';
 import {
   EXPORT_CELL_CHUNK_BYTES,
   streamTableExport,
@@ -22,6 +22,7 @@ import {
 } from './tableExportStreaming';
 import { crypto as webCrypto } from './platform/cryptoShim';
 import { plainNotificationText } from './notificationText';
+import { dropEntriesQuietly, keepAccessEntriesQuietly } from './posixAccessEntries';
 import {
   replacementFileMetadataFromStats,
   restoreTemporaryMetadata,
@@ -100,11 +101,11 @@ export function getFormatHelper(format: string, tableName: string, includeHeader
         extension: 'csv',
         streamStart: (stream) => stream.write('\uFEFF'),
         streamWriteBatch: (stream, headers, rows, isFirstBatch) => {
-          const chunk = exportToCsv(headers, rows, isFirstBatch && includeHeader);
+          const chunk = exportToCsv(headers, rows, isFirstBatch && includeHeader, true);
           if (chunk) stream.write(isFirstBatch ? chunk : '\n' + chunk);
         },
         streamEnd: () => {},
-        exportMemory: (headers, rows) => '\uFEFF' + exportToCsv(headers, rows, includeHeader)
+        exportMemory: (headers, rows) => '\uFEFF' + exportToCsv(headers, rows, includeHeader, true)
       };
     case 'json':
       return {
@@ -139,6 +140,8 @@ type NodeFs = typeof import('node:fs');
 type NodeWriteStream = import('node:fs').WriteStream;
 
 class AwaitedNodeStreamSink implements AsyncExportSink {
+  /** The file, by device and number, once it has been given the replaced file's access-control entries. */
+  entriesGiven: { dev: bigint; ino: bigint } | undefined;
   private ended = false;
   private fileDescriptor: number | undefined;
   private streamError: Error | undefined;
@@ -156,6 +159,11 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
     this.stream.once('open', (fd) => {
       this.fileDescriptor = fd;
     });
+  }
+
+  get descriptor(): number {
+    if (this.fileDescriptor === undefined) throw new Error('The export file is not open');
+    return this.fileDescriptor;
   }
 
   async ready(): Promise<void> {
@@ -266,7 +274,8 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
 
   async restoreMetadata(
     fs: NodeFs,
-    metadata: ReplacementFileMetadata
+    metadata: ReplacementFileMetadata,
+    replaced?: { path: string; dev: bigint; ino: bigint }
   ): Promise<OwnershipPreservationFailure | undefined> {
     if (this.ended) throw new Error('Cannot restore metadata on a completed export stream');
     if (this.streamError) throw this.streamError;
@@ -282,9 +291,24 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
         }),
         chmod: (mode) => new Promise<void>((resolve, reject) => {
           fs.fchmod(fd, mode, (error) => error ? reject(error) : resolve());
+        }),
+        // Its mode and group: a refused mode is taken as for a save.
+        stat: () => new Promise<import('node:fs').Stats>((resolve, reject) => {
+          fs.fstat(fd, (error, stats) => error ? reject(error) : resolve(stats));
         })
       },
-      metadata
+      metadata,
+      // The replaced file's access-control entries, as a save keeps them,
+      // between the owner and the mode.
+      replaced ? () => keepAccessEntriesQuietly(fs, replaced, { fd, path: String(this.stream.path) }, () => {
+        try {
+          const made = fs.fstatSync(fd, { bigint: true });
+          this.entriesGiven = { dev: made.dev, ino: made.ino };
+        } catch {
+          // Not known: a failed export removes its file as it did before.
+        }
+      }) : undefined,
+      (message) => console.warn(`[SQLite Explorer] ${message}`)
     );
   }
 
@@ -582,10 +606,19 @@ function warnAfterSuccessfulLocalExportRename(
   }
 }
 
-async function removeLocalTemp(fs: NodeFs, tempPath: string, primaryError: unknown): Promise<never> {
+async function removeLocalTemp(
+  fs: NodeFs,
+  tempPath: string,
+  primaryError: unknown,
+  entriesGiven?: { dev: bigint; ino: bigint }
+): Promise<never> {
   try {
     await fs.promises.rm(tempPath, { force: true });
   } catch (cleanupError) {
+    // Entries the export gave its file can refuse this account its removal.
+    const removed = entriesGiven !== undefined && dropEntriesQuietly(fs, tempPath, entriesGiven)
+      && await fs.promises.rm(tempPath, { force: true }).then(() => true, () => false);
+    if (removed) throw primaryError;
     throw new AggregateError(
       [primaryError, cleanupError],
       `Export failed and temporary file cleanup also failed: ${tempPath}`
@@ -619,7 +652,18 @@ async function writeLocalAtomic(
 ): Promise<number> {
   const destination = await resolveLocalExportDestination(fs, uri.fsPath);
   validateDestination?.(destination.replacementPath);
-  if (confirmReplacement && !(await confirmFileReplacement(uri, destination.generation.exists))) {
+  // The rename below replaces replacementPath; the prompt names it when it is
+  // not the chosen name's own file. Otherwise it is in the chosen folder as
+  // resolved, which assertDatabaseFolderUnchanged checks, and in which the
+  // file below must be made.
+  const elsewhere = destination.generation.exists
+    ? await replacedFileElsewhere(fs.promises, uri.fsPath, destination.replacementPath)
+    : undefined;
+  const { dirname } = require('node:path') as typeof import('node:path');
+  const folder = elsewhere === undefined
+    ? assertDatabaseFolderUnchanged(dirname(uri.fsPath), dirname(destination.replacementPath))
+    : undefined;
+  if (confirmReplacement && !(await confirmFileReplacement(uri, destination.generation.exists, elsewhere))) {
     throw new vsc.CancellationError();
   }
   const destinationPath = destination.replacementPath;
@@ -627,6 +671,7 @@ async function writeLocalAtomic(
   let sink: AwaitedNodeStreamSink | undefined;
   let ownershipPreservationFailure: OwnershipPreservationFailure | undefined;
   try {
+    if (folder !== undefined) assertMadeInFolder(tempPath, folder);
     const stream = fs.createWriteStream(tempPath, {
       encoding: 'utf8',
       flags: 'wx',
@@ -636,10 +681,17 @@ async function writeLocalAtomic(
     });
     sink = new AwaitedNodeStreamSink(stream);
     await sink.ready();
+    // The open file must be the one found under its name in that folder.
+    if (folder !== undefined) assertMadeInFolder(tempPath, folder, sink.descriptor);
     const rowCount = await write(sink);
     assertExportNotCancelled(cancellation);
     if (destination.metadata) {
-      ownershipPreservationFailure = await sink.restoreMetadata(fs, destination.metadata);
+      const { generation } = destination;
+      ownershipPreservationFailure = await sink.restoreMetadata(
+        fs,
+        destination.metadata,
+        generation.exists ? { path: destinationPath, dev: generation.fingerprint.dev, ino: generation.fingerprint.ino } : undefined
+      );
     }
     await sink.close();
     assertExportNotCancelled(cancellation);
@@ -660,7 +712,7 @@ async function writeLocalAtomic(
         `Export failed and the temporary stream could not be closed: ${tempPath}`
       );
     }
-    return removeLocalTemp(fs, tempPath, primaryError);
+    return removeLocalTemp(fs, tempPath, primaryError, sink?.entriesGiven);
   }
 }
 
@@ -930,6 +982,14 @@ export async function writeCellFile(uri: vsc.Uri, source: Uint8Array | vsc.Uri):
 
 
 /**
+ * The table name as one file-name component: separators and control
+ * characters become `_`.
+ */
+function exportDefaultFileStem(tableName: string): string {
+  return tableName.replace(/[\\/\u0000-\u001f\u007f]/g, '_');
+}
+
+/**
  * Export table data to CSV or JSON file.
  *
  * This command fetches all data from the specified table and saves it
@@ -1018,12 +1078,16 @@ export async function exportTableCommand(
       return { success: false, message };
     }
 
+    // A document read-only without the changes its write-ahead log holds: the
+    // export leaves them out, and is written only once the user agrees.
+    if ((await document.confirmCopyWithoutLog?.()) === false) return { success: false, cancelled: true };
+
     const uri = await vsc.window.showSaveDialog({
       // Keep the dialog beside the database instead of defaulting to `/`.
       defaultUri: vsc.Uri.joinPath(
         document.uri,
         '..',
-        `${tableName}.${formatHelper.extension}`
+        `${exportDefaultFileStem(tableName)}.${formatHelper.extension}`
       ),
       filters: {
         [formatValue.toUpperCase()]: [formatHelper.extension],
@@ -1095,23 +1159,39 @@ export async function exportTableCommand(
 /**
  * Convert data to CSV format.
  * Handles proper escaping of values containing commas, quotes, or newlines.
+ * `excel` for the Excel format (see guardExcelFieldText).
  */
-export function exportToCsv(columns: string[], rows: CellValue[][], includeHeader: boolean = true): string {
+export function exportToCsv(
+  columns: string[],
+  rows: CellValue[][],
+  includeHeader: boolean = true,
+  excel: boolean = false
+): string {
   const escapeCsvValue = (value: CellValue): string => {
     if (value === null || value === undefined) return '';
     if (value instanceof Uint8Array) return '[BLOB]';
-    return typeof value === 'string' ? encodeCsvExportText(value) : String(value);
+    return typeof value === 'string' ? encodeCsvExportText(value, excel) : String(value);
   };
 
   // A record of one empty field is written as "", as streamed exports write
   // it; a blank line would be read as no record at all.
-  const lines = [];
+  const lines: string[] = [];
+  const pushLine = (fields: string[]) => {
+    lines.push((lines.length ? fields.join(',') : encodeCsvFirstRecord(fields)) || '""');
+  };
   if (includeHeader) {
-    lines.push(columns.map(encodeCsvExportText).join(',') || '""');
+    pushLine(columns.map(column => encodeCsvExportText(column, excel)));
   }
 
   rows.forEach(row => {
-    lines.push(row.map(escapeCsvValue).join(',') || '""');
+    const fields = row.map(escapeCsvValue);
+    // See quotesExcelTextField.
+    if (excel && (typeof row[0] === 'number' || typeof row[0] === 'bigint') && String(row[0]).startsWith('-')) {
+      for (let index = 1; index < row.length; index++) {
+        if (typeof row[index] === 'string') fields[index] = quotedCsvField(fields[index]);
+      }
+    }
+    pushLine(fields);
   });
 
   return lines.join('\n');

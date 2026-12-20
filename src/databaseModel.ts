@@ -12,7 +12,7 @@ import * as vsc from 'vscode';
 
 import { ConfigurationSection, FullExtensionId, getMaxUndoMemoryBytes } from './config';
 import { Disposable } from './lifecycle';
-import { cancelTokenToAbortSignal, getUriParts, generateDatabaseDocumentKey } from './helpers';
+import { cancelTokenToAbortSignal, getUriParts, generateDatabaseDocumentKey, maskCredentials } from './helpers';
 import { HostBridge } from './hostBridge';
 import type {
   DatabaseConnectionBundle,
@@ -25,17 +25,23 @@ import { getMaximumFileSizeBytes } from './config';
 import { DatabaseFileSizeLimitError } from './databaseFileSizeLimit';
 import { GlobalOutputChannel } from './main';
 
-import { ModificationTracker } from './core/undo-history';
-import { reconcileRestoredDatabase, revertDatabaseToSaved } from './core/restore-reconciler';
+import { ModificationTracker, type BackupLocation } from './core/undo-history';
+import { readForeignKeysEnforced, reconcileRestoredDatabase, revertDatabaseToSaved } from './core/restore-reconciler';
 import { isInvocationTimeoutError } from './core/rpc';
 import { type DatabaseConnectionInvalidatedError, isDatabaseConnectionInvalidatedError } from './core/database-connection-invalidated';
-import type { LabeledModification, DatabaseOperations } from './core/types';
+import type { LabeledModification, DatabaseOperations, SaveDestination } from './core/types';
 import { LoggingDatabaseOperations } from './loggingDatabaseOperations';
+import { editLimitReached, editLimitScope, NO_EDIT_LIMIT_MS } from './core/edit-limit';
 import { plainErrors, plainNotificationText } from './notificationText';
+import { databaseReadLocation, folderBeforeRead, identityOf, looksOf, lookUp, type DatabaseReadLocation, type FolderLooks } from './fileReplacementConfirmation';
+import { SAVE_AS_CHANGED, TARGET_CHANGED } from './fileReplacementMetadata';
 import {
   captureWorkspaceFileGeneration,
+  DESTINATION_READ_CAP_BYTES,
   replaceWorkspaceFile
 } from './atomicWorkspaceWrite';
+import { PAGED_FILE_CHANGED_MESSAGE } from './pagedWritableSave';
+import { assertFolderKept, holdFolder, isFolderRefusal, othersMayChange, type HeldFolder } from './folderAccess';
 
 // ============================================================================
 // Types
@@ -117,6 +123,54 @@ export function isAutoCommitEnabled(): boolean {
 /**
  * Get maximum undo memory from configuration.
  */
+/** A file's device and number. */
+type Installed = { dev: bigint; ino: bigint };
+
+const PAGED_REOPEN_FAILED = 'Database was saved, but its page-on-demand session could not be reopened. '
+  + 'Reload the document before making more edits.';
+
+/**
+ * The error of a save that left its file at the path but could not reopen
+ * the document on it: `otherwise`, unless the path leads to another file
+ * than the one just saved (PAGED_FILE_CHANGED_MESSAGE, from the reopen).
+ */
+function reopenFailed(error: unknown, otherwise: string): Error {
+  // A reopen refused for the folder at the path says so itself.
+  if (isFolderRefusal(error)) return error;
+  return new Error(error instanceof Error && error.message === PAGED_FILE_CHANGED_MESSAGE
+    ? 'The database was saved, but its path now leads to another file than the one just saved. Reload opens the file there now.'
+    : otherwise, { cause: error });
+}
+
+/** A reopen that followed its file's folder and found another folder there when it opened. */
+const FOLDER_MOVED_AGAIN = "The database's folder moved again while it was being opened; try again.";
+
+/**
+ * The documents of each folder (by its URI) whose refusal by
+ * `assertFolderKept` is being shown: one notification for a folder at a time.
+ */
+const folderNotices = new Map<string, Set<DatabaseDocument>>();
+
+/**
+ * When the notification for a folder was last shown or closed, for each state
+ * it was shown in: by the folder's URI, whether Save As was offered and the
+ * folder at the path.
+ */
+const folderNoticesShown = new Map<string, number>();
+
+/** How long a save VS Code asks for says nothing more for the same folder in the same state, and the clock it reads. */
+export const folderNoticeQuiet = { ms: 60_000, now: () => Date.now() };
+
+/** How often VS Code has called the Undo and Redo of an edit of a document's current history, read by the desktop tests. */
+export const historyCallbacksCalled = { undoCalls: 0, redoCalls: 0 };
+
+/**
+ * The desktop tests answer the question whether to run an edit again without
+ * a time limit, and press the Cancel of the notification it then runs under,
+ * through this. Unset, the question is VS Code's modal dialog.
+ */
+export const runAgainForTests: { answers?: Array<string | undefined>; asked: string[]; cancelAfterMs?: number } = { asked: [] };
+
 /** Refuse materialization when a paged document cannot reach the local streaming writer. */
 function pagedNonFilePersistenceError(): Error {
   return new Error(vsc.l10n.t(
@@ -139,8 +193,25 @@ function showWarningWithoutWaiting(message: string, logPrefix: string): void {
   }
 }
 
+/** A provider's address can carry credentials in its authority or query (maskCredentials). */
+function tellWorkspaceSave(message: string): void {
+  GlobalOutputChannel?.appendLine(`[Save] ${maskCredentials(message)}`);
+}
+
 function logWorkspaceSaveWarning(message: string, error: unknown): void {
-  GlobalOutputChannel?.appendLine(`[Save] ${message} (${error instanceof Error ? error.message : String(error)})`);
+  const reason = error === undefined ? '' : ` (${maskCredentials(error instanceof Error ? error.message : String(error))})`;
+  GlobalOutputChannel?.appendLine(`[Save] ${message}${reason}`);
+}
+
+/**
+ * Writes a failed workspace save's error and the errors it came from, which the
+ * message shown leaves out. A provider's text goes to the channel without the
+ * credentials it may carry (maskCredentials).
+ */
+function logWorkspaceSaveFailure(error: unknown): void {
+  for (let depth = 0, at = error; at !== undefined && depth < 5; depth++, at = at instanceof Error ? at.cause : undefined) {
+    GlobalOutputChannel?.appendLine(`[Save] ${depth ? 'Caused by' : 'Not saved'}: ${maskCredentials(at instanceof Error ? at.message : String(at))}`);
+  }
 }
 
 function isSaveCancellation(error: unknown): boolean {
@@ -163,12 +234,19 @@ function withSqlLogging(
 type DatabaseConnectionFactory = () => Promise<DatabaseConnectionBundle>;
 
 interface OpenedDocumentConnection {
+  openedFrom: DatabaseReadLocation | undefined;
+  /** The folder of `openedFrom`, held since before the read (`folderBeforeRead`). */
+  heldFolder?: HeldFolder;
+  /** The path the connection was opened at: the document's own, or where a backup found its file. */
+  openedAt: string;
   connectionState: EstablishedDatabaseConnection;
   workerMethods: DatabaseConnectionBundle['workerMethods'];
   tracker: ModificationTracker<DocumentModification> | null;
   autoCommit: boolean;
   forceReadOnlyOnReconnect: boolean;
   engineKind: 'native' | 'wasm';
+  /** PRAGMA foreign_keys of a WebAssembly connection once it is open (and restored). */
+  foreignKeysOff: boolean;
 }
 
 type InitialConnectionFactory = (cancellation?: vsc.CancellationToken) => Promise<OpenedDocumentConnection>;
@@ -176,6 +254,10 @@ type DisconnectedDocumentConnection = {
   databaseOps?: undefined;
   isReadOnly: true;
   storage?: undefined;
+  recoveredView?: undefined;
+  besideRefused?: undefined;
+  throughLink?: undefined;
+  walFramesUnread?: undefined;
 };
 
 // ============================================================================
@@ -246,7 +328,29 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       opened.forceReadOnlyOnReconnect, documentKey
     );
     document.#pinUnsavedHistoryFor(opened.engineKind);
+    document.#foreignKeysOff = opened.foreignKeysOff;
+    document.#openedFrom = opened.openedFrom;
+    document.#fileNow = opened.openedFrom?.file;
+    document.#openedFolder = opened.openedFrom?.folder;
+    document.#openedAt = opened.openedAt;
+    document.#holdOpenedFolder(opened.heldFolder);
+    if (opened.openedAt !== fileUri.fsPath) document.#sayMoved(opened.openedAt);
     return document;
+  }
+
+  /**
+   * Where a hot-exit restore opens its file: where its backup found it away
+   * from the document's own path (`location`), while the folder there is the
+   * one the backup recorded and the folder at the own path is another; the
+   * own path otherwise, as any open. Nothing held the folder across the
+   * restart, so it is found again by that path and its identity only: a
+   * folder renumbered by a remount, or gone, opens the own path as before.
+   */
+  static #restoredAt(fileUri: vsc.Uri, location: BackupLocation | undefined): vsc.Uri {
+    if (location === undefined || fileUri.scheme !== 'file' || import.meta.env?.VSCODE_BROWSER_EXT) return fileUri;
+    const path = require('node:path') as typeof import('node:path');
+    if (lookUp(path.dirname(fileUri.fsPath)) === location.folder || lookUp(path.dirname(location.path)) !== location.folder) return fileUri;
+    return vsc.Uri.file(location.path);
   }
 
   static async #initializeConnection(
@@ -278,17 +382,25 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       // could open natively did.
       backupEngine = tracker.backupEngineKind ?? 'native';
     }
+    const openUri = DatabaseDocument.#restoredAt(fileUri, tracker?.backupLocation);
+    const followed = openUri === fileUri ? undefined : tracker?.backupLocation?.folder;
     let databaseOps: DatabaseOperations;
-    let result = await connectionBundle.establishConnection(
-      fileUri,
+    // The folder is held before the engine reads the file, and recorded where
+    // that folder has the file the engine read (databaseReadLocation).
+    let held = folderBeforeRead(openUri);
+    let result = await Promise.resolve(connectionBundle.establishConnection(
+      openUri,
       filename,
       configuredForceReadOnly,
       autoCommit,
-      backupEngine
-    );
+      backupEngine,
+      followed
+    )).catch((error: unknown) => { held?.close(); throw error; });
+    let openedFrom = databaseReadLocation(openUri, result.file, held, result.folder);
+    held = DatabaseDocument.#keptHold(held, openedFrom);
     databaseOps = result.databaseOps;
     let isReadOnly = result.isReadOnly ?? configuredForceReadOnly;
-    const engineKind = await databaseOps.engineKind;
+    const engineKind = await Promise.resolve(databaseOps.engineKind).catch(error => { held?.close(); throw error; });
 
     if (engineKind === 'native' && !autoCommit) {
       viewerProvider.outputChannel?.appendLine(
@@ -321,19 +433,26 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
         let recoveryError: unknown;
         let recoveryFailed = false;
         try {
+          held?.close();
+          held = folderBeforeRead(openUri);
           result = await connectionBundle.establishConnection(
-            fileUri,
+            openUri,
             filename,
             true,
             autoCommit,
-            backupEngine
+            backupEngine,
+            followed
           );
+          openedFrom = databaseReadLocation(openUri, result.file, held, result.folder);
+          held = DatabaseDocument.#keptHold(held, openedFrom);
           databaseOps = withSqlLogging(
             result.databaseOps,
             filename,
             viewerProvider.outputChannel
           );
         } catch (error) {
+          held?.close();
+          held = undefined;
           recoveryFailed = true;
           recoveryError = error;
         }
@@ -357,13 +476,25 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       }
     }
 
+    if (followed !== undefined && openedFrom?.folder !== followed) {
+      held?.close();
+      throw new Error(FOLDER_MOVED_AGAIN);
+    }
+    // WebAssembly edits are marked with the setting of the connection they run
+    // on; a restore leaves the setting of the session it replayed.
+    const foreignKeysOff = engineKind === 'wasm'
+      && !await readForeignKeysEnforced(databaseOps).catch(error => { held?.close(); throw error; });
     return {
+      openedFrom,
+      heldFolder: held,
+      openedAt: openUri.fsPath,
       tracker,
       autoCommit,
-      connectionState: { databaseOps, isReadOnly, storage: result.storage, onDidInvalidate: result.onDidInvalidate },
+      connectionState: { databaseOps, isReadOnly, storage: result.storage, recoveredView: result.recoveredView, besideRefused: result.besideRefused, throughLink: result.throughLink, walFramesUnread: result.walFramesUnread, onDidInvalidate: result.onDidInvalidate, onFolderReplaced: result.onFolderReplaced, onFolderMoved: result.onFolderMoved },
       workerMethods: connectionBundle.workerMethods,
       forceReadOnlyOnReconnect,
-      engineKind
+      engineKind,
+      foreignKeysOff
     };
   }
 
@@ -375,12 +506,33 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
    * edit to the file already, so its history keeps the plain limits.
    */
   #pinUnsavedHistoryFor(engineKind: 'native' | 'wasm'): void {
+    this.#engineKind = engineKind;
     this.#modificationTracker.pinUncommittedEntries(engineKind === 'wasm');
+  }
+
+  /** The engine of the connection last opened. */
+  #engineKind: 'native' | 'wasm' | undefined;
+
+  /**
+   * PRAGMA foreign_keys of the WebAssembly connection: each edit made with it
+   * off is marked, and a hot-exit backup records it, so that a restore
+   * replays every edit as it was made.
+   */
+  #foreignKeysOff = false;
+
+  /** Called after Settings changes PRAGMA foreign_keys, with the value read back. */
+  noteForeignKeys(enforced: boolean): void {
+    this.#foreignKeysOff = !enforced;
   }
 
   /** Get configured max file size */
   getFileSizeLimit(): number {
     return getMaximumFileSizeBytes();
+  }
+
+  /** The size above which a workspace save compares its destination by its stat alone. */
+  #destinationReadLimit(): number {
+    return this.getFileSizeLimit() || DESTINATION_READ_CAP_BYTES;
   }
 
   // Private state
@@ -391,6 +543,26 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
   readonly #hostBridge: HostBridge;
   #forceReadOnlyOnReconnect: boolean;
   #initialConnectionFactory: InitialConnectionFactory | undefined;
+  #openedFrom: DatabaseReadLocation | undefined;
+  /**
+   * The folder the document was found in (`openedFrom.folder`), handed to
+   * each save (`SaveDestination`). Kept when a save reopens the file, and
+   * recorded again when the file is reloaded.
+   */
+  #openedFolder: string | undefined;
+  /** Whether a refusal for the folder (`#refusedFolder`) was said since the folder was last recorded. */
+  #folderNoticed = false;
+  /** The folder `#openedFolder` names, held wherever its path leads (`holdFolder`). */
+  #heldFolder: HeldFolder | undefined;
+  #openedLooks: FolderLooks | undefined;
+  /** The path the connection was opened at (`OpenedDocumentConnection.openedAt`). */
+  #openedAt: string | undefined;
+  /** `dev:ino` of this document's file: the one its connection read, or the one its last save left. */
+  #fileNow: string | undefined;
+  /** The path `#heldFolder` was held at. */
+  #heldAt: string | undefined;
+  /** Where this document's file was last said to be, away from its own path (`#sayMoved`). */
+  #saidMovedTo: string | undefined;
   #initialOpenError: Error | undefined;
   #connectionGeneration = 0;
   #connectionInvalidatedError: DatabaseConnectionInvalidatedError | undefined;
@@ -453,6 +625,11 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       this.#resetHistoryToClean();
       this.#contentChangeEmitter.fire({ invalidateAllViewDocuments: true });
     });
+    connection.onFolderReplaced?.(error => { if (this.connectionState === connection) this.#refusedFolder(error, 'request'); });
+    connection.onFolderMoved?.(() => {
+      if (this.connectionState !== connection) return;
+      void this.#whereFileIs().then(where => { if (where !== undefined) this.#sayMoved(where); }, () => undefined);
+    });
   }
 
   // Public accessors
@@ -464,6 +641,10 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
   get connectionGeneration() { return this.#connectionGeneration; }
   get isConnected() { return !!this.connectionState.databaseOps && !this.#workerDisposeRequested; }
   get reloadRequiredReason() { return this.#initialOpenError?.message ?? this.#connectionInvalidatedError?.message; }
+  /** Where the database was last read from, when its engine read a local file. */
+  get openedFrom() { return this.#openedFrom; }
+  /** The folder this document was opened from as it was then (`takesItsPlace`). */
+  get openedFolderLooks(): FolderLooks | undefined { return this.#openedLooks; }
 
   /** Bind provider-created listeners to this document's actual lifetime. */
   registerLifecycleDisposable<T extends vsc.Disposable>(disposable: T): T {
@@ -672,6 +853,8 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     this.#connectionInvalidationListener?.dispose();
     this.#connectionInvalidationListener = undefined;
     this.workerMethods?.[Symbol.dispose]();
+    this.#heldFolder?.close();
+    this.#heldFolder = undefined;
     // Consumers must see disposal before the registered emitter itself is
     // disposed by the base class, otherwise their cleanup callbacks never run.
     this.#disposeEmitter.fire();
@@ -691,6 +874,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     const tracker = this.#modificationTracker;
     const historyWasBlocked = tracker.isHistoryRecordingBlockedByBarrierLimit;
     const unsavedHistoryWasFull = tracker.isHistoryRecordingBlockedByUncommittedLimit;
+    if (this.#engineKind === 'wasm' && this.#foreignKeysOff) modification.foreignKeysOff = true;
     if (modification.undoPolicy === 'barrier') {
       tracker.recordBarrier(modification);
     } else {
@@ -698,6 +882,11 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     }
 
     this.#modificationEmitter.fire(this.#createEditEvent(modification));
+    // VS Code keeps its saved state as a position in its list of edits, and a
+    // new edit takes the place of those undone: after Save, Undo and a new
+    // edit, it shows the tab clean although the saved state is gone. Kept
+    // unsaved, the tab stays so until a save or revert, as the history does.
+    if (tracker.savedStateBeyondHistory) this.#unsavedChangesKeptEmitter.fire();
 
     let message: string | undefined;
     if (
@@ -742,13 +931,15 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // distinct host edit IDs whose callbacks point at this one logical edit.
     // Keep those callbacks synchronized so consuming the duplicate host entry
     // cannot advance the shared tracker to an unrelated modification.
-    let editState: 'applied' | 'undoing' | 'undone' | 'redoing' = 'applied';
+    // 'retired': VS Code was given this edit again as a new one (#publishAgain).
+    let editState: 'applied' | 'undoing' | 'undone' | 'redoing' | 'retired' = 'applied';
 
     return {
       // VS Code shows the label in its "Could not undo" warning, and a
       // rejected undo or redo in its own notification.
       label: plainNotificationText(modification.label),
       undo: plainErrors(() => this.#runHistoryCallback(historyGeneration, async () => {
+        historyCallbacksCalled.undoCalls++;
         if (editState !== 'applied') return;
         editState = 'undoing';
 
@@ -788,7 +979,19 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
           return;
         }
         try {
-            await this.databaseOperations.undoModification(undoneEntry);
+            try {
+              await this.databaseOperations.undoModification(undoneEntry);
+            } catch (stopped) {
+              // Stopped at the limit of an edit statement: the user may run it
+              // again without the limit, inside this callback, so VS Code's
+              // history follows what the database did.
+              const again = await this.#runAgainWithoutEditLimit(
+                vsc.l10n.t('Undo of {0}', modification.label),
+                stopped,
+                () => this.databaseOperations.undoModification(undoneEntry)
+              );
+              if (!again) throw stopped;
+            }
             editState = 'undone';
             this.#contentChangeEmitter.fire({
               modification: undoneEntry,
@@ -805,13 +1008,22 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
             editState = 'applied';
             const errorMessage = e instanceof Error ? e.message : String(e);
             GlobalOutputChannel?.appendLine(`[Undo] Failed: ${errorMessage}`);
-            vsc.window.showErrorMessage(plainNotificationText(vsc.l10n.t('Undo failed: {0}', errorMessage)));
-            // A fulfilled callback tells VS Code that its edit was undone and
-            // can clear the dirty marker, even though SQLite rolled it back.
-            throw e;
+            if (!(e instanceof vsc.CancellationError)) {
+              vsc.window.showErrorMessage(plainNotificationText(vsc.l10n.t('Undo failed: {0}', errorMessage)));
+            }
+            if (restoredEntry !== undoneEntry) throw e;
+            // A rejected callback makes VS Code drop the document's whole undo
+            // history and show its tab clean, over unsaved edits too. A
+            // fulfilled one makes it take the edit as undone, so it is given
+            // the edit again as a new one: its next Undo is this edit, and
+            // the Redo it kept for it is discarded.
+            editState = 'retired';
+            this.#publishAgain(historyGeneration, modification);
+            return;
         }
       })),
       redo: plainErrors(() => this.#runHistoryCallback(historyGeneration, async () => {
+        historyCallbacksCalled.redoCalls++;
         if (editState !== 'undone') return;
         editState = 'redoing';
 
@@ -835,7 +1047,16 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
             return;
         }
         try {
-            await this.databaseOperations.redoModification(redoneEntry);
+            try {
+              await this.databaseOperations.redoModification(redoneEntry);
+            } catch (stopped) {
+              const again = await this.#runAgainWithoutEditLimit(
+                vsc.l10n.t('Redo of {0}', modification.label),
+                stopped,
+                () => this.databaseOperations.redoModification(redoneEntry)
+              );
+              if (!again) throw stopped;
+            }
             editState = 'applied';
             this.#contentChangeEmitter.fire({
               modification: redoneEntry,
@@ -852,11 +1073,112 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
              editState = 'undone';
              const errorMessage = e instanceof Error ? e.message : String(e);
              GlobalOutputChannel?.appendLine(`[Redo] Failed: ${errorMessage}`);
-             vsc.window.showErrorMessage(plainNotificationText(vsc.l10n.t('Redo failed: {0}', errorMessage)));
-             throw e;
+             if (!(e instanceof vsc.CancellationError)) {
+               vsc.window.showErrorMessage(plainNotificationText(vsc.l10n.t('Redo failed: {0}', errorMessage)));
+             }
+             if (restoredEntry !== redoneEntry) throw e;
+             // A rejected callback makes VS Code drop the document's whole
+             // undo history and show its tab clean. Fulfilled, VS Code takes
+             // the edit as redone while it is not: its next Undo finds it
+             // undone and does nothing, and a Redo after that runs it again.
+             // VS Code cannot be given a Redo, so this is the closest route;
+             // the tab is kept dirty while there are unsaved edits.
+             if (tracker.hasUncommittedChanges()) this.#unsavedChangesKeptEmitter.fire();
+             return;
         }
       }))
     };
+  }
+
+  /**
+   * Offers to run again an edit an engine stopped at the limit of an edit
+   * statement and rolled back (editLimitReached), without that limit: a modal
+   * dialog asks, and the edit then runs under a notification whose Cancel
+   * stops it. Resolves `{ value }` once it ran, and undefined when the user
+   * declines or where it cannot be offered (VS Code for the Web); rejects with
+   * the edit's error, or a cancellation, when the run again fails.
+   *
+   * The native engine cannot stop a statement it is stepping, so a Cancel
+   * there ends its process, which leaves the transaction to SQLite's own
+   * recovery, and opens the file again.
+   */
+  async runAgainWithoutEditLimit<T>(what: string, stopped: unknown, operation: () => Promise<T>): Promise<{ value: T } | undefined> {
+    return this.#runAgainWithoutEditLimit(what, stopped, operation);
+  }
+
+  async #runAgainWithoutEditLimit<T>(what: string, stopped: unknown, operation: () => Promise<T>): Promise<{ value: T } | undefined> {
+    const limitMs = editLimitReached(stopped);
+    const scope = editLimitScope;
+    if (limitMs === undefined || !scope || this.#workerDisposeRequested) return undefined;
+    const runAgain = vsc.l10n.t('Run Without a Time Limit');
+    const question = vsc.l10n.t('{0} stopped after {1} seconds, the time limit for an edit, and changed nothing.', what, Math.round(limitMs / 1000));
+    const answers = runAgainForTests.answers;
+    if (answers) runAgainForTests.asked.push(question);
+    const answer = answers ? answers.shift() : await vsc.window.showWarningMessage(
+      plainNotificationText(question),
+      { modal: true, detail: vsc.l10n.t('Run it again without a time limit? It can be cancelled while it runs.') },
+      runAgain
+    );
+    if (answer !== runAgain) return undefined;
+    const native = (await this.databaseOperations.engineKind) === 'native';
+    const stoppedWorker = native ? this.workerMethods : undefined;
+    let ended = false;
+    let gone: Promise<void> | undefined;
+    const controller = new AbortController();
+    const outcome = await vsc.window.withProgress(
+      { location: vsc.ProgressLocation.Notification, title: plainNotificationText(vsc.l10n.t('{0}, without a time limit', what)), cancellable: true },
+      async (_progress, token) => {
+        const cancel = () => {
+          controller.abort();
+          if (stoppedWorker && !ended) {
+            ended = true;
+            GlobalOutputChannel?.appendLine(`[Edit] ${what} was cancelled; ending the native engine's process and opening the file again.`);
+            // Ending it first disposes the connection's invalidation event, so
+            // the transaction it loses does not retire the document's history.
+            // Its process is stopped by a signal, and the file is opened again
+            // once that process has ended (Symbol.asyncDispose).
+            gone = stoppedWorker[Symbol.asyncDispose]?.();
+            if (!gone) stoppedWorker[Symbol.dispose]();
+          }
+        };
+        const listener = token.onCancellationRequested(cancel);
+        const pressAfter = runAgainForTests.cancelAfterMs;
+        runAgainForTests.cancelAfterMs = undefined;
+        const pressed = pressAfter === undefined ? undefined : setTimeout(cancel, pressAfter);
+        try {
+          return { value: await scope.run({ timeoutMs: NO_EDIT_LIMIT_MS, signal: controller.signal }, operation) };
+        } catch (error) {
+          return { error };
+        } finally {
+          listener.dispose();
+          clearTimeout(pressed);
+        }
+      }
+    );
+    if (ended) {
+      // The process that held the transaction is gone: SQLite rolls it back
+      // when the file is opened again, unless it had committed already.
+      this.#connectionGeneration++;
+      await gone?.catch(error => {
+        GlobalOutputChannel?.appendLine(`[Edit] Ending the native engine's process failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+      await this.#reconnectFromDisk(false);
+      this.#contentChangeEmitter.fire({ invalidateAllViewDocuments: true });
+    }
+    if ('value' in outcome) return { value: outcome.value as T };
+    if (controller.signal.aborted) throw new vsc.CancellationError();
+    throw outcome.error;
+  }
+
+  /**
+   * Gives VS Code `modification` again as a new edit, once the callback that
+   * failed to undo it has settled: VS Code then holds it as the next Undo.
+   */
+  #publishAgain(generation: number, modification: DocumentModification): void {
+    setTimeout(() => {
+      if (generation !== this.#historyGeneration || this.#workerDisposeRequested) return;
+      this.#modificationEmitter.fire(this.#createEditEvent(modification));
+    }, 0);
   }
 
   #runHistoryCallback(generation: number, operation: () => Promise<void>): Promise<void> {
@@ -1027,16 +1349,21 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
             const fileCheckpoint = this.#modificationTracker.getCurrentPosition();
             const fileCheckpointInvalidationRevision =
               this.#modificationTracker.getCheckpointInvalidationRevision();
-            await this.databaseOperations.writeToFile(
-              this.uri.fsPath,
-              saveSignal
-            );
+            const target = await this.#saveTarget();
+            const written = await this.databaseOperations.writeToFile(target.path, saveSignal, target.expected).catch((error: unknown) => {
+              // Held to the folder it found as a Save As is held to its destination; said as a save.
+              throw target.moved && error instanceof Error && error.message.includes(SAVE_AS_CHANGED) ? new Error(TARGET_CHANGED, { cause: error }) : error;
+            });
             baseReplaced = true;
+            if (written?.installed) this.#fileNow = `${written.installed.dev}:${written.installed.ino}`;
             if (pagedSave) {
               // The old hostIo still owns a descriptor for the frozen pre-save
               // inode. Reopen before exposing writability so later overlay reads
               // are based on the atomically replaced merged image.
-              await this.#reconnectFromDisk();
+              await this.#reconnectFromDisk(true, written?.installed);
+            } else if (written?.installed && this.#openedFrom && !this.#openedFrom.folder) {
+              // Held to its file where no folder was recorded: the file this save left.
+              this.#openedFrom = { file: `${written.installed.dev}:${written.installed.ino}` };
             }
             if (
               this.#modificationTracker.getCheckpointInvalidationRevision() ===
@@ -1061,23 +1388,19 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
                 if (saveSignal?.aborted && e === saveSignal.reason) {
                   throw new vsc.CancellationError();
                 }
-                throw e;
+                throw this.#refusedSave(e) ?? e;
               }
               // Rename completed but the replacement connection failed. The
               // saved file is durable; fail closed because the old engine still
               // references the pre-rename inode (or was shut down while reopening).
               this.connectionState.isReadOnly = true;
               this.#pagedSaveRecoveryRequired = true;
-              throw new Error(
-                'Database was saved, but its page-on-demand session could not be reopened. '
-                + 'Reload the document before making more edits.',
-                { cause: e }
-              );
+              throw reopenFailed(e, PAGED_REOPEN_FAILED);
             }
             if (saveSignal?.aborted && e === saveSignal.reason) {
               throw new vsc.CancellationError();
             }
-            throw new Error(
+            throw this.#refusedSave(e) ?? new Error(
               `Failed to save database atomically: ${e instanceof Error ? e.message : String(e)}`,
               { cause: e }
             );
@@ -1087,7 +1410,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // Local writers must complete through their sibling-temp atomic path; a
     // failed direct snapshot is never retried by truncating the destination.
     // Whole-image transfer remains only for non-file workspace providers.
-    const destinationGeneration = await captureWorkspaceFileGeneration(this.uri);
+    const destinationGeneration = await captureWorkspaceFileGeneration(this.uri, this.#destinationReadLimit(), tellWorkspaceSave);
     saveSignal?.throwIfAborted();
     // Pair history with snapshot admission; later edits must remain dirty.
     await this.#historyMutationTail;
@@ -1102,14 +1425,16 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
         binaryContent,
         destinationGeneration,
         saveSignal,
-        logWorkspaceSaveWarning
+        logWorkspaceSaveWarning,
+        this.viewerProvider.context.globalStorageUri
       );
     } catch (err) {
       if (saveSignal?.aborted && err === saveSignal.reason) {
         throw new vsc.CancellationError();
       }
+      logWorkspaceSaveFailure(err);
       const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`Failed to save database: ${message}`);
+      throw new Error(`Failed to save database: ${message}`, { cause: err });
     }
     // Only mark the tracker clean after bytes are persisted. If a web filesystem
     // rejects writeFile, the edit history remains uncommitted for backup/retry.
@@ -1132,17 +1457,272 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
   /**
    * Save document to new location.
    */
-  async saveAs(targetUri: vsc.Uri, cancellation: vsc.CancellationToken): Promise<void> {
+  /** Returns the file the Save As left at the destination, where a writer reports it. */
+  async saveAs(targetUri: vsc.Uri, cancellation: vsc.CancellationToken, expected?: SaveDestination): Promise<Installed | undefined> {
     this.#beginPersistenceOperation();
     try {
-      await this.#saveAs(targetUri, cancellation);
+      return await this.#saveAs(targetUri, cancellation, expected);
     } finally {
       this.#endPersistenceOperation();
     }
   }
 
   /** Keep an already-open destination authoritative across another document's Save As. */
-  async replaceFromSaveAs(write: () => Promise<void>, cancellation: vsc.CancellationToken): Promise<void> {
+  /**
+   * A save, a reopen or a native request refused for the folder of its file
+   * (`isFolderRefusal`). Said while no notification for the folder is open:
+   * - a native request or an instant-commit save (`request`): once until the
+   *   folder is recorded again;
+   * - a save VS Code asks for (`save`), which may be its own automatic save:
+   *   not again for the same folder in the same state within
+   *   `folderNoticeQuiet`, when the status bar and the output channel say so;
+   * - Reload and File Revert (`command`): each time.
+   * It offers Save As where one can be made, and no Reload. Returns a
+   * cancellation, so that the editor shows nothing more for a save.
+   */
+  #refusedFolder(error: unknown, kind: 'request' | 'save' | 'command'): vsc.CancellationError | undefined {
+    if (!isFolderRefusal(error)) return undefined;
+    const folder = this.uri.toString().replace(/\/[^/]*$/, '');
+    const shown = folderNotices.get(folder);
+    if (shown) {
+      shown.add(this);
+      return new vsc.CancellationError();
+    }
+    if (this.#folderNoticed && kind === 'request') return new vsc.CancellationError();
+    const offered = this.#saveAsRuns();
+    const state = `${folder}\n${offered} ${lookUp(this.uri.fsPath.replace(/[\\/][^\\/]*$/, ''))}`;
+    const now = folderNoticeQuiet.now();
+    for (const [key, at] of folderNoticesShown) if (now - at >= folderNoticeQuiet.ms) folderNoticesShown.delete(key);
+    if (kind === 'save' && folderNoticesShown.has(state)) {
+      GlobalOutputChannel?.appendLine(`[Save refused: folder] ${this.fileParts.filename}`);
+      // Not silent: the status bar says it in place of the notification.
+      vsc.window.setStatusBarMessage(vsc.l10n.t("Not saved: the database's folder was replaced. Use Save As."), 8000);
+      return new vsc.CancellationError();
+    }
+    folderNoticesShown.set(state, now);
+    const documents = new Set<DatabaseDocument>([this]);
+    folderNotices.set(folder, documents);
+    const saveAs = vsc.l10n.t('Save As...');
+    const message = offered
+      // Without what a writer put before it.
+      ? error.message.slice(error.message.indexOf("The folder of '"))
+      : vsc.l10n.t(
+        "The folder of '{0}' was replaced since it was opened, by one other accounts can change, and the database's file is no longer in it. Nothing is opened from that folder again: open the file from where it is now.",
+        this.fileParts.filename
+      );
+    const closed = () => {
+      if (folderNotices.get(folder) === documents) folderNotices.delete(folder);
+      // The quiet time runs from when it closes.
+      folderNoticesShown.set(state, folderNoticeQuiet.now());
+      for (const document of documents) document.#folderNoticed = true;
+    };
+    void Promise.resolve(offered
+      ? vsc.window.showErrorMessage(plainNotificationText(message), vsc.l10n.t('Save As...'))
+      : vsc.window.showErrorMessage(plainNotificationText(message))).then(async answer => {
+      closed();
+      if (answer !== saveAs) return;
+      // A document still open, whose Save As can be made: not one opened again by its name.
+      let target: DatabaseDocument | undefined;
+      for (const document of documents) {
+        if (!document.#workerDisposeRequested && DocumentRegistry.get(await document.documentKey) === document && document.#saveAsRuns()) {
+          target = document;
+          break;
+        }
+      }
+      if (!target) {
+        GlobalOutputChannel?.appendLine('[Folder] Save As was not started: no document of that folder is open.');
+        return;
+      }
+      await vsc.commands.executeCommand('vscode.openWith', target.uri, target.viewerProvider.viewType);
+      await vsc.commands.executeCommand('workbench.action.files.saveAs');
+    }).catch(failure => {
+      closed();
+      GlobalOutputChannel?.appendLine(`[Folder] ${failure instanceof Error ? failure.message : String(failure)}`);
+    });
+    return new vsc.CancellationError();
+  }
+
+  /**
+   * Whether a Save As of this document can be made as it is: from memory, or
+   * from its file while its name still leads to the file it was read from.
+   */
+  #saveAsRuns(): boolean {
+    if (!this.isConnected || this.#connectionInvalidatedError) return false;
+    if (this.#engineKind === 'wasm' && this.connectionState.storage !== 'paged') return true;
+    return this.#openedFrom !== undefined && lookUp(this.uri.fsPath) === this.#openedFrom.file;
+  }
+
+  /** `#refusedFolder` for a save: once for an automatic one, which then knows it was refused. */
+  #refusedSave(error: unknown): vsc.CancellationError | undefined {
+    const automatic = this.#automaticSave;
+    const refused = this.#refusedFolder(error, automatic === undefined ? 'save' : 'request');
+    if (refused && automatic) automatic.refused = true;
+    return refused;
+  }
+
+  /**
+   * Refuses a reopen while the folder at this document's path is not the one
+   * it was opened from and other accounts can change it (`assertFolderKept`).
+   * Nothing at the path is left to the open to report. `followed`: not where
+   * the folder it was opened from still has the file's name, so that the
+   * reopen finds the file there (`#whereFileIs`).
+   */
+  #assertFolderForReopen(followed = true): void {
+    if (this.#openedFolder === undefined || this.uri.scheme !== 'file' || import.meta.env?.VSCODE_BROWSER_EXT) return;
+    const path = require('node:path') as typeof import('node:path');
+    if (followed && this.#heldFolder?.entry(path.basename(this.uri.fsPath))) return;
+    try {
+      assertFolderKept(require('node:fs'), path.dirname(this.uri.fsPath), this.#openedFolder, path.basename(this.uri.fsPath), line => GlobalOutputChannel?.appendLine(line));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  /** Whether the folder at this document's path is not the one it was opened from. */
+  #folderAtPathIsAnother(): boolean {
+    if (this.#openedFolder === undefined || this.uri.scheme !== 'file' || import.meta.env?.VSCODE_BROWSER_EXT) return false;
+    const path = require('node:path') as typeof import('node:path');
+    return lookUp(path.dirname(this.uri.fsPath)) !== this.#openedFolder;
+  }
+
+  /**
+   * Holds the folder `#openedFolder` names: `given`, the hold the open took
+   * before its read, where that is the folder; otherwise as found where the
+   * connection was opened (`#openedAt`).
+   */
+  #holdOpenedFolder(given?: HeldFolder): void {
+    if (this.#heldFolder?.identity === this.#openedFolder) {
+      if (given !== this.#heldFolder) given?.close();
+      return;
+    }
+    this.#heldFolder?.close();
+    this.#heldFolder = undefined;
+    this.#openedLooks = undefined;
+    if (this.#openedFolder === undefined || this.#openedAt === undefined || this.uri.scheme !== 'file' || import.meta.env?.VSCODE_BROWSER_EXT) {
+      given?.close();
+      return;
+    }
+    const fs = require('node:fs') as typeof import('node:fs');
+    const path = require('node:path') as typeof import('node:path');
+    if (given?.identity === this.#openedFolder) this.#heldFolder = given;
+    else given?.close();
+    try {
+      this.#heldAt = fs.realpathSync.native(path.dirname(this.#openedAt));
+      this.#heldFolder ??= holdFolder(fs, this.#heldAt, this.#openedFolder);
+    } catch {
+      // Not held: its own path is judged as before (`assertFolderKept`).
+    }
+    try {
+      const looks = looksOf(this.#heldFolder?.inside('.') ?? this.#heldAt ?? '');
+      if (looks?.id === this.#openedFolder) this.#openedLooks = looks;
+    } catch {
+      // Not known: a folder in its place is judged as before (`takesItsPlace`).
+    }
+  }
+
+  /** `held` where it is the folder `openedFrom` records; otherwise it is let go. */
+  static #keptHold(held: HeldFolder | undefined, openedFrom: DatabaseReadLocation | undefined): HeldFolder | undefined {
+    if (held !== undefined && held.identity === openedFrom?.folder) return held;
+    held?.close();
+    return undefined;
+  }
+
+  /**
+   * Where this document's file is now: its own path while the folder there is
+   * the one it was opened from; while another folder is there, the path of the
+   * folder it was opened from (`#heldFolder`) where that still has this
+   * document's own file under its name (`#ownFileAt`); otherwise undefined,
+   * and its own path is judged as before (`assertFolderKept`).
+   * `showPath`, for a Reload, which shows what the path shows now: where that
+   * folder is still where it was held, a link on the document's path was
+   * changed, so the path is reopened as before (undefined).
+   */
+  async #whereFileIs(showPath = false): Promise<string | undefined> {
+    const own = this.uri.fsPath;
+    const held = this.#heldFolder;
+    if (this.#openedFolder === undefined || this.uri.scheme !== 'file' || import.meta.env?.VSCODE_BROWSER_EXT) return own;
+    const path = require('node:path') as typeof import('node:path');
+    if (lookUp(path.dirname(own)) === this.#openedFolder) return own;
+    const now = held === undefined ? undefined : await held.whereNow();
+    if (now === undefined || (showPath && now === this.#heldAt)) return undefined;
+    const located = path.join(now, path.basename(own));
+    return this.#ownFileAt(located) ? located : undefined;
+  }
+
+  /**
+   * How `located`, in the folder this document was opened from, is this
+   * document's file (`#fileNow`): 'file', a regular file that is it; 'link',
+   * a link that leads to it, in a folder other accounts cannot change, as for
+   * the name a document opened through a link has; otherwise undefined.
+   */
+  #ownFileAt(located: string): 'file' | 'link' | undefined {
+    if (this.#fileNow === undefined) return undefined;
+    const fs = require('node:fs') as typeof import('node:fs');
+    const path = require('node:path') as typeof import('node:path');
+    try {
+      const entry = fs.lstatSync(located, { bigint: true });
+      if (entry.isFile()) return `${entry.dev}:${entry.ino}` === this.#fileNow ? 'file' : undefined;
+      if (!entry.isSymbolicLink() || lookUp(located) !== this.#fileNow) return undefined;
+      return othersMayChange(fs, path.dirname(fs.realpathSync.native(located))) ? undefined : 'link';
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Where a save of this document writes and what it expects there: its own
+   * path and the folder it was opened from (`assertFolderKept` judges another
+   * folder there), or, while its file is in that folder elsewhere
+   * (`#whereFileIs`), the path there, held to that folder as a Save As is held
+   * to its destination: a save that finds another folder there fails as
+   * changed. A name that is a link is held to the folder it leads to.
+   */
+  async #saveTarget(): Promise<{ path: string; expected?: SaveDestination; moved: boolean }> {
+    const own = this.uri.fsPath;
+    const plain = { path: own, expected: this.#openedFolder ? { folder: this.#openedFolder } : undefined, moved: false };
+    const where = this.uri.scheme === 'file' ? await this.#whereFileIs() : own;
+    if (where === undefined || where === own) return plain;
+    const fs = require('node:fs') as typeof import('node:fs');
+    const path = require('node:path') as typeof import('node:path');
+    let expected: SaveDestination;
+    try {
+      // Again right before the writer: only this document's own file there.
+      const kind = this.#ownFileAt(where);
+      if (kind === undefined) throw new Error(TARGET_CHANGED);
+      const real = fs.realpathSync.native(where);
+      const folder = identityOf(path.dirname(real));
+      // A file of its own in another folder: not the folder it was opened from.
+      if (kind === 'file' && folder !== this.#openedFolder) throw new Error(TARGET_CHANGED);
+      expected = { folder, path: real, source: where };
+    } catch (error) {
+      throw new Error(TARGET_CHANGED, { cause: error });
+    }
+    this.#sayMoved(where);
+    return { path: where, expected, moved: true };
+  }
+
+  /**
+   * Says, once for each place, where this document's file is now when that is
+   * away from its own path, with an action that opens it there.
+   */
+  #sayMoved(located: string): void {
+    if (located === this.uri.fsPath || located === this.#saidMovedTo) return;
+    this.#saidMovedTo = located;
+    const folder = located.replace(/[\\/][^\\/]*$/, '');
+    GlobalOutputChannel?.appendLine(`[Folder moved] ${this.fileParts.filename}: ${folder}`);
+    void Promise.resolve(vsc.window.showInformationMessage(plainNotificationText(vsc.l10n.t(
+      "'{0}' is in {1}. The path this tab opened no longer leads there; edits and saves go to the file in {1}.",
+      this.fileParts.filename,
+      folder
+    )), vsc.l10n.t('Open There'))).then(async answer => {
+      if (answer === vsc.l10n.t('Open There')) await vsc.commands.executeCommand('vscode.openWith', vsc.Uri.file(located), this.viewerProvider.viewType);
+    }).catch(error => {
+      GlobalOutputChannel?.appendLine(`[Folder moved] ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
+
+  /** `write` returns the file it left at this document's path, where it knows it: the reopen is held to it. */
+  async replaceFromSaveAs(write: () => Promise<Installed | undefined>, cancellation: vsc.CancellationToken): Promise<void> {
     if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
     this.retainReference();
     let exclusiveOwned = false;
@@ -1172,15 +1752,15 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       // while the source owns the snapshot/rename, and its URI stays unchanged.
       workerRetired = true;
       this.workerMethods?.[Symbol.dispose]();
-      await write();
+      const installed = await write();
       written = true;
       this.#resetHistoryToClean();
       try {
-        await this.#reconnectFromDisk(false);
+        await this.#reconnectFromDisk(false, installed);
       } catch (error) {
-        throw new Error(vsc.l10n.t(
+        throw reopenFailed(error, vsc.l10n.t(
           'The database was saved, but the destination could not be reopened. Use Reload Database before editing it.'
-        ), { cause: error });
+        ));
       }
       workerRetired = false;
       await this.#acknowledgeReloadedHostCheckpoint();
@@ -1191,9 +1771,9 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
           await this.#reconnectFromDisk(false);
           this.#contentChangeEmitter.fire({ invalidateAllViewDocuments: true });
         } catch (recoveryError) {
-          throw new AggregateError([error, recoveryError], vsc.l10n.t(
-            'Save As failed and the destination could not be reopened. Use Reload Database before editing it.'
-          ));
+          throw new AggregateError([error, recoveryError], isFolderRefusal(recoveryError)
+            ? recoveryError.message
+            : vsc.l10n.t('Save As failed and the destination could not be reopened. Use Reload Database before editing it.'));
         }
       }
       throw error;
@@ -1203,17 +1783,39 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     }
   }
 
-  async #saveAs(targetUri: vsc.Uri, cancellation: vsc.CancellationToken): Promise<void> {
+  async #saveAs(targetUri: vsc.Uri, cancellation: vsc.CancellationToken, expected?: SaveDestination): Promise<Installed | undefined> {
     if (cancellation?.isCancellationRequested) {
       throw new vsc.CancellationError();
     }
     const saveSignal = cancelTokenToAbortSignal(cancellation);
-    await this.ensureWritable();
+    if (this.connectionState.recoveredView || this.connectionState.besideRefused || this.connectionState.throughLink) {
+      // A read-only view taken from a copy (recoveredView.ts) is written to
+      // another file: over its own, whose journal still holds the transaction,
+      // the save would finish that transaction there first. So is a database
+      // beside which a file is not used, which a save over it would meet, and
+      // one reached through a link its file system does not resolve, which a
+      // save does not write through.
+      if (this.#initialOpenError) throw this.#initialOpenError;
+      if (this.#connectionInvalidatedError) throw this.#connectionInvalidatedError;
+      if (targetUri.toString() === this.uri.toString()
+        || (targetUri.scheme === 'file' && this.#openedFrom !== undefined && lookUp(targetUri.fsPath) === this.#openedFrom.file)) {
+        throw new Error(this.connectionState.recoveredView
+          ? vsc.l10n.t("'{0}' is shown read-only from a copy, because its rollback journal holds a transaction. Save it with Save As to another file.", this.fileParts.filename)
+          : this.connectionState.throughLink
+            ? vsc.l10n.t("'{0}' is shown read-only, because it is reached through a link whose target this file system does not show. Save it with Save As to another file.", this.fileParts.filename)
+            : vsc.l10n.t("'{0}' is shown read-only, because SQLite Explorer does not use a file beside it that SQLite would take as part of the database. Save it with Save As to another file.", this.fileParts.filename));
+      }
+    } else {
+      await this.ensureWritable();
+    }
 
     const pagedSaveAs = this.connectionState.storage === 'paged';
     if (pagedSaveAs && targetUri.scheme !== 'file') {
       throw pagedNonFilePersistenceError();
     }
+    // A view without the changes its write-ahead log holds: the copy leaves
+    // them out, and is written only once the user agrees.
+    if (!(await this.confirmCopyWithoutLog()) || cancellation?.isCancellationRequested) throw new vsc.CancellationError();
 
     if (targetUri.scheme === 'file') {
         const priorReadOnlyState = this.connectionState.isReadOnly;
@@ -1228,14 +1830,19 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
               await drain;
               saveSignal?.throwIfAborted();
             }
+            // Where the file is now, when its folder moved: the engine reads it there.
+            const where = expected ? await this.#whereFileIs() : undefined;
+            const source = where !== undefined && where !== this.uri.fsPath ? where : undefined;
+            if (source !== undefined) this.#sayMoved(source);
             // Use optimized write/vacuum if available
             const result = await this.databaseOperations.writeToFile(
               targetUri.fsPath,
-              saveSignal
+              saveSignal,
+              source === undefined ? expected : { ...expected!, source }
             );
             baseReplaced = result?.requiresReopen === true;
             if (baseReplaced) {
-              await this.#reconnectFromDisk();
+              await this.#reconnectFromDisk(true, result!.installed);
             } else if (pagedSaveAs) {
               this.connectionState.isReadOnly = priorReadOnlyState;
             }
@@ -1243,7 +1850,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
               this.#endPagedSaveExclusive();
               pagedExclusiveOwned = false;
             }
-            return;
+            return result?.installed;
         } catch (e) {
              if (pagedSaveAs) {
                if (!baseReplaced) {
@@ -1260,14 +1867,16 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
                }
                this.connectionState.isReadOnly = true;
                this.#pagedSaveRecoveryRequired = true;
-               throw new Error(
-                 'Database was saved, but its page-on-demand session could not be reopened. '
-                 + 'Reload the document before making more edits.',
-                 { cause: e }
-               );
+               throw reopenFailed(e, PAGED_REOPEN_FAILED);
              }
              if (saveSignal?.aborted && e === saveSignal.reason) {
                throw new vsc.CancellationError();
+             }
+             // The file was saved and only its reopen failed.
+             if (baseReplaced) {
+               throw reopenFailed(e, vsc.l10n.t(
+                 'The database was saved, but the destination could not be reopened. Use Reload Database before editing it.'
+               ));
              }
              throw new Error(
                `Failed to save database atomically: ${e instanceof Error ? e.message : String(e)}`,
@@ -1278,7 +1887,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
 
     // The paged and local-file cases cannot reach this whole-image path. It is
     // reserved for non-file workspace providers.
-    const destinationGeneration = await captureWorkspaceFileGeneration(targetUri);
+    const destinationGeneration = await captureWorkspaceFileGeneration(targetUri, this.#destinationReadLimit(), tellWorkspaceSave);
     saveSignal?.throwIfAborted();
     const binaryContent = await this.databaseOperations.serializeDatabase(saveSignal);
     saveSignal?.throwIfAborted();
@@ -1293,12 +1902,14 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
         binaryContent,
         destinationGeneration,
         saveSignal,
-        logWorkspaceSaveWarning
+        logWorkspaceSaveWarning,
+        this.viewerProvider.context.globalStorageUri
       );
     } catch (error) {
       if (saveSignal?.aborted && error === saveSignal.reason) {
         throw new vsc.CancellationError();
       }
+      logWorkspaceSaveFailure(error);
       throw error;
     }
   }
@@ -1311,6 +1922,9 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     try {
       if (mutationDrain) await mutationDrain;
       await this.#revert(cancellation);
+    } catch (error) {
+      // VS Code shows nothing of a failed revert.
+      throw this.#refusedFolder(error, 'command') ?? error;
     } finally {
       this.#endReloadExclusive();
     }
@@ -1356,14 +1970,19 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
         );
       }
     } catch (error) {
-      if (!isInvocationTimeoutError(error)) throw error;
+      // A WebAssembly revert the worker stopped when the host would have
+      // stopped waiting for it (withinHostWait) rolled back its last step;
+      // opening the saved file again is the revert it was making.
+      const stoppedByWorker = editLimitReached(error) !== undefined
+        && (await this.databaseOperations.engineKind) !== 'native';
+      if (!isInvocationTimeoutError(error) && !stoppedByWorker) throw error;
 
       // The worker may still be mutating after a host-side timeout. Queue a
       // fresh connection behind it and only reconcile history after the active
       // database has been reopened, preventing the tracker from describing an
       // unknown intermediate database state.
       GlobalOutputChannel?.appendLine(
-        `[Revert recovery] ${error.message}; the document state may be inconsistent. Reloading from disk.`
+        `[Revert recovery] ${(error as Error).message}; the document state may be inconsistent. Reloading from disk.`
       );
       try {
         const engineKind = await this.databaseOperations.engineKind;
@@ -1373,6 +1992,11 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
           // and gives this document a fresh handle to its post-mortem disk state.
           // Do not clean the tracker until that reconnect barrier has completed.
           this.#connectionGeneration++;
+          // The file is opened again once the process the host stopped
+          // waiting for has ended (Symbol.asyncDispose).
+          await this.workerMethods?.[Symbol.asyncDispose]?.().catch(cleanupError => {
+            GlobalOutputChannel?.appendLine(`[Revert recovery] Ending the native engine's process failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+          });
           await this.#reconnectFromDisk();
           this.#contentChangeEmitter.fire({ invalidateAllViewDocuments: true });
         } else {
@@ -1404,11 +2028,18 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
   #autoSaveFailureNotified = false;
 
   async #autoSaveIfNeeded(): Promise<void> {
+    const automatic = { refused: false };
     try {
       if (this.autoCommitEnabled) {
+        this.#automaticSave = automatic;
         await this.triggerSave();
       }
     } catch (err) {
+      if (automatic.refused) {
+        // Said by #refusedFolder once; the save is held until the user acts.
+        GlobalOutputChannel?.appendLine('[Auto-save refused: folder]');
+        return;
+      }
       if (isSaveCancellation(err)) {
         // Starting another custom-editor Save cancels the previous host request.
         // Keep unsaved edits retryable; cancellation is not a failed write.
@@ -1433,6 +2064,8 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
           GlobalOutputChannel?.appendLine(`[Auto-save notification failed] ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+    } finally {
+      if (this.#automaticSave === automatic) this.#automaticSave = undefined;
     }
   }
 
@@ -1454,6 +2087,8 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
 
   #savePending = false;
   #saveRequestGeneration = 0;
+  /** Set while an instant-commit save is under way, for the save VS Code makes of it. */
+  #automaticSave: { refused: boolean } | undefined;
   get hasPendingSave(): boolean {
     return this.#savePending;
   }
@@ -1502,6 +2137,28 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     return this.connectionState.isReadOnly ?? false;
   }
 
+  /** Read-only because its write-ahead log holds changes the engine did not read (`EstablishedDatabaseConnection.walFramesUnread`). */
+  get walFramesUnread(): boolean {
+    return this.connectionState.walFramesUnread === true;
+  }
+
+  /**
+   * Before Save As or a table export writes a copy of a document whose
+   * write-ahead log holds changes the engine did not read: asks, in one modal
+   * dialog, whether to write a copy without them. True to go on, and always
+   * for any other document.
+   */
+  async confirmCopyWithoutLog(): Promise<boolean> {
+    if (!this.walFramesUnread) return true;
+    const proceed = vsc.l10n.t('Continue');
+    const answer = await vsc.window.showWarningMessage(
+      plainNotificationText(vsc.l10n.t("The file written will leave out the changes still in the write-ahead log of '{0}', which this read-only view does not show.", this.fileParts.filename)),
+      { modal: true },
+      proceed
+    );
+    return answer === proceed;
+  }
+
   /** True only while edits can persist through the page-on-demand overlay. */
   get isPagedWritableMode(): boolean {
     return this.connectionState.storage === 'paged' && !this.isReadOnlyMode;
@@ -1532,6 +2189,12 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
    * Reload database from disk.
    */
   async reloadFromDisk(): Promise<DatabaseOperations> {
+    try {
+      // Judged by its path only where its file is not in the folder it was opened from.
+      if (this.#folderAtPathIsAnother() && (await this.#whereFileIs(true)) === undefined) this.#assertFolderForReopen(false);
+    } catch (error) {
+      throw this.#refusedFolder(error, 'command') ?? error;
+    }
     if (this.#pagedSaveRecoveryRequired) {
       // The atomic rename already committed the saved image. The stale engine
       // cannot be mutated while #pagedSaveExclusive remains raised, so this one
@@ -1580,6 +2243,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
   }
 
   async #reloadFromDisk(): Promise<DatabaseOperations> {
+    this.#assertFolderForReopen();
     // Advance before the first await. Host mutations that already captured this
     // document must not finish a preliminary read and then dispatch their write
     // into the replacement worker endpoint.
@@ -1590,7 +2254,10 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // Native SQLite retains an open descriptor. An external atomic rename leaves
     // that handle attached to the old inode just as surely as a WASM database
     // retains its old in-memory image, so both engines must reopen here.
-    const reloadedOps = await this.#reconnectFromDisk();
+    const reloadedOps = await this.#reconnectFromDisk(true, undefined, true);
+    this.#openedFolder = this.#openedFrom?.folder;
+    this.#holdOpenedFolder();
+    this.#folderNoticed = false;
 
     // File Revert and sidebar Reload both replace the database's externally
     // observable contents. Invalidate every open virtual view definition so
@@ -1632,6 +2299,12 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       }
     }
     this.#pinUnsavedHistoryFor(opened.engineKind);
+    this.#foreignKeysOff = opened.foreignKeysOff;
+    this.#openedFrom = opened.openedFrom;
+    this.#fileNow = opened.openedFrom?.file;
+    this.#openedFolder ??= opened.openedFrom?.folder;
+    this.#openedAt = opened.openedAt;
+    this.#holdOpenedFolder();
     this.#initialConnectionFactory = undefined;
     this.#initialOpenError = undefined;
     this.#observeConnectionInvalidation(opened.connectionState);
@@ -1639,20 +2312,40 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     return opened.connectionState.databaseOps;
   }
 
-  /** Replace the active engine handle with a newly opened connection to this file. */
-  async #reconnectFromDisk(disposePrevious: boolean = true): Promise<DatabaseOperations> {
+  /**
+   * Replace the active engine handle with a newly opened connection to this
+   * file. `installed`: the file a save of this document left at its path,
+   * which the new connection must have read. `showPath`: a Reload
+   * (`#whereFileIs`).
+   */
+  async #reconnectFromDisk(disposePrevious: boolean = true, installed?: { dev: bigint; ino: bigint }, showPath = false): Promise<DatabaseOperations> {
+    // Opened where the file is now: in the folder it was opened from, wherever
+    // that is, and only in that folder; or by its own path, judged as before.
+    const where = await this.#whereFileIs(showPath);
+    if (where === undefined) this.#assertFolderForReopen(false);
+    const openUri = where === undefined || where === this.uri.fsPath ? this.uri : vsc.Uri.file(where);
+    const followed = openUri === this.uri ? undefined : this.#openedFolder;
     const filename = this.fileParts.filename;
     const replacementBundle = await this.connectionFactory();
     let result: EstablishedDatabaseConnection;
     let databaseOps: DatabaseOperations;
     let engineKind: 'native' | 'wasm';
+    let foreignKeysOff: boolean;
+    let openedFrom: DatabaseReadLocation | undefined;
+    let held = folderBeforeRead(openUri);
     try {
       result = await replacementBundle.establishConnection(
-        this.uri,
+        openUri,
         filename,
         this.#forceReadOnlyOnReconnect,
-        this.autoCommitEnabled
+        this.autoCommitEnabled,
+        undefined,
+        followed
       );
+      if (installed && result.file !== `${installed.dev}:${installed.ino}`) throw new Error(PAGED_FILE_CHANGED_MESSAGE);
+      openedFrom = databaseReadLocation(openUri, result.file, held, result.folder);
+      held = DatabaseDocument.#keptHold(held, openedFrom);
+      if (followed !== undefined && openedFrom?.folder !== followed) throw new Error(FOLDER_MOVED_AGAIN);
       databaseOps = withSqlLogging(
         result.databaseOps,
         filename,
@@ -1660,7 +2353,9 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       );
       // A reconnect can land on the other engine, when native stops opening the file.
       engineKind = await databaseOps.engineKind;
+      foreignKeysOff = engineKind === 'wasm' && !await readForeignKeysEnforced(databaseOps);
     } catch (error) {
+      held?.close();
       try {
         replacementBundle.workerMethods[Symbol.dispose]();
       } catch (cleanupError) {
@@ -1673,6 +2368,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     }
 
     if (this.#workerDisposeRequested) {
+      held?.close();
       const disposedError = new Error('Database document was disposed while reopening its connection');
       try {
         replacementBundle.workerMethods[Symbol.dispose]();
@@ -1689,13 +2385,26 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       databaseOps,
       isReadOnly: this.#forceReadOnlyOnReconnect || !!result.isReadOnly,
       storage: result.storage,
-      onDidInvalidate: result.onDidInvalidate
+      recoveredView: result.recoveredView,
+      besideRefused: result.besideRefused,
+      throughLink: result.throughLink,
+      walFramesUnread: result.walFramesUnread,
+      onDidInvalidate: result.onDidInvalidate,
+      onFolderReplaced: result.onFolderReplaced,
+      onFolderMoved: result.onFolderMoved
     };
 
     const previousWorkerMethods = this.workerMethods;
     this.workerMethods = replacementBundle.workerMethods;
     this.connectionState = nextConnectionState;
+    this.#openedFrom = openedFrom;
+    this.#fileNow = openedFrom?.file;
+    this.#openedAt = openUri.fsPath;
+    this.#openedFolder ??= this.#openedFrom?.folder;
+    this.#holdOpenedFolder(held);
+    if (followed !== undefined) this.#sayMoved(openUri.fsPath);
     this.#pinUnsavedHistoryFor(engineKind);
+    this.#foreignKeysOff = foreignKeysOff;
     this.#observeConnectionInvalidation(nextConnectionState);
     try {
       if (disposePrevious) previousWorkerMethods?.[Symbol.dispose]();
@@ -1741,7 +2450,14 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // Hot-exit persists only ModificationTracker history. It never copies the
     // database image, so a multi-gigabyte paged base is not materialized here.
     // The engine goes with it: the restore must reopen the same one.
-    const serializedState = this.#modificationTracker.serialize(engineKind);
+    // Where the file is, when its folder moved away from the document's path:
+    // the restore opens it there while that folder is still there.
+    const where = this.#openedFolder === undefined ? undefined : await this.#whereFileIs().catch(() => undefined);
+    const serializedState = this.#modificationTracker.serialize(
+      engineKind,
+      where === undefined || where === this.uri.fsPath ? undefined : { path: where, folder: this.#openedFolder! },
+      engineKind === 'wasm' ? (this.#foreignKeysOff ? 0 : 1) : undefined
+    );
     if (cancellation?.isCancellationRequested) {
       throw new vsc.CancellationError();
     }

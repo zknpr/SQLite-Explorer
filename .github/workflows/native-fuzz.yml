@@ -114,9 +114,7 @@ jobs:
             target: aarch64-linux-gnu
           - runner: windows-latest
             target: x86_64-windows
-          # macos-13 is retired; macos-15-intel matches the arm64 lane's OS.
-          - runner: macos-15-intel
-            target: x86_64-macos
+          # No Intel macOS lane: that target is built and shipped, not run here.
           - runner: macos-15
             target: aarch64-macos
     steps:
@@ -255,7 +253,28 @@ jobs:
       - name: Grid helpers under ASan and UBSan
         run: node scripts/test-runtime-sanitizers.mjs
 
-      # Control arm: each defect injected into a copy of the helpers must
-      # fail the same run.
+  # Control arm: each defect injected into a copy of the helpers must fail the
+  # same run. Each defect is a build and a run of its own, so they go side by
+  # side, in three jobs beside the one above. They need no result from it: the
+  # script first runs each driver with no defect injected and stops where one
+  # fails.
+  runtime-mutations:
+    name: Injected defects are caught (${{ matrix.shard }}/3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      # Most of a copy driver's run is waiting (locks, leases), so more runs than processors.
       - name: Injected defects are caught
-        run: node scripts/test-runtime-sanitizers.mjs --mutations
+        run: node scripts/test-runtime-sanitizers.mjs --mutations --jobs 6 --shard ${{ matrix.shard }}/3

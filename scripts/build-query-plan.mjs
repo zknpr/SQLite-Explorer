@@ -102,9 +102,9 @@ export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
     run('tar', ['-xf', '-', '-C', source], { input: archive, stdio: ['pipe', 'inherit', 'inherit'] });
     const sqliteSource = path.join(source, 'sqlite-src'); mkdirSync(sqliteSource, { recursive: true });
     const zip = path.join(build, 'sqlite.zip');
-    await download('https://sqlite.org/2026/sqlite-amalgamation-3540100.zip', zip, 'sha3-256', '92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30');
+    await download('https://sqlite.org/2026/sqlite-amalgamation-3550000.zip', zip, 'sha3-256', 'd1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214');
     run('unzip', ['-q', zip, '-d', sqliteSource]);
-    const headers = path.join(sqliteSource, 'sqlite-amalgamation-3540100');
+    const headers = path.join(sqliteSource, 'sqlite-amalgamation-3550000');
     await download('https://www.sqlite.org/contrib/download/extension-functions.c?get=25', path.join(headers, 'extension-functions.c'), 'sha1', 'c68fa706d6d9ff98608044c00212473f9c14892f');
     const helper = path.join(root, sourceFiles[0]);
     const outputs = new Map();
@@ -124,10 +124,11 @@ export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
     const prefixMaps = [`-ffile-prefix-map=${build}=/query-plan-build`, `-ffile-prefix-map=${root}=/sqlite-explorer`];
     // R*Tree opens GeoPackage files. The math functions give SQLite's results:
     // the fork's legacy-functions.c leaves every name and argument count that
-    // SQLite defines to SQLite.
+    // SQLite defines to SQLite. Every connection enforces foreign keys from its
+    // open, as the native build's do (DEFAULT_FOREIGN_KEYS).
     const compileFlags = ['-Oz', ...prefixMaps, '-DSQLITE_OMIT_LOAD_EXTENSION', '-DSQLITE_DISABLE_LFS', '-DSQLITE_ENABLE_FTS3', '-DSQLITE_ENABLE_FTS3_PARENTHESIS',
       '-DSQLITE_ENABLE_FTS5', '-DSQLITE_ENABLE_RTREE', '-DSQLITE_ENABLE_MATH_FUNCTIONS', '-DSQLITE_THREADSAFE=0', '-DSQLITE_ENABLE_NORMALIZE',
-      '-DSQLITE_LIKE_DOESNT_MATCH_BLOBS'];
+      '-DSQLITE_LIKE_DOESNT_MATCH_BLOBS', '-DSQLITE_DEFAULT_FOREIGN_KEYS=1'];
     // The WebAssembly libm can differ from a native one in the last digit, so
     // this SQLite neither stores a math function's result in an index or a
     // generated column nor reads an index that depends on one
@@ -166,8 +167,9 @@ export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
     // compiles it with SQLJS_SILENT_LEGACY_FUNCTIONS, so nothing warns.
     // out/constants.js (sql.js 1.17) is made by the Makefile's own rule from
     // the header of the amalgamation verified above; marking that directory
-    // old keeps make from downloading and checking it a second time.
-    run('make', ['dist/sql-wasm.js', `EMCC=${options.emcc}`, 'BITCODE_FILES=out/sqlite3.o out/extension-functions.o out/vfs.o out/query-plan.o',
+    // old keeps make from downloading and checking it a second time. The
+    // Makefile names the SQLite the fork last pinned; this build names its own.
+    run('make', ['dist/sql-wasm.js', `EMCC=${options.emcc}`, `SQLITE_AMALGAMATION=${path.basename(headers)}`, 'BITCODE_FILES=out/sqlite3.o out/extension-functions.o out/vfs.o out/query-plan.o',
       '-o', 'out/sqlite3.o', '-o', 'out/extension-functions.o', '-o', 'out/vfs.o',
       '-o', path.relative(source, headers)], { cwd: source });
     for (const [file, copies] of Object.entries(wasmCopies)) {

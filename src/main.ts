@@ -13,6 +13,10 @@ import { createDesktopTestApi, type DesktopTestApi } from './desktopTestApi';
 import { DocumentRegistry } from './documentRegistry';
 import { generateDatabaseDocumentKey } from './helpers';
 import { plainErrors, withPlainErrors } from './notificationText';
+import { nativeBinaryPathFor } from './nativeRuntime';
+import { runtimeWriteLock, stopRuntimeInBackground } from './runtimeWriteLock';
+import { saveChild, stopSaveChildren } from './saveChildHost';
+import { stagingFolders } from './atomicDatabaseWrite';
 
 export let GlobalOutputChannel: vsc.OutputChannel|null = null;
 
@@ -115,6 +119,19 @@ export async function activateProviders(context: vsc.ExtensionContext, reporter?
   // remains visible without preventing the editor providers from activating.
   const channel = GlobalOutputChannel = vsc.window.createOutputChannel(Title, 'sql');
   subs.push(channel);
+
+  // Saves take SQLite's lock on an existing database through the bundled
+  // runtime (src/runtimeWriteLock.ts). The first WebAssembly document starts
+  // it in the background (workerFactory.ts); what that start finds is said
+  // once, and a start still running at deactivation is ended.
+  if (!import.meta.env?.VSCODE_BROWSER_EXT) {
+    runtimeWriteLock.binary = nativeBinaryPathFor(context.extensionUri.fsPath, 'save');
+    runtimeWriteLock.log = message => channel.appendLine(message);
+    saveChild.log = message => channel.appendLine(message);
+    subs.push({ dispose: stopRuntimeInBackground }, { dispose: stopSaveChildren });
+    // Where a save's snapshot may be staged when the temporary folder cannot take it.
+    if (context.globalStorageUri?.scheme === 'file') stagingFolders.storage = vsc.Uri.joinPath(context.globalStorageUri, 'save-copies').fsPath;
+  }
 
   const cellMaterializer = !import.meta.env?.VSCODE_BROWSER_EXT && context.globalStorageUri
     ? new CellMaterializationService(

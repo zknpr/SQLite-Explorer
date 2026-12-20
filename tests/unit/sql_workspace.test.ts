@@ -3,6 +3,7 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDatabaseEngine, WasmDatabaseEngine } from '../../src/core/sqlite-db';
 import { parseQueryParameters, prepareReadQuery, SQL_RESULT_ROWS } from '../../src/core/sql-workspace';
+import { normalizeViewSelectSql } from '../../src/core/view-utils';
 
 it('reads column labels for a parameter that touches a keyword', async () => {
   assert.match(prepareReadQuery('SELECT 7 AS n WHERE 1=?AND 1 LIMIT?').metadataSql, /1=NULL AND 1 LIMIT NULL/);
@@ -27,6 +28,30 @@ it('binds typed parameters without rounding integers', () => {
     assert.equal(prepareReadQuery('SELECT account$id FROM accounts').parameterCount, 0);
     for (const token of [':1', '@1', '$1', ':é']) {
         assert.throws(() => prepareReadQuery(`SELECT ${token}`), /Named parameters/);
+    }
+});
+
+it('reads a line comment up to its line feed, as SQLite does', async () => {
+    assert.equal(prepareReadQuery("SELECT ? --\r'?\n").parameterCount, 1);
+    assert.throws(() => prepareReadQuery('SELECT 1 --\r(\n)'), /Unbalanced query parentheses/);
+    assert.equal(normalizeViewSelectSql('SELECT 1 --\r;'), 'SELECT 1 -- ;');
+    const engine = (await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
+    try {
+        const result = await engine.executeReadQuery('SELECT 1 AS a --\r(');
+        assert.deepEqual(result.headers, ['a']);
+        assert.deepEqual(result.rows, [[1]]);
+    } finally {
+        engine.shutdown();
+    }
+});
+
+it('ends a line comment at LF and CRLF line endings', () => {
+    for (const lineEnd of ['\n', '\r\n']) {
+        const query = prepareReadQuery(`SELECT ? -- note${lineEnd}WHERE ? = 1`);
+        assert.equal(query.parameterCount, 2);
+        assert.equal(query.sourceSql, `SELECT ? -- note${lineEnd}WHERE ? = 1`);
+        assert.equal(normalizeViewSelectSql(`SELECT 1 -- note${lineEnd};`), 'SELECT 1 -- note');
+        assert.equal(normalizeViewSelectSql(`SELECT 1; -- note${lineEnd}`), 'SELECT 1 -- note');
     }
 });
 
@@ -301,4 +326,34 @@ for (const languageId of ['sql', 'sqlite']) it(`runs selected ${languageId} and 
         registration?.dispose(); DocumentRegistry.delete('selected'); DocumentRegistry.delete('unrelated');
         changes.reverse().forEach(restore => restore()); (operations as WasmDatabaseEngine).shutdown();
     }
+});
+
+it('runs no VACUUM INTO from the SQL workspace or a view definition on WebAssembly, a TEMP schema included', async () => {
+  // SQLite 3.55 copies the TEMP database for VACUUM temp INTO. The engine's
+  // own scratch file system would hold such a file, so the refusal is checked
+  // by the engine's answer: the statement never compiles as itself.
+  const engine = (await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
+  try {
+    await engine.executeQuery("CREATE TABLE m (x); CREATE TEMP TABLE tt (y); INSERT INTO tt VALUES ('temp row')");
+    for (const sql of [
+      "VACUUM temp INTO '/a.db'", 'VACUUM "temp" INTO \'/b.db\'', "vacuum /* c */ TEMP /* d */ into '/c.db'",
+      "VACUUM main INTO '/d.db'", "VACUUM INTO '/e.db'"
+    ]) {
+      await assert.rejects(engine.executeReadQuery(sql, []), /syntax error/, sql);
+      await assert.rejects(engine.executeReadQuery(sql, [], true), /syntax error/, `EXPLAIN ${sql}`);
+      const view = `SELECT 1; ${sql}`;
+      await assert.rejects(engine.previewViewDefinition('v', view, 10, 'create'), /Exactly one SQL statement/);
+      await assert.rejects(engine.validateViewDefinition('v', view, 'create'), /Exactly one SQL statement/);
+      await assert.rejects(engine.createView('v', view), /Exactly one SQL statement/);
+    }
+    // Control: run as a statement of its own, the same text copies the TEMP table.
+    await engine.executeQuery("VACUUM temp INTO '/control.db'");
+    await engine.executeQuery("ATTACH '/control.db' AS control");
+    assert.deepEqual((await engine.executeQuery('SELECT y FROM control.tt'))[0].rows, [['temp row']]);
+    for (const name of ['a', 'b', 'c', 'd', 'e']) {
+      await assert.rejects(engine.executeQuery(`ATTACH '/${name}.db' AS probe_${name}; SELECT * FROM probe_${name}.tt`), /no such table/);
+    }
+  } finally {
+    engine.shutdown();
+  }
 });

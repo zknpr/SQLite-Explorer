@@ -14,7 +14,14 @@ import {
     DEFAULT_MAX_CELL_EDIT_BYTES,
     fromCellEditRpcErrorData
 } from '../../src/core/cell-edit-policy';
-import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from '../../src/core/webview-transport';
+import {
+    MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+    MAX_WEBVIEW_BINARY_VALUE_BYTES,
+    WEBVIEW_TRANSPORT_SURFACES,
+    WebviewPayloadLimitError,
+    assertWebviewTransportPayload,
+    fromWebviewPayloadLimitErrorData
+} from '../../src/core/webview-transport';
 import { MAX_TABLE_PAGE_ROWS } from '../../src/core/query-builder';
 import { parseImport } from '../../src/core/bulk-import';
 import { createDatabaseEngine } from '../../src/core/sqlite-db';
@@ -38,10 +45,11 @@ const bundledWorkerPath = path.resolve(
     process.cwd(),
     'website/public/sqlite-viewer/worker.js'
 );
-const BUNDLED_SQLJS_SQLITE_VERSION = '3.54.1';
+const BUNDLED_SQLJS_SQLITE_VERSION = '3.55.0';
 const DIVERGENT_REAL_TEXT_BY_SQLJS_SQLITE_VERSION: Record<string, string> = {
     '3.49.1': '9.6529377952985e+282',
-    '3.54.1': '9.6529377952984946e+282'
+    '3.54.1': '9.6529377952984946e+282',
+    '3.55.0': '9.6529377952984946e+282'
 };
 
 let currentWorkerBundle: Promise<string> | undefined;
@@ -99,20 +107,25 @@ async function createWorkerHarness(options: {
     cellReadSessionIdleTimeoutMs?: number;
     cellReadSessionAbsoluteTimeoutMs?: number;
     useBundledWasm?: boolean;
-    initSqlJs?: (config: any) => Promise<any>;
+    /** Starts sql.js; `realm` is the worker's global scope. */
+    initSqlJs?: (config: any, realm: any) => Promise<any>;
     onImportScripts?: (url: string) => void;
     onSql?: (kind: 'exec' | 'prepare', sql: string) => void;
     onSqlResult?: (kind: 'exec' | 'prepare', sql: string, result: unknown) => void;
     onWarn?: (...args: unknown[]) => void;
     onError?: (...args: unknown[]) => void;
     coerceBigIntsToNumbers?: boolean;
+    /** The worker's own origin (self.location). */
+    origin?: string;
+    /** More globals of the worker's realm, such as XMLHttpRequest. */
+    globals?: Record<string, unknown>;
 } = {}): Promise<WorkerHarness> {
     const source = await readCurrentWorkerBundle();
     const responses: any[] = [];
     const initializeSqlJs = options.initSqlJs ?? initSqlJs;
     const workerGlobal: any = {
         initSqlJs: async (config: any) => {
-            const sqlJs = await initializeSqlJs(config);
+            const sqlJs = await initializeSqlJs(config, context);
             if (!options.onSql && !options.onSqlResult && !options.coerceBigIntsToNumbers) return sqlJs;
             const ObservedDatabase = new Proxy(sqlJs.Database, {
                 construct(Target: any, args: any[]): object {
@@ -141,9 +154,11 @@ async function createWorkerHarness(options: {
         },
         postMessage(message: unknown) {
             responses.push(message);
-        }
+        },
+        ...(options.origin === undefined ? {} : { location: { origin: options.origin } })
     };
     const context = vm.createContext({
+        ...options.globals,
         self: workerGlobal,
         importScripts(url: string) { options.onImportScripts?.(url); },
         console: {
@@ -186,6 +201,7 @@ async function createWorkerHarness(options: {
         const [response] = responses.splice(responseIndex, 1);
         if (!response.content.success) {
             throw fromCellEditRpcErrorData(response.content.error)
+                ?? fromWebviewPayloadLimitErrorData(response.content.error)
                 ?? new Error(response.content.errorMessage);
         }
         return response.content.data;
@@ -216,6 +232,33 @@ async function workerScalar(worker: WorkerHarness, sql: string): Promise<unknown
     const result = await worker.invoke('runQuery', sql);
     return result[0]?.rows?.[0]?.[0];
 }
+
+describe('web demo names and values that start with U+FEFF', () => {
+    it('reads them as SQLite holds them', async () => {
+        const gluePath = require.resolve('../../vendor/sql.js/sql-wasm.js');
+        const worker = await createWorkerHarness({
+            // A glue started in the worker's realm, as importScripts runs it,
+            // and not one this process started before.
+            initSqlJs: (config, realm) => {
+                delete require.cache[gluePath];
+                const glue = require(gluePath);
+                const own = globalThis.TextDecoder;
+                globalThis.TextDecoder = realm.TextDecoder;
+                try {
+                    return (glue.default ?? glue)(config);
+                } finally {
+                    globalThis.TextDecoder = own;
+                    delete require.cache[gluePath];
+                }
+            }
+        });
+        const [result] = await worker.invoke('runQuery', 'SELECT char(65279) || \'x\' AS "\uFEFFn", length(char(65279) || \'x\') AS n');
+        assert.deepStrictEqual(result.headers, ['\uFEFFn', 'n']);
+        assert.deepStrictEqual(result.rows, [['\uFEFFx', 2]]);
+        // Control: other text reads as before.
+        assert.deepStrictEqual((await worker.invoke('runQuery', "SELECT 'x' || char(65279) AS v"))[0].rows, [['x\uFEFF']]);
+    });
+});
 
 describe('web demo SQL editor queries', () => {
     it('runs parameterized reads with exact integers, NULL and BLOB values', async () => {
@@ -251,6 +294,34 @@ describe('web demo SQL editor queries', () => {
         await assert.rejects(worker.invoke('executeReadQuery', 'SELECT ?', '[9223372036854775808]'), /64-bit/);
         await assert.rejects(worker.invoke('executeReadQuery', 'SELECT ?', '{'), /JSON/);
         assert.strictEqual((await worker.invoke('executeReadQuery', 'SELECT label FROM items')).rows[0][0], 'original');
+    });
+
+    it('runs no VACUUM INTO from the SQL editor or a view definition, and its debug RPC writes only to the worker\'s memory', async () => {
+        // SQLite 3.55 copies the TEMP database for VACUUM temp INTO.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE m (x); CREATE TEMP TABLE tt (y); INSERT INTO tt VALUES ('temp row')");
+        const hostFile = path.join(process.cwd(), '.tmp', `demo-vacuum-${process.pid}.db`);
+        for (const sql of [`VACUUM temp INTO '${hostFile}'`, `VACUUM "temp" INTO '${hostFile}'`, `VACUUM INTO '${hostFile}'`]) {
+            await assert.rejects(worker.invoke('executeReadQuery', sql), /syntax error/, sql);
+            await assert.rejects(worker.invoke('previewViewDefinition', 'v', `SELECT 1; ${sql}`, 10, 'create'), /Exactly one SQL statement/);
+            await assert.rejects(worker.invoke('validateViewDefinition', 'v', `SELECT 1; ${sql}`, 'create'), /Exactly one SQL statement/);
+        }
+        // runQuery, the RPC that runs any SQL, reaches only sql.js's in-memory
+        // file system: the copy is made there, and no file on the host.
+        await worker.invoke('runQuery', "VACUUM temp INTO '/demo-copy.db'");
+        await worker.invoke('runQuery', "ATTACH '/demo-copy.db' AS copy");
+        assert.strictEqual(await workerScalar(worker, 'SELECT y FROM copy.tt'), 'temp row');
+        if (process.platform === 'win32') {
+            // A Windows path has no '/', so in sql.js's file system it is one
+            // name in its root folder: the copy is made there, under that name.
+            await worker.invoke('runQuery', `VACUUM temp INTO '${hostFile}'`);
+            await worker.invoke('runQuery', `ATTACH '${hostFile}' AS named`);
+            assert.strictEqual(await workerScalar(worker, 'SELECT y FROM named.tt'), 'temp row');
+        } else {
+            // Its folders are not in sql.js's file system.
+            await assert.rejects(worker.invoke('runQuery', `VACUUM temp INTO '${hostFile}'`), /unable to open/);
+        }
+        assert.strictEqual(existsSync(hostFile), false);
     });
 
     it('binds integer parameters exactly and keeps reals and text, as the extension console does', async () => {
@@ -481,7 +552,8 @@ describe('web demo view worker', () => {
         assert.strictEqual(Array.from(csv.contentChunks).join(''), 'id,note');
         assert.strictEqual(csv.mimeType, 'text/csv');
         assert.strictEqual(csv.filename, 'demo_empty_export.csv');
-        assert.strictEqual(Array.from(excel.contentChunks).join(''), 'id,note');
+        // The Excel format starts with a byte order mark.
+        assert.strictEqual(Array.from(excel.contentChunks).join(''), '\uFEFFid,note');
         assert.strictEqual(excel.mimeType, 'text/csv');
         assert.strictEqual(excel.filename, 'demo_empty_export.csv');
         assert.strictEqual(Array.from(json.contentChunks).join(''), '[]');
@@ -566,7 +638,10 @@ describe('web demo view worker', () => {
             '-9223372036854775808';
         for (const format of ['csv', 'excel']) {
             const exported = await invokeInt64Export(format);
-            assert.strictEqual(Array.from(exported.contentChunks).join(''), `value\n${decimalLines}`);
+            assert.strictEqual(
+                Array.from(exported.contentChunks).join(''),
+                `${format === 'excel' ? '\uFEFF' : ''}value\n${decimalLines}`
+            );
         }
         const int64Json = await invokeInt64Export('json');
         assert.strictEqual(
@@ -601,6 +676,45 @@ describe('web demo view worker', () => {
                 ['integer', '9223372036854775807'],
                 ['integer', '-9223372036854775808']
             ]
+        );
+    });
+
+    it('writes a REAL -0.0 in SQL exports so it loads back with its sign', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE z (n); INSERT INTO z VALUES (-0.0), (0.0), (-1.5)');
+        await worker.invoke('runQuery', 'CREATE VIEW zv AS SELECT n, -0.0 AS c FROM z');
+        const exportSql = async (table: string, columns: string[]) => Array.from(
+            (await worker.invoke('exportTable', { table }, columns, {}, {}, { format: 'sql' })).contentChunks
+        ).join('');
+        const rows = async (sql: string) => Array.from(
+            (await worker.invoke('runQuery', sql))[0].rows,
+            (row: unknown[]) => Array.from(row)
+        );
+        const tableSql = await exportSql('z', ['n']);
+        assert.strictEqual(
+            tableSql,
+            'INSERT INTO "z" ("n") VALUES (-0.0);\n' +
+            'INSERT INTO "z" ("n") VALUES (0.0);\n' +
+            'INSERT INTO "z" ("n") VALUES (-1.5);'
+        );
+        const viewSql = await exportSql('zv', ['n', 'c']);
+        assert.strictEqual(
+            viewSql,
+            'INSERT INTO "zv" ("n", "c") VALUES (-0.0, -0.0);\n' +
+            'INSERT INTO "zv" ("n", "c") VALUES (0.0, -0.0);\n' +
+            'INSERT INTO "zv" ("n", "c") VALUES (-1.5, -0.0);'
+        );
+        await worker.invoke('runQuery', 'CREATE TABLE z_copy (n); CREATE TABLE zv_copy (n, c)');
+        await worker.invoke('runQuery', tableSql.replaceAll('"z"', '"z_copy"'));
+        await worker.invoke('runQuery', viewSql.replaceAll('"zv"', '"zv_copy"'));
+        // deepStrictEqual compares numbers with Object.is, so 0 and -0 differ.
+        assert.deepStrictEqual(
+            await rows('SELECT typeof(n), n FROM z_copy ORDER BY rowid'),
+            await rows('SELECT typeof(n), n FROM z ORDER BY rowid')
+        );
+        assert.deepStrictEqual(
+            await rows('SELECT typeof(n), n, typeof(c), c FROM zv_copy ORDER BY rowid'),
+            [['real', -0, 'real', -0], ['real', 0, 'real', -0], ['real', -1.5, 'real', -0]]
         );
     });
 
@@ -655,8 +769,58 @@ describe('web demo view worker', () => {
         const csv = await exportCsv('single', ['a']);
         assert.deepStrictEqual(parseImport(csv, 'csv').rows, [{ a: '' }, { a: 'x' }, { a: '' }, { a: '' }]);
         assert.strictEqual(csv, 'a\n""\nx\n""\n""');
-        assert.strictEqual(await exportCsv('single', ['a'], 'excel'), csv);
+        assert.strictEqual(await exportCsv('single', ['a'], 'excel'), `\uFEFF${csv}`);
         assert.strictEqual(await exportCsv('unnamed', ['']), '""\nx');
+    });
+
+    const INNER_FIELD_ROWS: Array<[number, string, string]> = [
+        [1, '1;-2;3', '1;\u200C-2;3'],
+        [2, 'Notes:\n- one\n- two', '"Notes:\n\u200C- one\n\u200C- two"'],
+        [3, 'Total\t+4', 'Total\t\u200C+4'],
+        [4, 'x\r\n@y', '"x\r\n\u200C@y"'],
+        [5, 'p;"=q', '"p;""\u200C=q"'],
+        [6, 'a;b', 'a;b'],
+        [7, 'm; n-o', 'm; n-o'],
+        [-8, 'kg', '"kg"'],
+        [-9, 'x', '"x"']
+    ];
+    async function exportInnerFieldRows(format: string): Promise<string> {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE cells (n INTEGER, "a;-b" TEXT)');
+        for (const [n, value] of INNER_FIELD_ROWS) {
+            await worker.invoke('runQuery', 'INSERT INTO cells VALUES (?, ?)', [n, value]);
+        }
+        return Array.from(
+            (await worker.invoke('exportTable', { table: 'cells' }, ['n', 'a;-b'], {}, {}, { format })).contentChunks
+        ).join('');
+    }
+
+    it('writes some text cells differently in Excel-format exports', async () => {
+        assert.strictEqual(
+            await exportInnerFieldRows('excel'),
+            '\uFEFF' + ['n,a;\u200C-b', ...INNER_FIELD_ROWS.map(([n, , encoded]) => `${n},${encoded}`)].join('\n')
+        );
+    });
+
+    it('writes such values in CSV exports as before', async () => {
+        const quoted = (value: string) => /[,"\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+        assert.strictEqual(
+            await exportInnerFieldRows('csv'),
+            ['n,a;-b', ...INNER_FIELD_ROWS.map(([n, value]) => `${n},${quoted(value)}`)].join('\n')
+        );
+    });
+
+    it('writes every text field of some records quoted in Excel-format exports', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE cells (a, b, c)');
+        for (const row of [[-1, -5, 'kg'], [-2, 'x', 'y'], [1, -5, 'kg']]) {
+            await worker.invoke('runQuery', 'INSERT INTO cells VALUES (?, ?, ?)', row);
+        }
+        const exportAs = async (format: string) => Array.from(
+            (await worker.invoke('exportTable', { table: 'cells' }, ['a', 'b', 'c'], {}, {}, { format })).contentChunks
+        ).join('');
+        assert.strictEqual(await exportAs('excel'), '\uFEFFa,b,c\n-1,-5,"kg"\n-2,"x","y"\n1,-5,kg');
+        assert.strictEqual(await exportAs('csv'), 'a,b,c\n-1,-5,kg\n-2,x,y\n1,-5,kg');
     });
 
     it('exports prototype-spelled columns as own enumerable JSON properties', async () => {
@@ -764,7 +928,7 @@ describe('web demo view worker', () => {
         );
         const expected: Record<string, string> = {
             csv: 'value\n[SQLite TEXT bytes; encoding=utf-8; base64=gA==]',
-            excel: 'value\n[SQLite TEXT bytes; encoding=utf-8; base64=gA==]',
+            excel: '\uFEFFvalue\n[SQLite TEXT bytes; encoding=utf-8; base64=gA==]',
             json:
                 '[\n' +
                 '  {\n' +
@@ -970,7 +1134,7 @@ describe('web demo view worker', () => {
             );
             assert.strictEqual(
                 Array.from(exported.contentChunks).join(''),
-                'payload\n[BLOB]'
+                `${format === 'excel' ? '\uFEFF' : ''}payload\n[BLOB]`
             );
         }
         assert.strictEqual(projectionResults.length, 2);
@@ -2315,7 +2479,7 @@ describe('web demo view worker', () => {
             'CREATE TABLE demo_cascade_parent (id INTEGER PRIMARY KEY); ' +
             'CREATE TABLE demo_cascade_child (' +
             'parent_id INTEGER REFERENCES demo_cascade_parent(id) ON DELETE CASCADE); ' +
-            'INSERT INTO demo_cascade_parent VALUES (1); ' +
+            'INSERT INTO demo_cascade_parent VALUES (1), (2); ' +
             'INSERT INTO demo_cascade_child VALUES (1)'
         );
 
@@ -2329,7 +2493,30 @@ describe('web demo view worker', () => {
         );
         await assert.rejects(
             worker.invoke('deleteRows', 'demo_cascade_parent', [1]),
-            /foreign-key.*DELETE.*undo history/i
+            /has dependent rows that a foreign-key action would delete or change/
+        );
+        await assert.rejects(
+            worker.invoke('deleteRows', 'demo_cascade_parent', [2, 1]),
+            /has dependent rows that a foreign-key action would delete or change/
+        );
+        // A row nothing depends on is deleted.
+        assert.strictEqual((await worker.invoke('deleteRows', 'demo_cascade_parent', [2])).length, 1);
+        // A requested row that an action moves to another rowid refuses the delete.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_moved (id INTEGER PRIMARY KEY DEFAULT 50 REFERENCES demo_moved(k) ' +
+            'ON DELETE SET DEFAULT, k INTEGER UNIQUE); ' +
+            'INSERT INTO demo_moved VALUES (50, 60), (60, 50), (70, 70)'
+        );
+        await assert.rejects(
+            worker.invoke('deleteRows', 'demo_moved', [50, 60]),
+            /has dependent rows that a foreign-key action would delete or change/
+        );
+        assert.strictEqual((await worker.invoke('deleteRows', 'demo_moved', [70])).length, 1);
+        const moved = await worker.invoke('runQuery', 'SELECT id, k FROM demo_moved ORDER BY id');
+        assert.deepStrictEqual(
+            Array.from(moved[0].rows, (row: unknown[]) => Array.from(row)),
+            [[50, 60], [60, 50]]
         );
 
         const result = await worker.invoke(
@@ -2344,6 +2531,102 @@ describe('web demo view worker', () => {
         assert.deepStrictEqual(
             Array.from(result[0].rows, (row: unknown[]) => Array.from(row)),
             [[0, 0, 1, 1, 1]]
+        );
+    });
+
+    it('keeps a demo key edit that an ON UPDATE SET NULL action does not spread, and refuses one that it does', async () => {
+        const worker = await createWorkerHarness();
+        const refused = /has dependent rows that a foreign-key action would change\. Change those rows first/;
+        await worker.invoke(
+            'runQuery',
+            'PRAGMA foreign_keys = ON; ' +
+            'CREATE TABLE demo_key_parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE); ' +
+            'CREATE TABLE demo_key_child (id INTEGER PRIMARY KEY, ' +
+            'code TEXT REFERENCES demo_key_parent(code) ON UPDATE SET NULL); ' +
+            "INSERT INTO demo_key_parent VALUES (1, 'a'), (2, 'b'), (3, 'c'); " +
+            "INSERT INTO demo_key_child VALUES (10, 'a'); " +
+            'CREATE TABLE demo_mixed_parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE); ' +
+            'CREATE TABLE demo_mixed_nulled (code TEXT REFERENCES demo_mixed_parent(code) ON UPDATE SET NULL); ' +
+            'CREATE TABLE demo_mixed_moved (code TEXT REFERENCES demo_mixed_parent(code) ON UPDATE CASCADE); ' +
+            "INSERT INTO demo_mixed_parent VALUES (1, 'a')"
+        );
+        await assert.rejects(worker.invoke('updateCell', 'demo_key_parent', 1, 'code', 'a2'), refused);
+        await assert.rejects(worker.invoke('updateCellBatch', 'demo_key_parent', [
+            { rowId: 2, column: 'code', value: 'b2' },
+            { rowId: 1, column: 'code', value: 'a2' }
+        ]), refused);
+        // Rows nothing depends on are edited.
+        await worker.invoke('updateCell', 'demo_key_parent', 2, 'code', 'b2');
+        await worker.invoke('updateCellBatch', 'demo_key_parent', [{ rowId: 3, column: 'code', value: 'c2' }]);
+        // Beside an ON UPDATE CASCADE the edit is refused before it runs.
+        await assert.rejects(
+            worker.invoke('updateCell', 'demo_mixed_parent', 1, 'code', 'a2'),
+            /mutating foreign-key UPDATE action/
+        );
+        // A key edit that moves another row of its batch refuses the batch.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_moved_key (id INTEGER PRIMARY KEY DEFAULT 3 REFERENCES demo_moved_key(k) ' +
+            "ON UPDATE SET DEFAULT, k UNIQUE, note TEXT); INSERT INTO demo_moved_key VALUES (1, 2, 'a'), (2, 1, 'b')"
+        );
+        await assert.rejects(worker.invoke('updateCellBatch', 'demo_moved_key', [
+            { rowId: 1, column: 'k', value: 3 },
+            { rowId: 2, column: 'note', value: 'b2' }
+        ]), refused);
+        // A primary key of a WITHOUT ROWID parent, the rowid alias, an undo and an
+        // oversized key take the same rule.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_key_wr (id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID; ' +
+            'CREATE TABLE demo_key_wr_child (pid INTEGER REFERENCES demo_key_wr(id) ON UPDATE SET NULL); ' +
+            "INSERT INTO demo_key_wr VALUES (1, 'parent'), (2, 'childless'); INSERT INTO demo_key_wr_child VALUES (1); " +
+            'CREATE TABLE demo_key_alias (id INTEGER PRIMARY KEY, v TEXT); ' +
+            'CREATE TABLE demo_key_alias_child (pid INTEGER REFERENCES demo_key_alias(id) ON UPDATE SET NULL); ' +
+            "INSERT INTO demo_key_alias VALUES (1, 'parent'), (2, 'childless'); INSERT INTO demo_key_alias_child VALUES (1); " +
+            'CREATE TABLE demo_key_big (id INTEGER PRIMARY KEY, code TEXT UNIQUE); ' +
+            'CREATE TABLE demo_key_big_child (code TEXT REFERENCES demo_key_big(code) ON UPDATE SET NULL); ' +
+            "INSERT INTO demo_key_big VALUES (1, replace(hex(zeroblob(8)), '00', 'aa')), " +
+            "(2, replace(hex(zeroblob(8)), '00', 'bb')); " +
+            'INSERT INTO demo_key_big_child SELECT code FROM demo_key_big WHERE id = 1'
+        );
+        const wrKey = (id: number) => encodePrimaryKeyRecordId([{ identifier: 'id', declaredType: 'INTEGER', position: 1 }], [id]);
+        await assert.rejects(worker.invoke('updateCell', 'demo_key_wr', wrKey(1), 'id', 11), refused);
+        await worker.invoke('updateCell', 'demo_key_wr', wrKey(2), 'id', 20);
+        await assert.rejects(worker.invoke('updateCellBatch', 'demo_key_alias', [
+            { rowId: 2, column: 'id', value: 21 },
+            { rowId: 1, column: 'id', value: 11 }
+        ]), refused);
+        const aliasCells = await worker.invoke('updateCellBatch', 'demo_key_alias', [{ rowId: 2, column: 'id', value: 20 }]);
+        const aliasUndo = { modificationType: 'cell_update', targetTable: 'demo_key_alias', affectedCells: aliasCells };
+        await worker.invoke('runQuery', 'INSERT INTO demo_key_alias_child VALUES (20)');
+        await assert.rejects(worker.invoke('undoModification', aliasUndo), refused);
+        await worker.invoke('runQuery', 'DELETE FROM demo_key_alias_child WHERE pid = 20');
+        await worker.invoke('undoModification', aliasUndo);
+        const big = { storageClass: 'text', byteLength: 16 };
+        await assert.rejects(worker.invoke('replaceOversizedCell', 'demo_key_big', 1, 'code', 'a2', big, 8), refused);
+        await worker.invoke('replaceOversizedCell', 'demo_key_big', 2, 'code', 'b2', big, 8);
+        const keys = await worker.invoke(
+            'runQuery',
+            "SELECT (SELECT group_concat(id) FROM (SELECT id FROM demo_key_wr ORDER BY id)), " +
+            '(SELECT group_concat(pid) FROM demo_key_wr_child), ' +
+            '(SELECT group_concat(id) FROM (SELECT id FROM demo_key_alias ORDER BY id)), ' +
+            '(SELECT group_concat(pid) FROM demo_key_alias_child), ' +
+            '(SELECT group_concat(code) FROM (SELECT code FROM demo_key_big ORDER BY id)), ' +
+            '(SELECT group_concat(code) FROM demo_key_big_child)'
+        );
+        assert.deepStrictEqual(
+            Array.from(keys[0].rows, (row: unknown[]) => Array.from(row)),
+            [['1,20', '1', '1,2', '1', 'aaaaaaaaaaaaaaaa,b2', 'aaaaaaaaaaaaaaaa']]
+        );
+        const result = await worker.invoke(
+            'runQuery',
+            'SELECT (SELECT group_concat(code) FROM (SELECT code FROM demo_key_parent ORDER BY id)), ' +
+            '(SELECT group_concat(code) FROM demo_key_child), (SELECT code FROM demo_mixed_parent), ' +
+            "(SELECT group_concat(id || ':' || k || ':' || note) FROM (SELECT * FROM demo_moved_key ORDER BY id))"
+        );
+        assert.deepStrictEqual(
+            Array.from(result[0].rows, (row: unknown[]) => Array.from(row)),
+            [['a,b2,c2', 'a', 'a', '1:2:a,2:1:b']]
         );
     });
 
@@ -2852,6 +3135,32 @@ describe('web demo view worker', () => {
         );
         assert.match(String(storedSql), /\(a, a\)/);
         assert.doesNotMatch(String(storedSql), /a:1/);
+    });
+
+    it('shows stored view text with LF and CRLF line endings exactly as stored', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE ledger (amount INTEGER); INSERT INTO ledger VALUES (4), (9)');
+        await worker.invoke(
+            'runQuery',
+            'CREATE VIEW totals_crlf (amount -- note\r\n) AS SELECT amount FROM ledger -- note\r\nWHERE amount > 5'
+        );
+        await worker.invoke('runQuery', "CREATE VIEW shapes AS SELECT 'a\rb' AS \"c\rd\", amount /* e\rf */\rFROM ledger");
+        for (const [view, body] of [
+            ['cr_notes', 'SELECT amount FROM ledger -- first\r-- second\r  -- third'],
+            ['cr_blank', 'SELECT amount FROM ledger -- note\r\r\nWHERE amount > 5']
+        ]) {
+            await worker.invoke('runQuery', `CREATE VIEW ${view} AS ${body}`);
+            assert.strictEqual((await worker.invoke('getViewDefinition', view)).selectSql, body);
+        }
+        const control = await worker.invoke('getViewDefinition', 'totals_crlf');
+        assert.strictEqual(control.columnListSql, '(amount -- note\r\n)');
+        assert.strictEqual(control.selectSql, 'SELECT amount FROM ledger -- note\r\nWHERE amount > 5');
+        assert.strictEqual(
+            (await worker.invoke('getViewDefinition', 'shapes')).selectSql,
+            "SELECT 'a\rb' AS \"c\rd\", amount /* e\rf */\rFROM ledger"
+        );
+        await worker.invoke('editView', 'totals_crlf', control.selectSql, true);
+        assert.strictEqual(await workerScalar(worker, 'SELECT amount FROM totals_crlf'), 9);
     });
 
     it('rejects a stale expected view definition without replacing the newer demo view', async () => {
@@ -3738,6 +4047,56 @@ describe('web demo view worker', () => {
             await worker.invoke('undoModification', insertion);
             assert.deepStrictEqual(await read(), [], `insert undo applies, ${context}`);
         }
+    });
+
+    it('replays demo history of a REAL -2^63 that an older SQLite stored in an INTEGER column', async () => {
+        // From SQLite 3.55 a column of INTEGER affinity stores that REAL as
+        // INTEGER -2^63 whenever its row is written; one without affinity keeps it.
+        const SQL = await initSqlJs();
+        const seed = new SQL.Database();
+        seed.exec(
+            'CREATE TABLE t (id INTEGER PRIMARY KEY, i, x); ' +
+            'INSERT INTO t VALUES (1, -9223372036854775808.0, -9223372036854775808.0), ' +
+            '(2, -9223372036854775808.0, -9223372036854775808.0); ' +
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, x)' " +
+            "WHERE name = 't'; PRAGMA writable_schema = OFF;"
+        );
+        const worker = await createWorkerHarness({ content: seed.export() });
+        seed.close();
+        const read = async () => ((await worker.invoke('runQuery', 'SELECT id, typeof(i), quote(i), typeof(x), quote(x) FROM t ORDER BY id'))[0]?.rows ?? [])
+            .map((values: unknown[]) => Array.from(values));
+        const real = ['real', '-9.2233720368547758e+18'];
+        const integer = ['integer', '-9223372036854775808'];
+        assert.deepStrictEqual(await read(), [[1, ...real, ...real], [2, ...real, ...real]]);
+
+        const edit = {
+            modificationType: 'cell_update', targetTable: 't', description: 'Edit',
+            affectedCells: await worker.invoke('updateCellBatch', 't', [{ rowId: 1, column: 'i', value: 5 }])
+        };
+        await worker.invoke('undoModification', edit);
+        await worker.invoke('redoModification', edit);
+        await worker.invoke('undoModification', edit);
+        assert.deepStrictEqual((await read())[0], [1, ...integer, ...real]);
+
+        const deletedRows = await worker.invoke('deleteRows', 't', [2]);
+        const deletion = { modificationType: 'row_delete', targetTable: 't', description: 'Delete', deletedRows };
+        await worker.invoke('undoModification', deletion);
+        await worker.invoke('redoModification', deletion);
+        await worker.invoke('undoModification', deletion);
+        assert.deepStrictEqual((await read())[1], [2, ...integer, ...real]);
+
+        // The column without affinity keeps the REAL, and history tells it from the INTEGER.
+        const typeless = {
+            modificationType: 'cell_update', targetTable: 't', description: 'Edit',
+            affectedCells: await worker.invoke('updateCellBatch', 't', [{ rowId: 1, column: 'x', value: 5 }])
+        };
+        await worker.invoke('undoModification', typeless);
+        assert.deepStrictEqual((await read())[0], [1, ...integer, ...real]);
+        await worker.invoke('runQuery', 'UPDATE t SET x = -9223372036854775808 WHERE id = 1');
+        await assert.rejects(worker.invoke('redoModification', typeless), /Cell changed outside SQLite Explorer history/);
+        await worker.invoke('runQuery', 'UPDATE t SET x = -9223372036854775808 WHERE id = 2');
+        await assert.rejects(worker.invoke('redoModification', deletion), /Row changed outside SQLite Explorer history/);
+        assert.strictEqual((await read()).length, 2);
     });
 
     it('replays demo row history on FTS5 and language-id FTS4 tables', async () => {
@@ -6570,5 +6929,727 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
         );
         await assert.rejects(worker.invoke('insertRowWithHistory', 't', { k: 'x' }), CONFLICT);
         assert.deepStrictEqual(await rows(worker), [[1, 'x'], [2, 'y']]);
+    });
+});
+
+describe('web demo statements over a table step inside a deadline span', () => {
+    // The worker's deadline handler is sql.js's progress handler. A cell read
+    // runs under queryTimeout with writes refused, an edit's own statements
+    // under the fixed limit the extension gives a write, and a grid page or
+    // count under the limit the viewer waits for it. The span's limit is read
+    // back from its handler with a clock held still.
+    const QUERY_TIMEOUT_MS = 1000;
+    const EDIT_TIMEOUT_MS = 30000;
+    const VIEWER_TIMEOUT_MS = 60000;
+    const LONG_BODY = 'a body longer than the limit';
+
+    interface DemoStep {
+        sql: string;
+        deadline: 'query' | 'edit' | 'viewer' | 'other' | undefined;
+        queryOnly: number;
+    }
+
+    async function observedWorker(
+        table: string,
+        setupSql: readonly string[] = [],
+        recorded: string = table
+    ): Promise<{ worker: WorkerHarness; steps: DemoStep[]; expireAt: { prefix?: string }; slow: { prefixes: string[]; ms: number } }> {
+        const steps: DemoStep[] = [];
+        // The next recorded statement starting with this prefix finds its
+        // span's limit already reached.
+        const expireAt: { prefix?: string } = {};
+        // Each recorded statement starting with one of these prefixes runs
+        // with the clock this much later than when its span began.
+        const slow = { prefixes: [] as string[], ms: 0 };
+        let clock = 1_000_000;
+        let handler: (() => unknown) | undefined;
+        let registeredAt = 0;
+        const reference = `main."${recorded}"`;
+        const worker = await createWorkerHarness({
+            queryTimeout: QUERY_TIMEOUT_MS,
+            now: () => clock,
+            initSqlJs: async (config: any) => {
+                const sqlJs = await initSqlJs(config);
+                const Observed = new Proxy(sqlJs.Database, {
+                    construct(Target: any, args: any[]): object {
+                        const database = Reflect.construct(Target, args) as Record<string, any>;
+                        const exec = database.exec.bind(database);
+                        const prepare = database.prepare.bind(database);
+                        const progressHandler = database.progress_handler.bind(database);
+                        const record = (sql: string): void => {
+                            // EXPLAIN lists a program without running it.
+                            if (!sql.includes(reference) || sql.startsWith('EXPLAIN ')) return;
+                            let deadline: DemoStep['deadline'];
+                            if (handler) {
+                                const now = clock;
+                                clock = registeredAt + QUERY_TIMEOUT_MS;
+                                const pastQuery = handler() === true;
+                                clock = registeredAt + EDIT_TIMEOUT_MS;
+                                const pastEdit = handler() === true;
+                                clock = registeredAt + VIEWER_TIMEOUT_MS;
+                                const pastViewer = handler() === true;
+                                clock = now;
+                                deadline = pastQuery ? 'query' : pastEdit ? 'edit' : pastViewer ? 'viewer' : 'other';
+                            }
+                            steps.push({
+                                sql,
+                                deadline,
+                                queryOnly: Number(exec('PRAGMA query_only')[0]?.values[0]?.[0])
+                            });
+                            if (expireAt.prefix !== undefined && sql.startsWith(expireAt.prefix)) {
+                                expireAt.prefix = undefined;
+                                clock = registeredAt + EDIT_TIMEOUT_MS;
+                            }
+                            if (slow.prefixes.some(prefix => sql.startsWith(prefix))) clock += slow.ms;
+                        };
+                        database.progress_handler = (nOps: number | null, callback?: (() => unknown) | null) => {
+                            handler = typeof callback === 'function' ? callback : undefined;
+                            registeredAt = clock;
+                            return progressHandler(nOps, callback);
+                        };
+                        database.exec = (sql: string, ...rest: unknown[]) => {
+                            record(sql);
+                            return exec(sql, ...rest);
+                        };
+                        const run = database.run.bind(database);
+                        database.run = (sql: string, ...rest: unknown[]) => {
+                            record(sql);
+                            return run(sql, ...rest);
+                        };
+                        database.prepare = (sql: string, ...rest: unknown[]) => {
+                            const statement = prepare(sql, ...rest);
+                            const step = statement.step.bind(statement);
+                            statement.step = (...stepArgs: unknown[]) => {
+                                record(sql);
+                                return step(...stepArgs);
+                            };
+                            return statement;
+                        };
+                        return database;
+                    }
+                });
+                return { ...sqlJs, Database: Observed };
+            }
+        });
+        await worker.invoke(
+            'runQuery',
+            table === 'notes'
+                ? 'CREATE TABLE notes (title TEXT, body TEXT)'
+                : `CREATE VIRTUAL TABLE ${table} USING fts4(title, body)`
+        );
+        await worker.invoke(
+            'runQuery',
+            `INSERT INTO ${table} (rowid, title, body) VALUES (1, 'first', 'short'), (2, 'second', '${LONG_BODY}')`
+        );
+        for (const sql of setupSql) await worker.invoke('runQuery', sql);
+        steps.length = 0;
+        return { worker, steps, expireAt, slow };
+    }
+
+    function assertSpans(
+        steps: readonly DemoStep[],
+        label: string,
+        expectedPrefixes: readonly string[]
+    ): void {
+        // Control: the statements this case is about were stepped at all.
+        for (const prefix of expectedPrefixes) {
+            assert.ok(
+                steps.some(step => step.sql.startsWith(prefix)),
+                `${label}: no recorded step starting with ${prefix}`
+            );
+        }
+        assert.deepStrictEqual(
+            steps.filter(step => step.deadline === undefined).map(step => step.sql),
+            [],
+            `${label}: statements stepped outside a deadline span`
+        );
+        for (const step of steps) {
+            const isCellRead = step.sql.includes(' IS NULL THEN 0 ELSE length(CAST(')
+                || step.sql.startsWith('SELECT substr(CAST(');
+            assert.strictEqual(step.deadline, isCellRead ? 'query' : 'edit', `${label}: ${step.sql}`);
+            if (isCellRead) {
+                assert.strictEqual(step.queryOnly, 1, `${label}: ${step.sql} stepped with writes allowed`);
+            }
+        }
+    }
+
+    for (const table of ['notes', 'notes_fts']) {
+        it(`reads a cell of ${table} under the query deadline with writes refused`, async () => {
+            const { worker, steps } = await observedWorker(table);
+            const metadata = await worker.invoke('getCellMetadata', { table, rowId: 2, column: 'body' });
+            assert.strictEqual(metadata.byteLength, LONG_BODY.length);
+            const session = await worker.invoke('openCellReadSession', { table, rowId: 2, column: 'body' });
+            const chunk = await worker.invoke('readCellChunk', session.sessionId, 2, 4);
+            assert.strictEqual(new TextDecoder().decode(chunk.bytes), 'body');
+            await worker.invoke('closeCellReadSession', session.sessionId);
+            assertSpans(steps, 'cell read', ['SELECT typeof(', 'SELECT substr(CAST(']);
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        });
+
+        it(`updates a single cell of ${table} under the edit deadline`, async () => {
+            const { worker, steps } = await observedWorker(table);
+            assert.strictEqual(String(await worker.invoke('updateCell', table, 1, 'title', 'renamed')), '1');
+            assert.strictEqual(await workerScalar(worker, `SELECT title FROM ${table} WHERE rowid = 1`), 'renamed');
+            assertSpans(steps.splice(0), 'updateCell', ['UPDATE OR ABORT', 'SELECT CAST(rowid AS TEXT)']);
+            const rowId = await worker.invoke(
+                'replaceOversizedCell',
+                table,
+                2,
+                'body',
+                'short',
+                { storageClass: 'text', byteLength: LONG_BODY.length },
+                8
+            );
+            assert.strictEqual(String(rowId), '2');
+            assert.strictEqual(await workerScalar(worker, `SELECT body FROM ${table} WHERE rowid = 2`), 'short');
+            assertSpans(steps, 'replaceOversizedCell', ['UPDATE OR ABORT', 'SELECT CAST(rowid AS TEXT)']);
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        });
+
+        it(`reads, updates and re-reads a batch edit of ${table} under the edit deadline`, async () => {
+            const { worker, steps } = await observedWorker(table);
+            const results = await worker.invoke('updateCellBatch', table, [
+                { rowId: 1, column: 'title', value: 'one' },
+                { rowId: 2, column: 'title', value: 'two' }
+            ], undefined, 1024);
+            assert.deepStrictEqual(
+                Array.from(results, (result: any) => [String(result.rowId), result.priorValue, result.postState.value]),
+                [['1', 'first', 'one'], ['2', 'second', 'two']]
+            );
+            assertSpans(steps, 'updateCellBatch', ['SELECT typeof(', 'SELECT CAST(rowid AS TEXT)', 'UPDATE OR ABORT']);
+            assert.strictEqual(await workerScalar(worker, `SELECT title FROM ${table} WHERE rowid = 2`), 'two');
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        });
+
+        it(`inserts and deletes a row of ${table} under the edit deadline`, async () => {
+            const { worker, steps } = await observedWorker(table);
+            const rowId = await worker.invoke('insertRow', table, { title: 'third', body: 'new' });
+            assert.strictEqual(String(rowId), '3');
+            assert.strictEqual(await workerScalar(worker, `SELECT title FROM ${table} WHERE rowid = 3`), 'third');
+            assertSpans(steps.splice(0), 'insertRow', ['INSERT OR ABORT INTO', 'SELECT 1 FROM']);
+            const deleted = await worker.invoke('deleteRows', table, [rowId]);
+            assert.deepStrictEqual(
+                Array.from(deleted, (row: any) => [String(row.rowId), row.row.title, row.row.body]),
+                [['3', 'third', 'new']]
+            );
+            assert.strictEqual(await workerScalar(worker, `SELECT count(*) FROM ${table}`), 2);
+            assertSpans(steps, 'deleteRows', ['SELECT COUNT(*), COALESCE(SUM(', 'SELECT CAST(rowid AS TEXT)', 'DELETE FROM']);
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        });
+    }
+
+    it('rolls back a delete stopped at the edit deadline and stays usable', async () => {
+        const { worker, steps, expireAt } = await observedWorker('notes', [
+            'WITH RECURSIVE n(x) AS (SELECT 3 UNION ALL SELECT x + 1 FROM n WHERE x < 2000) ' +
+            "INSERT INTO notes (rowid, title, body) SELECT x, 'more', 'rows' FROM n"
+        ]);
+        const rowIds = Array.from({ length: 2000 }, (_, index) => index + 1);
+        expireAt.prefix = 'DELETE FROM';
+        await assert.rejects(worker.invoke('deleteRows', 'notes', rowIds), /timed out after 30000ms/);
+        assert.ok(steps.some(step => step.sql.startsWith('DELETE FROM')), 'the delete was stepped');
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM notes'), 2000);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        // Control: the same delete runs to its end once nothing stops it.
+        const deleted = await worker.invoke('deleteRows', 'notes', rowIds);
+        assert.strictEqual(deleted.length, 2000);
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM notes'), 0);
+    });
+
+    it('stops a delete whose statements together pass 50 s, before the viewer stops waiting, and rolls it back', async () => {
+        const rows = 40_000;
+        const { worker, steps, slow } = await observedWorker('notes', [
+            `WITH RECURSIVE n(x) AS (SELECT 3 UNION ALL SELECT x + 1 FROM n WHERE x < ${rows}) ` +
+            "INSERT INTO notes (rowid, title, body) SELECT x, 'more', 'rows' FROM n"
+        ]);
+        const rowIds = Array.from({ length: rows }, (_, index) => index + 1);
+        // Two chunks of identities; each read and each DELETE takes 20 s, under one statement's 30 s.
+        slow.prefixes = ['SELECT CAST(rowid AS TEXT)', 'DELETE FROM'];
+        slow.ms = 20_000;
+        await assert.rejects(worker.invoke('deleteRows', 'notes', rowIds), /timed out after/);
+        assert.strictEqual(steps.filter(step => step.sql.startsWith('SELECT CAST(rowid AS TEXT)')).length, 2, 'both chunks were read');
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM notes'), rows);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        // Control: statements that take 10 s each finish within 50 s, and the delete commits.
+        slow.ms = 10_000;
+        const deleted = await worker.invoke('deleteRows', 'notes', rowIds);
+        assert.strictEqual(deleted.length, rows);
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM notes'), 0);
+    });
+
+    it('deletes a row of a WITHOUT ROWID table under the edit deadline', async () => {
+        const { worker, steps } = await observedWorker(
+            'notes',
+            ['CREATE TABLE keyed (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID', "INSERT INTO keyed VALUES ('a', 'x')"],
+            'keyed'
+        );
+        const rowId = await worker.invoke('insertRow', 'keyed', { k: 'b', v: 'y' });
+        steps.length = 0;
+        const deleted = await worker.invoke('deleteRows', 'keyed', [rowId]);
+        assert.deepStrictEqual(Array.from(deleted, (row: any) => [row.row.k, row.row.v]), [['b', 'y']]);
+        assert.strictEqual(await workerScalar(worker, "SELECT group_concat(k || '=' || v) FROM keyed"), 'a=x');
+        assertSpans(steps, 'primary-key deleteRows', ['SELECT COUNT(*), COALESCE(SUM(', 'SELECT typeof(', 'DELETE FROM']);
+    });
+
+    const pageObjects: Array<[string, string[], string]> = [
+        ['notes', [], 'notes'],
+        ['notes_fts', [], 'notes_fts'],
+        ['notes', ['CREATE VIEW notes_view AS SELECT title, body FROM notes'], 'notes_view']
+    ];
+    for (const [table, setupSql, object] of pageObjects) {
+        it(`reads a grid page and count of ${object} under the viewer's deadline with writes refused`, async () => {
+            const { worker, steps } = await observedWorker(table, setupSql, object);
+            const page = await worker.invoke('fetchTableData', object, { columns: ['title', 'body'], limit: 10, offset: 0 });
+            assert.deepStrictEqual(
+                Array.from(page.rows, (row: unknown[]) => Array.from(row).slice(-2)),
+                [['first', 'short'], ['second', LONG_BODY]]
+            );
+            const pageSteps = steps.splice(0);
+            const count = await worker.invoke('fetchTableCount', object, {});
+            assert.deepStrictEqual({ ...count }, { count: 2, isExact: true });
+            // Control: the page and the count were stepped at all.
+            assert.ok(pageSteps.length > 0, 'no recorded page step');
+            assert.ok(steps.some(step => step.sql.startsWith('SELECT COUNT(*)')), 'no recorded count step');
+            for (const step of [...pageSteps, ...steps]) {
+                assert.strictEqual(step.deadline, 'viewer', step.sql);
+                assert.strictEqual(step.queryOnly, 1, `${step.sql} stepped with writes allowed`);
+            }
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        });
+    }
+});
+
+
+const DEMO_ORIGIN = 'https://demo.test';
+
+/**
+ * blob: URLs as the browser keeps them for the viewer: each reads until it is
+ * revoked. `onRead` runs inside each read, where a test revokes a URL as a
+ * click on Cancel arrives while the export runs.
+ */
+function createStopUrls() {
+    const live = new Set<string>();
+    const reads: string[] = [];
+    const urls = {
+        reads,
+        onRead: undefined as ((url: string) => void) | undefined,
+        create(origin = DEMO_ORIGIN): string {
+            const url = `blob:${origin}/${webcrypto.randomUUID()}`;
+            live.add(url);
+            return url;
+        },
+        revoke(url: string): void {
+            live.delete(url);
+        },
+        XMLHttpRequest: class StopUrlRequest {
+            status = 0;
+            private url = '';
+            open(method: string, url: string, asynchronous: boolean): void {
+                assert.strictEqual(method, 'GET');
+                assert.strictEqual(asynchronous, false);
+                this.url = url;
+            }
+            send(): void {
+                reads.push(this.url);
+                urls.onRead?.(this.url);
+                if (!live.has(this.url)) throw new Error('NetworkError: Failed to load');
+                this.status = 200;
+            }
+        }
+    };
+    return urls;
+}
+
+describe('web demo export stop', () => {
+    // A view that yields no row after a few million steps: long enough that
+    // an export which does not stop runs to its end and returns.
+    const SLOW_VIEW_SQL =
+        'CREATE VIEW slow_rows AS WITH RECURSIVE n(i) AS ' +
+        '(VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT i FROM n WHERE i < 0';
+
+    for (const stage of ['size estimate', 'row read'] as const) {
+        it(`stops an export during its ${stage} once the viewer revokes its stop URL`, async () => {
+            const urls = createStopUrls();
+            let clock = 1_000_000;
+            let reading: 'size estimate' | 'row read' | undefined;
+            const worker = await createWorkerHarness({
+                origin: DEMO_ORIGIN,
+                globals: { XMLHttpRequest: urls.XMLHttpRequest },
+                now: () => (clock += 5),
+                onSql: (_kind, sql) => {
+                    if (sql.startsWith('SELECT COUNT(*), COALESCE(SUM(')) reading = 'size estimate';
+                    else if (sql.startsWith('SELECT CASE typeof(')) reading = 'row read';
+                }
+            });
+            await worker.invoke('runQuery', SLOW_VIEW_SQL);
+            await worker.invoke('runQuery', 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)');
+            const stopToken = urls.create();
+            let stoppedDuring: string | undefined;
+            urls.onRead = url => {
+                if (reading === stage && stoppedDuring === undefined) {
+                    stoppedDuring = reading;
+                    urls.revoke(url);
+                }
+            };
+
+            await assert.rejects(
+                worker.invoke('exportTable', { table: 'slow_rows' }, ['i'], null, null, { format: 'csv' }, { stopToken }),
+                /Query execution cancelled/
+            );
+            assert.strictEqual(stoppedDuring, stage);
+            assert.strictEqual(reading, stage, 'the export went on past the statement it was stopped in');
+
+            // The export's savepoint is gone and writes are allowed again.
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+            await worker.invoke('runQuery', 'BEGIN');
+            await worker.invoke('runQuery', 'ROLLBACK');
+            await worker.invoke('insertRow', 'notes', { body: 'kept' });
+            const exported = await worker.invoke('exportTable', { table: 'notes' }, ['body'], null, null, { format: 'csv' });
+            assert.strictEqual(Array.from(exported.contentChunks).join(''), 'body\nkept');
+        });
+    }
+
+    it('stops an export whose stop URL was revoked before it began while its live URL reads', async () => {
+        const urls = createStopUrls();
+        let exportSql = 0;
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest },
+            onSql: (_kind, sql) => {
+                if (sql.startsWith('SELECT COUNT(*), COALESCE(SUM(') || sql.startsWith('SELECT CASE typeof(')) exportSql++;
+            }
+        });
+        await worker.invoke('runQuery', SLOW_VIEW_SQL);
+        await worker.invoke('runQuery', "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('one')");
+        // Cancel was clicked while the export waited behind other work.
+        const stopToken = urls.create();
+        const liveToken = urls.create();
+        urls.revoke(stopToken);
+        const started = Date.now();
+        await assert.rejects(
+            worker.invoke('exportTable', { table: 'slow_rows' }, ['i'], null, null, { format: 'csv' }, { stopToken, liveToken }),
+            /Query execution cancelled/
+        );
+        assert.strictEqual(exportSql, 0, 'the export read the view after it was stopped');
+        assert.ok(Date.now() - started < 1000, 'the stopped export took ' + (Date.now() - started) + ' ms');
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        await worker.invoke('runQuery', 'BEGIN');
+        await worker.invoke('runQuery', 'ROLLBACK');
+
+        // Neither URL readable: no stop channel, the export runs as without one.
+        const unreadable = urls.create();
+        const gone = urls.create();
+        urls.revoke(unreadable);
+        urls.revoke(gone);
+        const plain = await worker.invoke('exportTable', { table: 'notes' }, ['body'], null, null, { format: 'csv' }, { stopToken: unreadable, liveToken: gone });
+        assert.strictEqual(Array.from(plain.contentChunks).join(''), 'body\none');
+    });
+
+    it('stops an export whose stop URL is revoked after its last read, before the file is handed over', async () => {
+        const urls = createStopUrls();
+        const stopToken = urls.create();
+        const liveToken = urls.create();
+        let readsDone = false;
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest },
+            onSql: (_kind, sql) => {
+                // The encoding is read after the rows, while the file is built.
+                if (readsDone && sql === 'PRAGMA encoding') urls.revoke(stopToken);
+                if (sql.startsWith('RELEASE "sp_export_rows')) readsDone = true;
+            }
+        });
+        await worker.invoke('runQuery', "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('one')");
+        await assert.rejects(
+            worker.invoke('exportTable', { table: 'notes' }, ['body'], null, null, { format: 'csv' }, { stopToken, liveToken }),
+            /Query execution cancelled/
+        );
+        assert.ok(readsDone, 'the export did not reach the end of its reads');
+        // Control: the same export with URLs that stay readable hands its file over.
+        readsDone = false;
+        const kept = urls.create();
+        const exported = await worker.invoke('exportTable', { table: 'notes' }, ['body'], null, null, { format: 'csv' }, { stopToken: kept, liveToken });
+        assert.strictEqual(Array.from(exported.contentChunks).join(''), 'body\none');
+    });
+
+    it('runs a slow export to its end: no deadline, and a stop URL that stays readable does not stop it', async () => {
+        const urls = createStopUrls();
+        let clock = 1_000_000;
+        let running = false;
+        // Every clock read during the export moves the clock 250 ms on, so
+        // the query timeout and the viewer's 60 s pass many times over.
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest },
+            queryTimeout: 10,
+            now: () => (running ? (clock += 250) : clock)
+        });
+        await worker.invoke('runQuery', 'CREATE TABLE readings (id INTEGER PRIMARY KEY, label TEXT)');
+        await worker.invoke(
+            'runQuery',
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 20000) " +
+            "INSERT INTO readings SELECT i, 'r' || i FROM n"
+        );
+        const expected = ['id,label', ...Array.from({ length: 20000 }, (_, index) => `${index + 1},r${index + 1}`)].join('\n');
+
+        for (const extras of [{ stopToken: urls.create(), liveToken: urls.create() }, { stopToken: urls.create() }, undefined]) {
+            const readsBefore = urls.reads.length;
+            const startedAt = clock;
+            running = true;
+            let exported;
+            try {
+                exported = await worker.invoke('exportTable', { table: 'readings' }, ['id', 'label'], null, null, { format: 'csv' }, extras);
+            } finally {
+                running = false;
+            }
+            const text = Array.from(exported.contentChunks).join('');
+            assert.ok(text === expected, `export differs: ${text.length} characters, ${expected.length} expected`);
+            assert.ok(clock - startedAt > 120_000, `the clock moved only ${clock - startedAt} ms`);
+            if (extras) assert.ok(urls.reads.length - readsBefore > 2, 'the stop URL was not checked while the export ran');
+            else assert.strictEqual(urls.reads.length, readsBefore);
+        }
+    });
+
+    it('follows only a stop URL of its own origin that it can read when the export starts', async () => {
+        const urls = createStopUrls();
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest }
+        });
+        const own = urls.create();
+        assert.strictEqual(await worker.invoke('probeExportStop', own), true);
+        const revoked = urls.create();
+        urls.revoke(revoked);
+        assert.strictEqual(await worker.invoke('probeExportStop', revoked), false);
+
+        const readsBefore = urls.reads.length;
+        for (const token of [
+            urls.create('https://other.test'),
+            `https://demo.test/${webcrypto.randomUUID()}`,
+            `blob:${DEMO_ORIGIN}/../${webcrypto.randomUUID()}`,
+            `${own}#x`,
+            42,
+            null
+        ]) {
+            assert.strictEqual(await worker.invoke('probeExportStop', token), false, String(token));
+        }
+        assert.strictEqual(urls.reads.length, readsBefore, 'a URL other than its own origin\'s blob: URLs was read');
+
+        // An export given a URL it cannot read runs as one without a URL.
+        await worker.invoke('runQuery', "CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('one')");
+        const exported = await worker.invoke('exportTable', { table: 'notes' }, ['body'], null, null, { format: 'csv' }, { stopToken: revoked });
+        assert.strictEqual(Array.from(exported.contentChunks).join(''), 'body\none');
+
+        // Without synchronous requests in the worker there is no stop URL.
+        const plain = await createWorkerHarness({ origin: DEMO_ORIGIN });
+        assert.strictEqual(await plain.invoke('probeExportStop', urls.create()), false);
+    });
+});
+
+describe('web demo request stop URLs', () => {
+    const ENDLESS = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n';
+
+    it('stops a SQL editor query once the page revokes its stop URL', async () => {
+        const urls = createStopUrls();
+        let clock = 1_000_000;
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest },
+            queryTimeout: 600_000,
+            now: () => (clock += 5)
+        });
+        const flag = { stopToken: urls.create(), liveToken: urls.create() };
+        let reads = 0;
+        urls.onRead = url => {
+            if (url === flag.stopToken && ++reads === 3) urls.revoke(url);
+        };
+        await assert.rejects(worker.invoke('executeReadQuery', ENDLESS, '[]', flag), /Query execution cancelled/);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        urls.onRead = undefined;
+
+        // Control: URLs that stay readable return what a query without them returns.
+        const plain = await worker.invoke('executeReadQuery', 'SELECT 1 AS one, ? AS two', '["x"]');
+        const kept = await worker.invoke('executeReadQuery', 'SELECT 1 AS one, ? AS two', '["x"]',
+            { stopToken: urls.create(), liveToken: urls.create() });
+        assert.deepStrictEqual(kept, plain);
+    });
+
+    it('stops a request between its statements, and one stopped before it began', async () => {
+        const urls = createStopUrls();
+        const flag = { stopToken: urls.create(), liveToken: urls.create() };
+        let rowsRead = false;
+        let stopped = false;
+        const worker = await createWorkerHarness({
+            origin: DEMO_ORIGIN,
+            globals: { XMLHttpRequest: urls.XMLHttpRequest },
+            onSql: (kind, sql) => {
+                // The column names are read in a statement of their own before the rows.
+                if (sql.includes("pragma_table_info(?, 'temp')")) {
+                    urls.revoke(flag.stopToken);
+                    stopped = true;
+                } else if (stopped && kind === 'prepare' && sql.includes('seven') && !sql.startsWith('CREATE')) {
+                    rowsRead = true;
+                }
+            }
+        });
+        await assert.rejects(worker.invoke('executeReadQuery', 'SELECT 7 AS seven', '[]', flag), /Query execution cancelled/);
+        assert.strictEqual(rowsRead, false, 'the rows were read after the stop');
+
+        const early = { stopToken: urls.create(), liveToken: urls.create() };
+        urls.revoke(early.stopToken);
+        await assert.rejects(worker.invoke('executeReadQuery', 'SELECT 1', '[]', early), /Query execution cancelled/);
+        // A view preview takes the same flag.
+        const preview = { stopToken: urls.create(), liveToken: urls.create() };
+        urls.revoke(preview.stopToken);
+        await assert.rejects(
+            worker.invoke('previewViewDefinition', 'v_preview', 'SELECT 1 AS one', 10, 'create', preview),
+            /Query execution cancelled/
+        );
+    });
+
+    it('refuses a cancellation flag that is neither a shared flag nor two own stop URLs', async () => {
+        const urls = createStopUrls();
+        const worker = await createWorkerHarness({ origin: DEMO_ORIGIN, globals: { XMLHttpRequest: urls.XMLHttpRequest } });
+        const own = urls.create();
+        for (const flag of [
+            { stopToken: own },
+            { stopToken: own, liveToken: own },
+            { stopToken: urls.create('https://other.test'), liveToken: urls.create() },
+            { stopToken: urls.create(), liveToken: urls.create(), extra: 1 },
+            new Int32Array(1),
+            'blob:x'
+        ]) {
+            await assert.rejects(worker.invoke('executeReadQuery', 'SELECT 1', '[]', flag), /Invalid query cancellation flag/);
+        }
+        // Two own URLs this worker cannot read leave the query to its deadline.
+        const gone = { stopToken: urls.create(), liveToken: urls.create() };
+        urls.revoke(gone.stopToken);
+        urls.revoke(gone.liveToken);
+        const result = await worker.invoke('executeReadQuery', 'SELECT 1 AS one', '[]', gone);
+        assert.strictEqual(JSON.stringify(result.rows), '[[1]]');
+    });
+});
+
+describe('web demo view preview response budget', () => {
+    const MiB = 1024 * 1024;
+
+    /** The longest TEXT or BLOB sql.js handed to the worker while `run` ran. */
+    async function largestCopy<T>(run: () => Promise<T>): Promise<{ result?: T; error?: unknown; largest: number }> {
+        const SQL = await initSqlJs();
+        const database = new SQL.Database();
+        const probe = database.prepare('SELECT 1');
+        const prototype = Object.getPrototypeOf(probe);
+        probe.free();
+        database.close();
+        const get = prototype.get;
+        let largest = 0;
+        prototype.get = function (...args: unknown[]) {
+            const row = get.apply(this, args);
+            for (const value of row ?? []) {
+                if (typeof value === 'string') largest = Math.max(largest, value.length);
+                else if (value instanceof Uint8Array) largest = Math.max(largest, value.byteLength);
+            }
+            return row;
+        };
+        try {
+            return { result: await run(), largest };
+        } catch (error) {
+            return { error, largest };
+        } finally {
+            prototype.get = get;
+        }
+    }
+
+    /** The response the worker sent before it counted, read by sql.js itself. */
+    async function unbudgetedResponse(selectSql: string): Promise<unknown> {
+        const SQL = await initSqlJs();
+        const database = new SQL.Database();
+        try {
+            const statement = database.prepare(selectSql);
+            const headers = statement.getColumnNames();
+            const rows: unknown[] = [];
+            while (statement.step()) rows.push(statement.get());
+            statement.free();
+            return {
+                channel: 'rpc',
+                content: { kind: 'response', messageId: 'test_1', success: true, data: { headers, rows } }
+            };
+        } finally {
+            database.close();
+        }
+    }
+
+    const crossing: Array<[string, string, 'aggregate-payload' | 'binary-value', number]> = [
+        ['TEXT one byte past the aggregate limit', 'SELECT substr(hex(zeroblob(16777217)), 1, 33554433) AS v', 'aggregate-payload', 64 * 1024],
+        ['TEXT of 40,000,000 bytes', 'SELECT hex(zeroblob(20000000)) AS v', 'aggregate-payload', 64 * 1024],
+        ['BLOB of 40,000,000 bytes', 'SELECT zeroblob(40000000) AS v', 'binary-value', 64 * 1024],
+        [
+            'rows that carry, then a TEXT of 40,000,000 bytes',
+            'WITH RECURSIVE c(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM c WHERE n < 20) ' +
+            "SELECT CASE WHEN n < 20 THEN replace(hex(zeroblob(500000)), '00', '\"') ELSE hex(zeroblob(20000000)) END AS v FROM c",
+            'aggregate-payload',
+            1_000_000
+        ]
+    ];
+
+    it('refuses a preview its response cannot carry without copying the value that passes the limit', async () => {
+        const SQL = await initSqlJs();
+        const content = new SQL.Database().export();
+        const writable = await createWorkerHarness({ content });
+        const readOnly = await createWorkerHarness({ content, readOnlyMode: true });
+        for (const [label, selectSql, kind, copyLimit] of crossing) {
+            // The page's guard refused the same preview when the worker sent
+            // it whole, with the same kind of limit.
+            const whole = await unbudgetedResponse(selectSql);
+            assert.throws(
+                () => assertWebviewTransportPayload(
+                    whole,
+                    { surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse }
+                ),
+                (refusal: unknown) => refusal instanceof WebviewPayloadLimitError && refusal.kind === kind,
+                `${label}: the page let the whole preview through`
+            );
+            for (const [mode, worker] of [['writable', writable], ['read-only', readOnly]] as const) {
+                const name = `${mode}, ${label}`;
+                const { error, largest } = await largestCopy(
+                    () => worker.invoke('previewViewDefinition', 'wide_values', selectSql, 50, 'create')
+                );
+                assert.ok(error instanceof WebviewPayloadLimitError, `${name}: ${String(error)}`);
+                assert.strictEqual(error.kind, kind, name);
+                assert.strictEqual(error.surface, WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse, name);
+                assert.ok(largest <= copyLimit, `${name}: copied a value of ${largest}`);
+            }
+        }
+    });
+
+    it('returns previews within the response limit whole, up to the limit', async () => {
+        const worker = await createWorkerHarness();
+        const mixed = await worker.invoke(
+            'previewViewDefinition',
+            'mixed_values',
+            "SELECT hex(zeroblob(5000000)) AS a, zeroblob(4000000) AS b, 'é' AS c, 7 AS d",
+            50,
+            'create'
+        );
+        assert.deepStrictEqual(Array.from(mixed.headers), ['a', 'b', 'c', 'd']);
+        assert.strictEqual(mixed.rows[0][0], '0'.repeat(10_000_000));
+        assert.ok(mixed.rows[0][1] instanceof Uint8Array && mixed.rows[0][1].byteLength === 4_000_000);
+        assert.deepStrictEqual(Array.from(mixed.rows[0]).slice(2), ['é', 7]);
+
+        const nearLimit = MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES - 1024;
+        const atLimit = await worker.invoke(
+            'previewViewDefinition',
+            'near_limit',
+            `SELECT substr(hex(zeroblob(${Math.ceil(nearLimit / 2)})), 1, ${nearLimit}) AS v`,
+            50,
+            'create'
+        );
+        assert.strictEqual(atLimit.rows[0][0].length, nearLimit);
+        for (const data of [mixed, atLimit]) {
+            assertWebviewTransportPayload(
+                { channel: 'rpc', content: { kind: 'response', messageId: 'test_1', success: true, data } },
+                { surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse }
+            );
+        }
+        assert.ok(nearLimit > 31 * MiB);
     });
 });

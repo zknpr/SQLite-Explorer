@@ -11,7 +11,8 @@ import { serializeOperations } from '../../src/core/operation-serializer';
 import { deserializeValue, serializeValue } from '../../src/core/serialization';
 import {
     encodePrimaryKeyRecordId,
-    encodeReadOnlyPrimaryKeyRecordId
+    encodeReadOnlyPrimaryKeyRecordId,
+    MAIN_TABLE_KIND_SQL
 } from '../../src/core/row-identity';
 import {
     CELL_EDIT_VALUE_TOO_LARGE_CODE,
@@ -23,8 +24,32 @@ import { DEFAULT_MAX_INLINE_CELL_BYTES } from '../../src/core/cell-containment';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from '../../src/core/webview-transport';
 import { MAX_TABLE_PAGE_ROWS } from '../../src/core/query-builder';
 import { VIEW_DEFINITION_CONFLICT_MESSAGE } from '../../src/core/view-utils';
+import { COLUMN_DROP_TABLE_STATE_SQL, COLUMN_DROP_TABLE_TEXT_SQL } from '../../src/core/column-drop';
 import fs from 'node:fs';
 import path from 'node:path';
+
+/** The bridge asks a table's kind before a row change; these mocks answer that query and no other. */
+function tableKindQuery() {
+    return async (sql: string) => {
+        if (sql === MAIN_TABLE_KIND_SQL) return [{ headers: ['type'], rows: [['table']] }];
+        throw new Error(`Unexpected SQL for a mocked engine: ${sql}`);
+    };
+}
+
+/** A file storing the schema rows the mock reports as that text, in UTF-8. */
+function withStoredSchemaText(query: (sql: string, params?: unknown[]) => Promise<any>) {
+    return async (sql: string, params?: unknown[]) => {
+        // No NOT NULL column of these tables holds NULL, and none is analyzed.
+        if (/ WHERE typeof\(|sqlite_stat1/.test(sql)) return [{ headers: ['1'], rows: [] }];
+        if (sql !== COLUMN_DROP_TABLE_TEXT_SQL) return query(sql, params);
+        const [state] = await query(COLUMN_DROP_TABLE_STATE_SQL, params);
+        const bytes = (text: string) => new TextEncoder().encode(text);
+        return [{
+            headers: ['type_bytes', 'name_bytes', 'sql_bytes'],
+            rows: state.rows.map(([type, name, text]: string[]) => [bytes(type), bytes(name), bytes(text)])
+        }];
+    };
+}
 
 describe('HostBridge', () => {
     it('initializes a recreated webview with the current editing preference', async () => {
@@ -372,6 +397,7 @@ describe('HostBridge', () => {
             temp_store: 0
         };
         const recorded: any[] = [];
+        const notedForeignKeys: boolean[] = [];
         const databaseOperations = {
             engineKind: Promise.resolve('wasm' as const),
             getPragmas: async () => ({ ...pragmas }),
@@ -386,7 +412,8 @@ describe('HostBridge', () => {
                 isReadOnlyMode: false,
                 isPagedWritableMode: true,
                 runTrackedMutation: async (operation: () => unknown) => await operation(),
-                recordExternalModification: (entry: unknown) => recorded.push(entry)
+                recordExternalModification: (entry: unknown) => recorded.push(entry),
+                noteForeignKeys: (enforced: boolean) => notedForeignKeys.push(enforced)
             } as any
         );
 
@@ -398,6 +425,8 @@ describe('HostBridge', () => {
         await bridge.setPragma('locking_mode', 'EXCLUSIVE');
         await bridge.setPragma('temp_store', 2);
 
+        // foreign_keys is no history entry; the document notes the value read back.
+        assert.deepStrictEqual(notedForeignKeys, [true]);
         assert.deepStrictEqual(
             recorded.map(entry => ({
                 modificationType: entry.modificationType,
@@ -755,6 +784,87 @@ describe('HostBridge', () => {
             }
         );
         assert.strictEqual(readFile.mock.callCount(), 0);
+    });
+
+    it('refuses a selected link that leads to neither a file nor a folder before reading it', async () => {
+        const selectedUri = vscode.Uri.parse('file:///dbDir/linked.bin');
+        mock.method(vscode.window, 'showOpenDialog', async () => [selectedUri]);
+        mock.method(vscode.workspace.fs, 'stat', async () => ({
+            type: vscode.FileType.SymbolicLink,
+            ctime: 0,
+            mtime: 0,
+            size: 0
+        }));
+        const readFile = mock.method(vscode.workspace.fs, 'readFile', async () => new Uint8Array(0));
+        const bridge = new HostBridge(
+            { webviews: new Map(), context: {} } as any,
+            { uri: vscode.Uri.parse('file:///dbDir/test.db') } as any
+        );
+
+        await assert.rejects(bridge.selectFile(), /link that does not lead to a file/);
+        assert.strictEqual(readFile.mock.callCount(), 0);
+    });
+
+    it('refuses a selected local entry that is neither a file nor a folder before reading it', async () => {
+        const selectedUri = vscode.Uri.file('/dbDir/pipe.bin');
+        mock.method(vscode.window, 'showOpenDialog', async () => [selectedUri]);
+        mock.method(vscode.workspace.fs, 'stat', async () => ({
+            type: vscode.FileType.Unknown,
+            ctime: 0,
+            mtime: 0,
+            size: 0
+        }));
+        const readFile = mock.method(vscode.workspace.fs, 'readFile', async () => new Uint8Array(0));
+        const bridge = new HostBridge(
+            { webviews: new Map(), context: {} } as any,
+            { uri: vscode.Uri.parse('file:///dbDir/test.db') } as any
+        );
+
+        const outcome = await bridge.selectFile().then(() => 'read', (error: Error) => error.message);
+        assert.strictEqual(readFile.mock.callCount(), 0);
+        assert.match(outcome, /it is not a file/);
+    });
+
+    it('refuses, without reading, a selected entry another provider types as neither a file nor a folder', async () => {
+        const selectedUri = vscode.Uri.parse('vscode-vfs://github/owner/repo/pipe.bin');
+        mock.method(vscode.window, 'showOpenDialog', async () => [selectedUri]);
+        const asked = mock.method(vscode.window, 'showWarningMessage', async () => 'Open Anyway');
+        const outcomes: string[] = [];
+        let readCalls = 0;
+        for (const stat of [
+            { type: vscode.FileType.Unknown, ctime: 0, mtime: 0, size: 0 },
+            { type: vscode.FileType.SymbolicLink, ctime: 0, mtime: 0, size: 24 }
+        ]) {
+            mock.method(vscode.workspace.fs, 'stat', async () => stat);
+            mock.method(vscode.workspace.fs, 'readFile', async () => { readCalls++; return new Uint8Array(0); });
+            const bridge = new HostBridge(
+                { webviews: new Map(), context: {} } as any,
+                { uri: vscode.Uri.parse('vscode-vfs://github/owner/repo/test.db') } as any
+            );
+            outcomes.push(await bridge.selectFile().then(() => 'read', (error: Error) => error.message));
+        }
+        assert.deepStrictEqual(outcomes, Array(2).fill("'pipe.bin' is not a file, so it cannot be read into a cell."));
+        assert.deepStrictEqual([readCalls, asked.mock.callCount()], [0, 0]);
+    });
+
+    it('reads a selected link to a file as before', async () => {
+        const selectedUri = vscode.Uri.parse('file:///dbDir/linked.bin');
+        mock.method(vscode.window, 'showOpenDialog', async () => [selectedUri]);
+        mock.method(vscode.workspace.fs, 'stat', async () => ({
+            type: vscode.FileType.File | vscode.FileType.SymbolicLink,
+            ctime: 0,
+            mtime: 0,
+            size: 1
+        }));
+        const readFile = mock.method(vscode.workspace.fs, 'readFile', async () => Uint8Array.of(7));
+        const bridge = new HostBridge(
+            { webviews: new Map(), context: {} } as any,
+            { uri: vscode.Uri.parse('file:///dbDir/test.db') } as any
+        );
+
+        const selected = await bridge.selectFile();
+        assert.deepStrictEqual(selected?.data, Uint8Array.of(7));
+        assert.strictEqual(readFile.mock.callCount(), 1);
     });
 
 
@@ -1567,6 +1677,7 @@ describe('HostBridge', () => {
         const consoleWarnMock = mock.method(console, 'warn', () => {});
         const error = new Error('Database disconnected');
         const dbOps = {
+            executeQuery: tableKindQuery(),
             deleteRows: mock.fn(async () => { throw error; })
         };
         const mockDocument = {
@@ -1590,6 +1701,7 @@ describe('HostBridge', () => {
             row: { base: 5, rowid: 9 }
         }];
         const dbOps = {
+            executeQuery: tableKindQuery(),
             deleteRows: mock.fn(async (
                 _table: string,
                 _rowIds: (string | number)[],
@@ -1630,6 +1742,7 @@ describe('HostBridge', () => {
             ]
         };
         const dbOps = {
+            executeQuery: tableKindQuery(),
             insertRowWithHistory: mock.fn(async (
                 _table: string,
                 _data: Record<string, unknown>,
@@ -2326,6 +2439,7 @@ describe('HostBridge', () => {
     it('passes only the residual undo-entry budget into an atomic batch', async () => {
         let updateArguments: unknown[] | undefined;
         const dbOps = {
+            executeQuery: tableKindQuery(),
             updateCellBatch: mock.fn(async (...args: unknown[]) => {
                 updateArguments = args;
                 return [{
@@ -2376,7 +2490,7 @@ describe('HostBridge', () => {
         const mockDocument = {
             uri: vscode.Uri.parse('file:///test.db'),
             documentKey: Promise.resolve('test-key'),
-            databaseOperations: { updateCellBatch },
+            databaseOperations: { executeQuery: tableKindQuery(), updateCellBatch },
             isReadOnlyMode: false,
             connectionGeneration: 1,
             undoMemoryLimitBytes: 6000,
@@ -2832,7 +2946,7 @@ describe('HostBridge', () => {
                 defaultExpression: null,
                 primaryKeyPosition: 0
             }]),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (/^(?:SAVEPOINT|RELEASE|ROLLBACK TO)\b/i.test(sql)) return [];
                 if (sql.includes('pragma_table_list')) {
                     return [{ headers: ['type', 'wr'], rows: [['table', 0]] }];
@@ -2848,7 +2962,7 @@ describe('HostBridge', () => {
                 }
                 rowsStarted.resolve();
                 return rows.promise;
-            }),
+            })),
             deleteColumns: mock.fn(async () => {})
         };
         let connectionGeneration = 8;
@@ -2960,7 +3074,7 @@ describe('HostBridge', () => {
         const dbOps = {
             findDependentIndexes: mock.fn(async () => []),
             getTableInfo: mock.fn(async () => beforeColumns),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (sql === 'PRAGMA data_version') {
                     return [{ headers: ['data_version'], rows: [[1]] }];
                 }
@@ -2982,7 +3096,7 @@ describe('HostBridge', () => {
                 }
                 if (/^SELECT\s/i.test(sql)) fullValueSelects++;
                 return [{ headers: ['tenant', 'payload'], rows: [['north', new Uint8Array([1])]] }];
-            }),
+            })),
             deleteColumns: mock.fn(async () => ({
                 tableSql: 'CREATE TABLE large_drop (tenant TEXT PRIMARY KEY) WITHOUT ROWID',
                 columns: ['tenant'],
@@ -3047,7 +3161,7 @@ describe('HostBridge', () => {
         const dbOps = {
             findDependentIndexes: mock.fn(async () => []),
             getTableInfo: mock.fn(async () => beforeColumns),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (sql === 'PRAGMA data_version') {
                     return [{ headers: ['data_version'], rows: [[1]] }];
                 }
@@ -3079,7 +3193,7 @@ describe('HostBridge', () => {
                     headers: ['tenant', 'sequence', 'payload'],
                     rows: [['north', new Uint8Array([1]), 'x']]
                 }];
-            }),
+            })),
             deleteColumns: mock.fn(async () => {
                 throw new Error('drop savepoint opened');
             })
@@ -3130,7 +3244,7 @@ describe('HostBridge', () => {
         const dbOps = {
             findDependentIndexes: mock.fn(async () => []),
             getTableInfo: mock.fn(async () => dropped ? [beforeColumns[0]] : beforeColumns),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (/^(?:SAVEPOINT|RELEASE|ROLLBACK TO)\b/i.test(sql)) return [];
                 if (sql === 'PRAGMA data_version') {
                     return [{ headers: ['data_version'], rows: [[1]] }];
@@ -3161,7 +3275,7 @@ describe('HostBridge', () => {
                         ['9007199254740993', 'text', new TextEncoder().encode('unsafe')]
                     ]
                 }];
-            }),
+            })),
             deleteColumns: mock.fn(async () => {
                 dropped = true;
                 return {
@@ -3234,7 +3348,7 @@ describe('HostBridge', () => {
             getTableInfo: mock.fn(async () => dropped
                 ? [beforeColumns[0], { ...beforeColumns[2], ordinal: 1 }]
                 : beforeColumns),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (/^(?:SAVEPOINT|RELEASE|ROLLBACK TO)\b/i.test(sql)) return [];
                 if (sql === 'PRAGMA data_version') {
                     return [{ headers: ['data_version'], rows: [[1]] }];
@@ -3255,7 +3369,7 @@ describe('HostBridge', () => {
                     headers: ['rowid', 'typeof', 'payload'],
                     rows: [[4, 'text', new TextEncoder().encode('kept')]]
                 }];
-            }),
+            })),
             deleteColumns: mock.fn(async () => {
                 dropped = true;
                 return {
@@ -3334,7 +3448,7 @@ describe('HostBridge', () => {
                 if (dropped) throw new Error('post-commit metadata read');
                 return beforeColumns;
             }),
-            executeQuery: mock.fn(async (sql: string) => {
+            executeQuery: mock.fn(withStoredSchemaText(async (sql: string) => {
                 if (/^(?:SAVEPOINT|RELEASE|ROLLBACK TO)\b/i.test(sql)) return [];
                 if (sql.includes('pragma_table_list')) {
                     return [{ headers: ['type', 'wr'], rows: [['table', 0]] }];
@@ -3353,7 +3467,7 @@ describe('HostBridge', () => {
                     return [{ headers: ['row_count', 'history_bytes'], rows: [[1, 16]] }];
                 }
                 return [{ headers: ['rowid', 'typeof', 'payload'], rows: [[1, 'text', new TextEncoder().encode('kept')]] }];
-            }),
+            })),
             deleteColumns: mock.fn(async () => {
                 dropped = true;
                 return afterState;
@@ -3517,3 +3631,4 @@ describe('HostBridge', () => {
         assert.strictEqual(recordExternalModification.mock.callCount(), 0);
     });
 });
+

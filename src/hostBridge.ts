@@ -22,7 +22,9 @@ import {
   decodePrimaryKeyRecordId,
   encodePrimaryKeyRecordId,
   isPrimaryKeyRecordId,
-  primaryKeyColumnsFromTableInfo
+  primaryKeyColumnsFromTableInfo,
+  MAIN_TABLE_KIND_SQL,
+  shadowTableReason
 } from './core/row-identity';
 import {
   assertUsableSqlIdentifier,
@@ -32,11 +34,16 @@ import {
 } from './core/sql-utils';
 import {
   assertColumnDropHistoryFitsUndoBudget,
+  assertColumnDropTableAlterable,
+  hasStoredBytes,
+  readColumnDropStatistics,
+  assertColumnDropTableTextExact,
   assertTableSchemaStateCurrent,
   buildColumnDropHistorySizePreflight,
   buildColumnDropValueProjection,
   columnDropPrimaryKeyRecordId,
   COLUMN_DROP_TABLE_STATE_SQL,
+  COLUMN_DROP_TABLE_TEXT_SQL,
   mapColumnDropTableState,
   readColumnDropValue
 } from './core/column-drop';
@@ -55,6 +62,7 @@ import type { CellMaterializationService } from './cellMaterialization';
 import { openCellContentViewer } from './cellContentViewer';
 import { writeCellFile } from './tableExporter';
 import { plainNotificationText } from './notificationText';
+import { checkBeforeReading } from './databaseFileSizeLimit';
 import {
   assertCellValueWithinEditLimit,
   assertCellValuesWithinEditLimit,
@@ -349,6 +357,31 @@ function sameEffectivePragmaValue(left: CellValue, right: CellValue): boolean {
  * These methods are called from within the webview via the RPC mechanism.
  * They provide access to VS Code APIs and extension functionality.
  */
+/**
+ * SQL text cannot name a column or an index whose stored name is not valid
+ * UTF-8, so a drop could not remove it: refuse it before anything changes.
+ */
+function assertDropNamesWritable(
+  table: string,
+  columns: readonly string[],
+  tableInfo: readonly { identifier: string }[],
+  state: ColumnDropTableState,
+  dependentIndexes: readonly string[]
+): void {
+  for (const column of columns) {
+    const place = tableInfo.findIndex(info => info.identifier === column);
+    if (place >= 0 && hasStoredBytes(state.columns[place] ?? '')) {
+      throw new Error(`Cannot delete columns on ${table}: the name of column ${column} is not valid UTF-8`);
+    }
+  }
+  const unnamed = dependentIndexes.find(name => !state.schemaObjects.some(object => (
+    object.type === 'index' && object.identifier === name
+  )));
+  if (unnamed !== undefined) {
+    throw new Error(`Cannot delete columns on ${table}: the name of index ${unnamed} is not valid UTF-8`);
+  }
+}
+
 export class HostBridge implements ToastService {
   private activePreviewController: AbortController | undefined;
   private activeCellMaterializationController: AbortController | undefined;
@@ -416,11 +449,29 @@ export class HostBridge implements ToastService {
     }
   }
 
-  /** Resolve declared table identity before interpreting an untrusted RecordId. */
+  /**
+   * The grid leaves a shadow table as it is: its virtual table keeps its rows,
+   * and a change made to them directly leaves the virtual table's index out
+   * of step with them. The SQL editor is not affected.
+   */
+  private async assertTableEditable(
+    dbOps: ReturnType<HostBridge['ensureDatabaseInitialized']>,
+    table: string
+  ): Promise<void> {
+    const kind = (await dbOps.executeQuery(MAIN_TABLE_KIND_SQL, [table]))[0]?.rows[0]?.[0];
+    const reason = await shadowTableReason(dbOps, table, kind);
+    if (reason) throw new Error(reason);
+  }
+
+  /**
+   * Resolve declared table identity before interpreting an untrusted RecordId.
+   * `refuseShadowTables` refuses as assertTableEditable does, from the same row.
+   */
   private async resolveTableIdentity(
     dbOps: ReturnType<HostBridge['ensureDatabaseInitialized']>,
     table: string,
-    knownColumns?: readonly ColumnMetadata[]
+    knownColumns?: readonly ColumnMetadata[],
+    refuseShadowTables = false
   ): Promise<TableIdentity> {
     const metadata = await dbOps.executeQuery(
       `SELECT "type", "wr" FROM pragma.pragma_table_list ` +
@@ -429,6 +480,10 @@ export class HostBridge implements ToastService {
     );
     if ((metadata[0]?.rows.length ?? 0) === 0) {
       throw new Error(`Table not found: ${table}`);
+    }
+    if (refuseShadowTables) {
+      const reason = await shadowTableReason(dbOps, table, metadata[0].rows[0][0]);
+      if (reason) throw new Error(reason);
     }
     const kind = classifyTableIdentity(metadata[0].rows[0][0], metadata[0].rows[0][1]);
     if (!kind) throw new Error(`Table not found: ${table}`);
@@ -537,6 +592,22 @@ export class HostBridge implements ToastService {
   }
 
   /**
+   * One engine call of an edit of `object`: where the engine stopped it at
+   * its time limit and rolled it back, the user may run it again without one
+   * (DatabaseDocument.runAgainWithoutEditLimit).
+   */
+  async #edit<T>(object: string, call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (stopped) {
+      const runAgain = (this.document as { runAgainWithoutEditLimit?: DatabaseDocument['runAgainWithoutEditLimit'] }).runAgainWithoutEditLimit;
+      const again = await runAgain?.call(this.document, vsc.l10n.t('The change to {0}', object), stopped, call) as { value: T } | undefined;
+      if (again) return again.value;
+      throw stopped;
+    }
+  }
+
+  /**
    * Update a single cell value.
    */
   async updateCell(table: string, rowId: RecordId, column: string, value: CellValue, _originalValue?: CellValue) {
@@ -554,7 +625,7 @@ export class HostBridge implements ToastService {
     // confirmation work. Inline preview settings are read-only concerns.
     assertCellValueWithinEditLimit(value, editLimitBytes);
 
-    const identity = await this.resolveTableIdentity(dbOps, table);
+    const identity = await this.resolveTableIdentity(dbOps, table, undefined, true);
     const predicate = buildRecordIdentityPredicate(rowId, identity);
     this.assertConnectionGeneration(connectionGeneration);
 
@@ -615,14 +686,14 @@ export class HostBridge implements ToastService {
           throw new Error('Backend does not support guarded oversized-cell replacement');
         }
         try {
-          const updatedRowId = await dbOps.replaceOversizedCell(
+          const updatedRowId = await this.#edit(table, () => dbOps.replaceOversizedCell(
             table,
             rowId,
             column,
             value,
             expected,
             editLimitBytes
-          );
+          ));
           this.assertConnectionGeneration(connectionGeneration);
           const newTargetRowId = updatedRowId ?? rowId;
           // This bounded forward entry is the future file-backed-undo hook: a
@@ -700,7 +771,7 @@ export class HostBridge implements ToastService {
       if ('updateCellBatch' in dbOps) {
         let historyCell: CellUpdateResult | undefined;
         try {
-          [historyCell] = await dbOps.updateCellBatch(
+          [historyCell] = await this.#edit(table, () => dbOps.updateCellBatch(
             table,
             [{
               rowId,
@@ -709,7 +780,7 @@ export class HostBridge implements ToastService {
               operation: prepared.operation
             }],
             editLimitBytes
-          );
+          ));
         } catch (error) {
           // A concurrent writer can make the prior oversized after our
           // metadata read. Re-enter the metadata/confirmation loop rather than
@@ -769,6 +840,7 @@ export class HostBridge implements ToastService {
       Object.values(data),
       DEFAULT_MAX_CELL_EDIT_BYTES
     );
+    await this.assertTableEditable(dbOps, table);
     const modification = {
       label: 'Insert Row',
       description: `Insert row into ${table}`,
@@ -790,12 +862,12 @@ export class HostBridge implements ToastService {
     if (typeof dbOps.insertRowWithHistory !== 'function') {
       throw new Error('Backend does not support guarded row insertion history');
     }
-    const insertedRow = await dbOps.insertRowWithHistory(
+    const insertedRow = await this.#edit(table, () => dbOps.insertRowWithHistory!(
       table,
       data,
       editLimitBytes,
       undoMemoryLimitBytes - baseMemoryBytes
-    );
+    ));
     this.assertConnectionGeneration(connectionGeneration);
     const rowId = insertedRow.rowId;
 
@@ -821,6 +893,7 @@ export class HostBridge implements ToastService {
       throw new Error("Document is read-only");
     }
     rowIds.forEach(assertMutableRecordId);
+    await this.assertTableEditable(dbOps, table);
 
     const modification = {
       label: 'Delete Rows',
@@ -843,11 +916,11 @@ export class HostBridge implements ToastService {
     if (!('deleteRows' in dbOps)) {
       throw new Error("Backend does not support deleteRows");
     }
-    const deletedRowsData = await dbOps.deleteRows(
+    const deletedRowsData = await this.#edit(table, () => dbOps.deleteRows(
       table,
       rowIds,
       undoMemoryLimitBytes - baseMemoryBytes
-    );
+    ));
     this.assertConnectionGeneration(connectionGeneration);
 
     // Fire edit event
@@ -872,6 +945,7 @@ export class HostBridge implements ToastService {
     if (this.isReadOnly) {
       throw new Error("Document is read-only");
     }
+    await this.assertTableEditable(dbOps, table);
 
     // Check for dependent indexes before deletion
     let dependentIndexes: string[] = [];
@@ -889,12 +963,15 @@ export class HostBridge implements ToastService {
       confirmedSchemaState = await runReadSnapshot(dbOps, async snapshotOps => {
         const tableInfo = await snapshotOps.getTableInfo(table);
         const identity = await this.resolveTableIdentity(snapshotOps, table, tableInfo);
-        return this.captureColumnDropTableState(
+        const state = await this.captureColumnDropTableState(
           snapshotOps,
           table,
           tableInfo,
           identity
         );
+        // Before the confirmation: a drop that cannot run is not offered.
+        assertDropNamesWritable(table, columns, tableInfo, state, dependentIndexes);
+        return state;
       });
       const indexList = dependentIndexes.join(', ');
       const message = vsc.l10n.t(
@@ -940,6 +1017,21 @@ export class HostBridge implements ToastService {
           'while the confirmation was open'
         );
       }
+      // The table's schema text must read back exactly.
+      assertColumnDropTableTextExact(
+        table,
+        stateBefore,
+        (await snapshotOps.executeQuery(COLUMN_DROP_TABLE_TEXT_SQL, [table, table]))[0]?.rows ?? [],
+        'delete columns'
+      );
+      assertColumnDropTableAlterable(table, stateBefore.tableSql);
+      // A column whose name is not valid UTF-8 is read by its place: SQL text
+      // cannot name it. Undo finds a row by its key's values, read by name.
+      const namedByPlace = stateBefore.columns.some(hasStoredBytes);
+      if (stateBefore.identity.kind === 'primaryKey' && stateBefore.identity.columns.some(column => hasStoredBytes(column.identifier))) {
+        throw new Error(`Cannot delete columns on ${table}: the name of a key column is not valid UTF-8`);
+      }
+      assertDropNamesWritable(table, columns, tableInfoBefore, stateBefore, dependentIndexes);
       const colMap = new Map(tableInfoBefore.map(column => [
         column.identifier,
         // An empty declared type is meaningful in SQLite: staging it as TEXT
@@ -949,6 +1041,23 @@ export class HostBridge implements ToastService {
       for (const column of columns) {
         if (!colMap.has(column)) {
           throw new Error(`Column not found in ${table}: ${column}`);
+        }
+      }
+      // Undo puts every row back through the table's own definition, which a
+      // NOT NULL column holding NULL refuses. SQLite reads "x IS NULL" on such
+      // a column as false, so the test is typeof().
+      const required = tableInfoBefore.flatMap((column, place) => column.isRequired && !column.isGenerated
+        ? [`typeof(${namedByPlace ? `c${place}` : escapeIdentifier(column.identifier)}) = 'null'`]
+        : []);
+      const rows = namedByPlace
+        ? `WITH s(${tableInfoBefore.map((_, place) => `c${place}`).join(', ')}) AS (SELECT * FROM ${escapeMainIdentifier(table)}) SELECT 1 FROM s`
+        : `SELECT 1 FROM ${escapeMainIdentifier(table)}`;
+      for (let start = 0; start < required.length; start += 100) {
+        const found = await snapshotOps.executeQuery(
+          `${rows} WHERE ${required.slice(start, start + 100).join(' OR ')} LIMIT 1`
+        );
+        if (found[0]?.rows.length) {
+          throw new Error(`Cannot delete columns on ${table}: a NOT NULL column holds NULL, so the deletion could not be undone`);
         }
       }
 
@@ -1044,14 +1153,27 @@ export class HostBridge implements ToastService {
       }));
       // Defend the DDL boundary even if a backend returns malformed aggregate
       // metadata. This exact check still runs before deleteColumns' savepoint.
-      if (estimateUndoMemoryBytes({
+      const entryBytes = estimateUndoMemoryBytes({
         ...modificationShape,
         deletedColumns: deletedColumnsData
-      }) > undoMemoryLimitBytes) {
+      });
+      if (entryBytes > undoMemoryLimitBytes) {
         throw new Error(
           `Column-drop undo snapshot exceeds the ${undoMemoryLimitBytes}-byte memory budget; ` +
           'drop fewer columns or rows, or increase sqliteExplorer.maxUndoMemory.'
         );
+      }
+      // The table's statistics are recorded only in what the entry leaves of
+      // the budget, so they never refuse a drop: those that do not fit are
+      // computed again by the undo.
+      const statistics = await readColumnDropStatistics(snapshotOps, table, undoMemoryLimitBytes - entryBytes);
+      if (statistics === 'recompute') stateBefore.recomputeStatistics = true;
+      else if (statistics) {
+        stateBefore.statistics = statistics;
+        if (estimateUndoMemoryBytes({ ...modificationShape, deletedColumns: deletedColumnsData }) > undoMemoryLimitBytes) {
+          delete stateBefore.statistics;
+          stateBefore.recomputeStatistics = true;
+        }
       }
       return { stateBefore, deletedColumnsData };
     });
@@ -1061,12 +1183,12 @@ export class HostBridge implements ToastService {
     let stateAfter: ColumnDropTableState;
     if ('deleteColumns' in dbOps) {
       // Pass dependent indexes to be dropped first if user confirmed
-      stateAfter = await dbOps.deleteColumns(
+      stateAfter = await this.#edit(table, () => dbOps.deleteColumns(
         table,
         columns,
         dependentIndexes.length > 0 ? dependentIndexes : undefined,
         stateBefore
-      );
+      ));
     } else {
       throw new Error("Backend does not support deleteColumns");
     }
@@ -1099,7 +1221,7 @@ export class HostBridge implements ToastService {
 
     let tableCreateSnapshot: ColumnDropTableState;
     if ('createTable' in dbOps) {
-      tableCreateSnapshot = options === undefined ? await dbOps.createTable(table, columns) : await dbOps.createTable(table, columns, options);
+      tableCreateSnapshot = await this.#edit(table, () => options === undefined ? dbOps.createTable(table, columns) : dbOps.createTable(table, columns, options));
     } else {
       throw new Error("Backend does not support createTable");
     }
@@ -1172,7 +1294,7 @@ export class HostBridge implements ToastService {
     }
 
     this.assertConnectionGeneration(connectionGeneration);
-    const definition = await dbOps.createView(view, selectSql);
+    const definition = await this.#edit(view, () => dbOps.createView(view, selectSql));
     this.assertConnectionGeneration(connectionGeneration);
     this.document.recordExternalModification({
       label: 'Create View',
@@ -1227,13 +1349,13 @@ export class HostBridge implements ToastService {
     }
 
     this.assertConnectionGeneration(connectionGeneration);
-    const result = await dbOps.editView(
+    const result = await this.#edit(view, () => dbOps.editView(
       view,
       selectSql,
       preserveTriggers,
       expectedSql,
       triggerSnapshot
-    );
+    ));
     this.assertConnectionGeneration(connectionGeneration);
     this.document.recordExternalModification({
       label: 'Edit View',
@@ -1276,11 +1398,11 @@ export class HostBridge implements ToastService {
 
       try {
         this.assertConnectionGeneration(connectionGeneration);
-        const definition = await dbOps.dropView(
+        const definition = await this.#edit(view, () => dbOps.dropView(
           view,
           current.sql,
           current.triggers
-        );
+        ));
         this.assertConnectionGeneration(connectionGeneration);
         this.document.recordExternalModification({
           label: 'Drop View',
@@ -1321,6 +1443,7 @@ export class HostBridge implements ToastService {
     updates.forEach(update => assertMutableRecordId(update.rowId));
 
     if (updates.length === 0) return;
+    await this.assertTableEditable(dbOps, table);
     const editLimitBytes = assertCellValuesWithinEditLimit(
       updates.map(update => update.value),
       DEFAULT_MAX_CELL_EDIT_BYTES
@@ -1362,12 +1485,12 @@ export class HostBridge implements ToastService {
     }
 
     this.assertConnectionGeneration(connectionGeneration);
-    const historyCells = await dbOps.updateCellBatch(
+    const historyCells = await this.#edit(table, () => dbOps.updateCellBatch(
       table,
       updates,
       editLimitBytes,
       undoMemoryLimitBytes - baseMemoryBytes
-    );
+    ));
     this.assertConnectionGeneration(connectionGeneration);
 
     // Fire batch edit event
@@ -1397,6 +1520,7 @@ export class HostBridge implements ToastService {
       throw new Error("Document is read-only");
     }
 
+    await this.assertTableEditable(dbOps, table);
     const columnAddBeforeSnapshot = await runReadSnapshot(dbOps, async snapshotOps => {
       const tableInfo = await snapshotOps.getTableInfo(table);
       const identity = await this.resolveTableIdentity(snapshotOps, table, tableInfo);
@@ -1406,13 +1530,13 @@ export class HostBridge implements ToastService {
 
     let columnAddSnapshot: ColumnDropTableState;
     if ('addColumn' in dbOps) {
-      columnAddSnapshot = await dbOps.addColumn(
+      columnAddSnapshot = await this.#edit(table, () => dbOps.addColumn(
         table,
         column,
         type,
         defaultValue,
         columnAddBeforeSnapshot
-      );
+      ));
     } else {
       throw new Error("Backend does not support addColumn");
     }
@@ -1530,6 +1654,10 @@ export class HostBridge implements ToastService {
       && await dbOps.engineKind === 'wasm';
     if (!trackPersistentWasmChange) {
       await dbOps.setPragma(pragma, value);
+      if (pragma === 'foreign_keys' && await dbOps.engineKind === 'wasm') {
+        // Edits from here on are marked with it for a hot-exit replay.
+        this.document.noteForeignKeys(Number((await dbOps.getPragmas()).foreign_keys) === 1);
+      }
       return;
     }
     if (!('getPragmas' in dbOps)) {
@@ -2269,6 +2397,7 @@ export class HostBridge implements ToastService {
         `(${DEFAULT_MAX_CELL_EDIT_BYTES} bytes).`
       );
     }
+    checkBeforeReading(uri, stat, 'read into a cell');
 
     const bytes = await vsc.workspace.fs.readFile(uri);
     // The provider may change the resource between stat and read. Retain an
@@ -2332,6 +2461,7 @@ export class HostBridge implements ToastService {
         if (stat.size > DEFAULT_MAX_CELL_EDIT_BYTES) {
             throw new CellEditPolicyError('blob', stat.size, DEFAULT_MAX_CELL_EDIT_BYTES);
         }
+        checkBeforeReading(uri, stat, 'read into a cell');
         const data = await vsc.workspace.fs.readFile(uri);
         assertCellValueWithinEditLimit(data, DEFAULT_MAX_CELL_EDIT_BYTES);
         return {

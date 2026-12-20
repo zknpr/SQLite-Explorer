@@ -6,7 +6,7 @@
  */
 
 import * as vsc from 'vscode';
-import { hash64, maskSensitiveData } from './helpers';
+import { maskSensitiveData } from './helpers';
 import type {
     DatabaseOperations,
     CellValue,
@@ -32,6 +32,7 @@ import type {
     CellReadTarget,
     OversizedCellMetadata,
     DatabaseWriteResult,
+    SaveDestination,
     ColumnDropTableState
 } from './core/types';
 import { escapeIdentifier } from './core/sql-utils';
@@ -42,8 +43,6 @@ type DatabaseMethodName = Exclude<{
     [K in keyof DatabaseOperations]: DatabaseOperations[K] extends (...args: never[]) => unknown ? K : never
 }[keyof DatabaseOperations], undefined | 'runReadSnapshot'> & keyof DatabaseOperations;
 
-const MAX_INLINE_LOG_IDENTITY_CHARS = 160;
-const LOG_IDENTITY_PREVIEW_CHARS = 48;
 const MAX_DELETE_LOG_IDENTITIES = 8;
 
 export class LoggingDatabaseOperations implements DatabaseOperations {
@@ -109,13 +108,17 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
         return String(value);
     }
 
-    private async formatRecordId(rowId: RecordId): Promise<string> {
+    // A string identity (a WITHOUT ROWID row's key, or a rowid past 2^53) is
+    // logged by its length only.
+    private formatRecordId(rowId: RecordId): string {
         if (typeof rowId === 'number') return String(rowId);
-        if (rowId.length <= MAX_INLINE_LOG_IDENTITY_CHARS) return JSON.stringify(rowId);
+        return `[identity length=${rowId.length}]`;
+    }
 
-        const digest = await hash64(rowId);
-        const preview = `${rowId.slice(0, LOG_IDENTITY_PREVIEW_CHARS)}…`;
-        return `[identity length=${rowId.length} sha256=${digest} preview=${JSON.stringify(preview)}]`;
+    // Only the number of bound values is logged.
+    private boundValuesNote(params: readonly unknown[] | undefined): string {
+        if (!params || params.length === 0) return '';
+        return ` -- ${params.length} bound value${params.length === 1 ? '' : 's'}`;
     }
 
     // Constrain T to only callable (function) members of DatabaseOperations,
@@ -155,8 +158,7 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
         signal?: AbortSignal
     ): Promise<QueryResultSet[]> {
         const isWrite = /^(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|BEGIN|COMMIT|ROLLBACK)/i.test(sql.trim());
-        const paramStr = params && params.length > 0 ? ` -- params: [${params.map(p => this.sanitizeValue(p)).join(', ')}]` : '';
-        this.log(`${sql}${paramStr}`, isWrite);
+        this.log(`${sql}${this.boundValuesNote(params)}`, isWrite);
         return this.wrapped.executeQuery(sql, params, signal);
     }
 
@@ -234,13 +236,13 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
         patch?: string,
         maxEditValueBytes?: number
     ): Promise<RecordId | void> {
-        // Reconstruct SQL for logging
-        const loggedRowId = await this.formatRecordId(rowId);
+        // Reconstruct the statement's shape for logging; the value and patch are not logged.
+        const loggedRowId = this.formatRecordId(rowId);
         let sql;
         if (patch) {
-            sql = `UPDATE ${escapeIdentifier(table)} SET ${escapeIdentifier(column)} = json_patch(${escapeIdentifier(column)}, ${this.sanitizeValue(patch)}) WHERE identity = ${loggedRowId}`;
+            sql = `UPDATE ${escapeIdentifier(table)} SET ${escapeIdentifier(column)} = json_patch(${escapeIdentifier(column)}, ?) WHERE identity = ${loggedRowId}`;
         } else {
-            sql = `UPDATE ${escapeIdentifier(table)} SET ${escapeIdentifier(column)} = ${this.sanitizeValue(value)} WHERE identity = ${loggedRowId}`;
+            sql = `UPDATE ${escapeIdentifier(table)} SET ${escapeIdentifier(column)} = ? WHERE identity = ${loggedRowId}`;
         }
         this.log(sql, true);
         return this.wrapped.updateCell(table, rowId, column, value, patch, maxEditValueBytes);
@@ -280,8 +282,8 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
             sql = `INSERT INTO ${escapeIdentifier(table)} DEFAULT VALUES`;
         } else {
             const colNames = columns.map(escapeIdentifier).join(', ');
-            // Use sanitizeValue for logging values
-            const values = columns.map(c => this.sanitizeValue(data[c])).join(', ');
+            // The values are not logged: one placeholder per column.
+            const values = columns.map(() => '?').join(', ');
             sql = `INSERT INTO ${escapeIdentifier(table)} (${colNames}) VALUES (${values})`;
         }
         this.log(sql, true);
@@ -299,7 +301,7 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
             ? `INSERT INTO ${escapeIdentifier(table)} DEFAULT VALUES`
             : `INSERT INTO ${escapeIdentifier(table)} ` +
               `(${columns.map(escapeIdentifier).join(', ')}) VALUES (` +
-              `${columns.map(column => this.sanitizeValue(data[column])).join(', ')})`;
+              `${columns.map(() => '?').join(', ')})`;
         this.log(sql, true);
         if (typeof this.wrapped.insertRowWithHistory !== 'function') {
             throw new Error('Backend does not support guarded row insertion history');
@@ -344,9 +346,7 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
         rowIds: RecordId[],
         maxUndoSnapshotBytes?: number
     ): Promise<DeletedRow[]> {
-        const displayedIds = await Promise.all(
-            rowIds.slice(0, MAX_DELETE_LOG_IDENTITIES).map(rowId => this.formatRecordId(rowId))
-        );
+        const displayedIds = rowIds.slice(0, MAX_DELETE_LOG_IDENTITIES).map(rowId => this.formatRecordId(rowId));
         const omitted = rowIds.length - displayedIds.length;
         const sql =
             `DELETE FROM ${escapeIdentifier(table)} WHERE identity IN (${displayedIds.join(', ')}) ` +
@@ -507,7 +507,7 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
 
     async fetchTableData(table: string, options: TableQueryOptions): Promise<QueryResultSet> {
         const { sql, params } = buildSelectQuery(table, options);
-        const paramStr = params && params.length > 0 ? ` -- params: [${params.map(p => this.sanitizeValue(p)).join(', ')}]` : '';
+        const paramStr = this.boundValuesNote(params);
         // The engine resolves keyset requests itself (identity lookup +
         // anchor validation), so this preview can only show the OFFSET shape.
         const keysetStr = options.keyset ? ` -- keyset ${options.keyset.mode} requested; OFFSET shape shown` : '';
@@ -517,8 +517,7 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
 
     async fetchTableCount(table: string, options: TableCountOptions): Promise<TableCountResult> {
         const { sql, params } = buildCountQuery(table, options);
-        const paramStr = params && params.length > 0 ? ` -- params: [${params.map(p => this.sanitizeValue(p)).join(', ')}]` : '';
-        this.log(`${sql}${paramStr}`, false);
+        this.log(`${sql}${this.boundValuesNote(params)}`, false);
         return this.wrapped.fetchTableCount(table, options);
     }
 
@@ -548,14 +547,16 @@ export class LoggingDatabaseOperations implements DatabaseOperations {
 
     async writeToFile(
         path: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        expected?: SaveDestination
     ): Promise<DatabaseWriteResult | void> {
         return this.logAndDelegate(
             `Writing to file: ${path}`,
             true,
             'writeToFile',
             path,
-            signal
+            signal,
+            expected
         );
     }
 }

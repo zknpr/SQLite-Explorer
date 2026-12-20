@@ -4,6 +4,7 @@ import type {
   CellValue,
   ColumnDropSnapshot,
   ColumnDropTableState,
+  QueryResultSet,
   RecordId,
   StoredCellState,
   TableIdentity
@@ -15,15 +16,25 @@ import { qualifyMainCreateIndexSql } from './schema-ddl';
 import { escapeIdentifier, escapeMainIdentifier, validateSqlType } from './sql-utils';
 import { qualifyMainCreateTriggerSql } from './view-utils';
 
-/** Read the table DDL plus every persistent index/trigger owned by it. */
+/**
+ * Read the table DDL plus every persistent index/trigger owned by it, each
+ * name and definition also as the bytes the file stores, then the table's
+ * column names as stored, in their order.
+ */
 export const COLUMN_DROP_TABLE_STATE_SQL = `
-SELECT type, name, sql
-FROM main.sqlite_schema
-WHERE (type = 'table' AND name = ? COLLATE NOCASE)
-   OR (tbl_name = ? COLLATE NOCASE
-       AND type IN ('index', 'trigger')
-       AND sql IS NOT NULL)
-ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, name`;
+SELECT * FROM (
+  SELECT type, name, sql, CAST(type AS BLOB), CAST(name AS BLOB), CAST(sql AS BLOB), NULL AS cid
+  FROM main.sqlite_schema
+  WHERE (type = 'table' AND name = ?1 COLLATE NOCASE)
+     OR (tbl_name = ?2 COLLATE NOCASE
+         AND type IN ('index', 'trigger')
+         AND sql IS NOT NULL)
+  UNION ALL
+  SELECT 'column', name, NULL, CAST('column' AS BLOB), CAST(name AS BLOB), NULL, cid
+  FROM pragma.pragma_table_xinfo(?1, 'main')
+  WHERE hidden <> 1
+)
+ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END, cid, name`;
 
 /** Bound host memory while comparing the pre/post rebuild violation multiset. */
 export const COLUMN_DROP_FOREIGN_KEY_VIOLATION_LIMIT = 4096;
@@ -480,11 +491,43 @@ export function mapColumnDropTableState(
   if (dataVersion !== undefined && (!Number.isSafeInteger(dataVersion) || dataVersion < 0)) {
     throw new Error(`Unable to capture the data version for ${table}`);
   }
+  // A name or definition as the file stores it, when the row carries its
+  // bytes: undo rebuilds the table from this text and these names, so they
+  // do not depend on how an engine decodes the text it returns.
+  const stored = (row: readonly unknown[], index: 1 | 2): unknown => (
+    row[3] instanceof Uint8Array && row[index + 3] instanceof Uint8Array
+      ? storedText(row[index + 3], row[3] as Uint8Array, false)
+      : row[index]
+  );
+  // The column names as stored: an engine reads a name that is not valid
+  // UTF-8 with U+FFFD in place of its bytes, and undo has to name the column
+  // it had. Both lists are in column order; every name that is valid text
+  // must be the same in both, or no name is replaced.
+  const storedNames = new Map<string, string>();
+  const columnNames = rows.filter(row => row[0] === 'column').map(row => stored(row, 1));
+  if (
+    columnNames.length === columns.length
+    && columnNames.every((name, index) => typeof name === 'string' && (name === columns[index] || hasStoredBytes(name)))
+  ) {
+    columnNames.forEach((name, index) => {
+      if (name !== columns[index]) storedNames.set(columns[index], name as string);
+    });
+  }
+  const storedName = (column: string) => storedNames.get(column) ?? column;
+  columns = columns.map(storedName);
+  generatedColumns = generatedColumns.map(storedName);
+  if (identity.kind === 'primaryKey' && identity.columns.some(column => storedNames.has(column.identifier))) {
+    identity = {
+      ...identity,
+      columns: identity.columns.map(column => ({ ...column, identifier: storedName(column.identifier) }))
+    };
+  }
   const tableRows = rows.filter(row => row[0] === 'table');
+  const tableSql = tableRows.length === 1 ? stored(tableRows[0], 2) : undefined;
   if (
     tableRows.length !== 1
     || tableRows[0][1] !== table
-    || typeof tableRows[0][2] !== 'string'
+    || typeof tableSql !== 'string'
   ) {
     throw new Error(`Unable to capture the table definition for ${table}`);
   }
@@ -492,18 +535,20 @@ export function mapColumnDropTableState(
   const schemaObjects = rows
     .filter(row => row[0] === 'index' || row[0] === 'trigger')
     .map(row => {
-      if (typeof row[1] !== 'string' || typeof row[2] !== 'string') {
+      const identifier = stored(row, 1);
+      const sql = stored(row, 2);
+      if (typeof identifier !== 'string' || typeof sql !== 'string') {
         throw new Error(`Unable to capture a schema object for ${table}`);
       }
       return {
         type: row[0] as 'index' | 'trigger',
-        identifier: row[1],
-        sql: row[2]
+        identifier,
+        sql
       };
     });
 
   return {
-    tableSql: tableRows[0][2],
+    tableSql,
     columns: [...columns],
     ...(generatedColumns.length > 0
       ? { generatedColumns: [...generatedColumns] }
@@ -540,7 +585,7 @@ function sameSchemaObjects(
       const other = right[index];
       return object.type === other.type
         && object.identifier === other.identifier
-        && object.sql === other.sql;
+        && storedDefinition(object.sql) === storedDefinition(other.sql);
     });
 }
 
@@ -558,7 +603,7 @@ export function assertTableSchemaStateCurrent(
     );
   }
   if (
-    expected.tableSql !== current.tableSql
+    storedDefinition(expected.tableSql) !== storedDefinition(current.tableSql)
     || !sameStrings(expected.columns, current.columns)
     || !sameStrings(expected.generatedColumns ?? [], current.generatedColumns ?? [])
     || !sameIdentity(expected.identity, current.identity)
@@ -627,6 +672,12 @@ function validateState(state: ColumnDropTableState, label: string): void {
   if (!state.identity || (state.identity.kind !== 'rowid' && state.identity.kind !== 'primaryKey')) {
     throw new Error(`Invalid ${label} column-drop identity`);
   }
+  if (state.statistics !== undefined && !(Array.isArray(state.statistics) && state.statistics.every(isStatisticsRow))) {
+    throw new Error(`Invalid ${label} column-drop statistics`);
+  }
+  if (state.recomputeStatistics !== undefined && (state.recomputeStatistics !== true || state.statistics !== undefined)) {
+    throw new Error(`Invalid ${label} column-drop statistics`);
+  }
   if (state.identity.kind === 'primaryKey' && state.identity.columns.length === 0) {
     throw new Error(`Invalid ${label} column-drop primary key`);
   }
@@ -645,6 +696,474 @@ function validateState(state: ColumnDropTableState, label: string): void {
     }
     objectNames.add(key);
   }
+}
+
+// A declared type SQLite reads back as itself when it is written bare: ASCII
+// words separated by ASCII whitespace, then at most one size of one or two
+// whole numbers. Other whitespace, a word that does not start with a letter
+// and any other punctuation are written quoted.
+const PLAIN_COLUMN_TYPE =
+  /^[A-Za-z_]\w*(?:[ \t\n\f\r]+[A-Za-z_]\w*)*(?:[ \t\n\f\r]*\([ \t\n\f\r]*\d+[ \t\n\f\r]*(?:,[ \t\n\f\r]*\d+[ \t\n\f\r]*)?\))?$/;
+// SQLite's keywords that are never part of a type name: a column definition
+// ends its type before one, and the ones that start a column constraint would
+// add that constraint. Every other keyword reads as a word of the type.
+const NOT_A_TYPE_WORD =
+  /\b(?:ADD|ALL|ALTER|AND|AS|AUTOINCREMENT|BETWEEN|CASE|CHECK|COLLATE|COMMIT|CONSTRAINT|CREATE|CROSS|DEFAULT|DEFERRABLE|DELETE|DISTINCT|DROP|ELSE|ESCAPE|EXCEPT|EXISTS|FOREIGN|FROM|FULL|GROUP|HAVING|IN|INDEX|INDEXED|INNER|INSERT|INTERSECT|INTO|IS|ISNULL|JOIN|LEFT|LIMIT|NATURAL|NOT|NOTHING|NOTNULL|NULL|ON|OR|ORDER|OUTER|PRIMARY|REFERENCES|RETURNING|RIGHT|SELECT|SET|TABLE|THEN|TO|TRANSACTION|UNION|UNIQUE|UPDATE|USING|VALUES|WHEN|WHERE)\b/i;
+
+/**
+ * The declared type of a column that undo adds back, as SQL. A plain type
+ * name is written as recorded. Any other type is written as one quoted name,
+ * which SQLite reads back as the same type: one it would read otherwise bare
+ * (a keyword, other punctuation, a type of 16 bytes or more that ends in
+ * "always", which SQLite shortens) and one the type check refuses.
+ */
+export function restoredColumnTypeSql(type: string): string {
+  if (typeof type !== 'string' || type === '') validateSqlType(type);
+  if (
+    !PLAIN_COLUMN_TYPE.test(type)
+    || NOT_A_TYPE_WORD.test(type)
+    || (type.length >= 16 && /always$/i.test(type))
+  ) {
+    return escapeIdentifier(type);
+  }
+  validateSqlType(type);
+  return type;
+}
+
+/** The table's rows of sqlite_schema, in one pass over it, as the bytes the file stores. */
+export const COLUMN_DROP_TABLE_TEXT_SQL =
+  "SELECT CAST(type AS BLOB), CAST(name AS BLOB), CAST(sql AS BLOB) FROM main.sqlite_schema WHERE (type = 'table' AND name = ? COLLATE NOCASE) OR (tbl_name = ? COLLATE NOCASE AND type IN ('index', 'trigger') AND sql IS NOT NULL)";
+
+/**
+ * Stored bytes as text in the database encoding, read from an ASCII sample
+ * stored in it. UTF-8 keeps every byte (storedTextFromUtf8). UTF-16 text
+ * that is not valid is undefined, or with `fatal` false has U+FFFD in place.
+ */
+function storedText(bytes: unknown, sample: Uint8Array, fatal = true): string | undefined {
+  if (!(bytes instanceof Uint8Array)) return undefined;
+  // The sample is ASCII, so a 0 byte shows UTF-16, first in big-endian order.
+  if (sample[0] === 0 || sample[1] === 0) {
+    const units = bytes;
+    if (sample[0] === 0) bytes = units.map((_, i) => units[i ^ 1]);
+    try {
+      return new TextDecoder('utf-16le', { fatal, ignoreBOM: true }).decode(bytes as Uint8Array);
+    } catch {
+      return undefined;
+    }
+  }
+  return storedTextFromUtf8(bytes as Uint8Array);
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * UTF-8 bytes as a string that keeps every byte: valid UTF-8 as its
+ * characters, and each other byte b, which is 0x80 or more, as the lone
+ * surrogate U+DC00 + b. Valid UTF-8 never decodes to a surrogate, so the two
+ * cannot be confused (storedTextBytes gives the bytes back).
+ */
+export function storedTextFromUtf8(bytes: Uint8Array): string {
+  try {
+    return strictUtf8.decode(bytes);
+  } catch { /* some bytes are not UTF-8: decode them one by one below */ }
+  let text = '';
+  for (let at = 0; at < bytes.length;) {
+    const lead = bytes[at];
+    const length = lead < 0x80 ? 1 : lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+    let point = length === 1 ? lead : lead & (0xff >> (length + 1));
+    let valid = length > 0 && at + length <= bytes.length;
+    for (let next = 1; valid && next < length; next++) {
+      valid = (bytes[at + next] & 0xc0) === 0x80;
+      point = (point << 6) | (bytes[at + next] & 0x3f);
+    }
+    // No overlong form, no surrogate, nothing past U+10FFFF.
+    if (valid && length > 1) {
+      valid = point >= [0, 0, 0x80, 0x800, 0x10000][length] && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff);
+    }
+    if (valid) {
+      text += String.fromCodePoint(point);
+      at += length;
+    } else {
+      text += String.fromCharCode(0xdc00 + lead);
+      at++;
+    }
+  }
+  return text;
+}
+
+/** Whether a string from storedTextFromUtf8 holds a byte that is not UTF-8. */
+export function hasStoredBytes(text: string): boolean {
+  return /(?<![\uD800-\uDBFF])[\uDC80-\uDCFF]/.test(text);
+}
+
+/** The UTF-8 bytes a string from storedTextFromUtf8 was read from. */
+export function storedTextBytes(text: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let at = 0; at < text.length; at++) {
+    const point = text.codePointAt(at)!;
+    if (point > 0xffff) {
+      bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 0x3f), 0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f));
+      at++;
+    } else if (point >= 0xdc80 && point <= 0xdcff) {
+      bytes.push(point - 0xdc00);
+    } else if (point < 0x80) {
+      bytes.push(point);
+    } else if (point < 0x800) {
+      bytes.push(0xc0 | (point >> 6), 0x80 | (point & 0x3f));
+    } else {
+      // A lone surrogate other than a kept byte is written as three bytes,
+      // as both engines write it.
+      bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f));
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+/**
+ * Refuse a column drop or its undo when the table's rows (COLUMN_DROP_TABLE_TEXT_SQL)
+ * are not valid text in a UTF-16 file (UTF-8 keeps every byte, see
+ * storedTextFromUtf8), or are not the table and the objects the state holds:
+ * undo rebuilds the table from the state's text.
+ */
+export function assertColumnDropTableTextExact(
+  table: string,
+  state: ColumnDropTableState,
+  rows: readonly (readonly unknown[])[],
+  action: string
+): void {
+  const expected = new Map<string, string>(state.schemaObjects.map(object => [`${object.type}\0${object.identifier}`, object.sql]));
+  expected.set(`table\0${table}`, state.tableSql);
+  const exact = rows.length === expected.size && rows.every(([type, storedName, storedSql]) => {
+    if (!(type instanceof Uint8Array)) return false;
+    const name = storedText(storedName, type);
+    const sql = storedText(storedSql, type);
+    const key = `${storedText(type, type)}\0${name}`;
+    const matches = name !== undefined && sql !== undefined && expected.get(key) === sql;
+    expected.delete(key);
+    return matches;
+  });
+  if (!exact) {
+    throw new Error(`Cannot ${action} on ${table}: its schema cannot be read back exactly`);
+  }
+}
+
+// SQLite's tokenizer, as far as the head and the end of a stored CREATE
+// statement need it: spaces, comments (an unterminated one runs to the end),
+// quoted names and strings.
+const SQL_SPACE = /[\t\n\v\f\r ]/;
+function skipTrivia(sql: string, at: number): number {
+  for (;;) {
+    if (SQL_SPACE.test(sql[at] ?? '')) at++;
+    else if (sql.startsWith('--', at)) at = sql.indexOf('\n', at) < 0 ? sql.length : sql.indexOf('\n', at) + 1;
+    else if (sql.startsWith('/*', at)) at = sql.indexOf('*/', at + 2) < 0 ? sql.length : sql.indexOf('*/', at + 2) + 2;
+    else return at;
+  }
+}
+function tokenEnd(sql: string, at: number): number {
+  const close = ({ '"': '"', '`': '`', "'": "'", '[': ']' } as Record<string, string>)[sql[at]];
+  if (close) {
+    for (let index = at + 1; index < sql.length; index++) {
+      if (sql[index] === close) {
+        if (close === ']' || sql[index + 1] !== close) return index + 1;
+        index++;
+      }
+    }
+    return sql.length;
+  }
+  let end = at;
+  while (end < sql.length && /[\w$\u0080-\uffff]/.test(sql[end])) end++;
+  return end > at ? end : at + 1;
+}
+
+/**
+ * A stored CREATE TABLE, INDEX or TRIGGER read as SQLite reads it, up to a
+ * NUL: the prefix SQLite writes for it, where its unqualified name starts,
+ * and where its last token other than a semicolon ends.
+ */
+function storedParts(sql: string): { text: string; kind: string; prefix: string; nameAt: number; end: number } | undefined {
+  const text = sql.split('\0', 1)[0];
+  const tokens: Array<{ at: number; word: string }> = [];
+  let end = 0;
+  for (let at = skipTrivia(text, 0); at < text.length; at = skipTrivia(text, at)) {
+    const next = tokenEnd(text, at);
+    if (tokens.length < 9) tokens.push({ at, word: text.slice(at, next).toUpperCase() });
+    if (text[at] !== ';') end = next;
+    at = next;
+  }
+  let index = tokens[0]?.word === 'CREATE' ? 1 : 0;
+  if (index === 0) return undefined;
+  if (tokens[index]?.word === 'TEMP' || tokens[index]?.word === 'TEMPORARY') index++;
+  const unique = tokens[index]?.word === 'UNIQUE';
+  if (unique) index++;
+  const kind = tokens[index++]?.word ?? '';
+  if (kind !== 'INDEX' && (unique || (kind !== 'TABLE' && kind !== 'TRIGGER'))) return undefined;
+  if (tokens[index]?.word === 'IF') index += 3;
+  if (tokens[index + 1]?.word === '.') index += 2;
+  const name = tokens[index];
+  if (!name || /^[(.;]$/.test(name.word)) return undefined;
+  return { text, kind, prefix: `CREATE ${unique ? 'UNIQUE ' : ''}${kind} `, nameAt: name.at, end };
+}
+
+const utf8Length = (text: string) => new TextEncoder().encode(text).length;
+
+/**
+ * The definition SQLite would store for a stored CREATE statement: its
+ * prefix, then the statement from the unqualified name to its last token.
+ * Two texts with the same form define the same object. A table whose name
+ * does not start 13 bytes in, where SQLite's own text puts it, keeps its
+ * text: ALTER TABLE edits it at offsets that assume that place.
+ */
+function storedDefinition(sql: string): string {
+  const parts = storedParts(sql);
+  if (!parts || (parts.kind === 'TABLE' && utf8Length(parts.text.slice(0, parts.nameAt)) !== 13)) return sql;
+  return parts.prefix + parts.text.slice(parts.nameAt, parts.end);
+}
+
+/**
+ * Refuse a column drop on a table whose stored definition does not have its
+ * name 13 bytes in: SQLite's ALTER TABLE edits the stored text at offsets
+ * that assume it, and would change other bytes than it means to.
+ */
+export function assertColumnDropTableAlterable(table: string, tableSql: string): void {
+  const parts = storedParts(tableSql);
+  if (parts?.kind === 'TABLE' && utf8Length(parts.text.slice(0, parts.nameAt)) !== 13) {
+    throw new Error(`Cannot delete columns on ${table}: its stored definition is not in the form SQLite writes`);
+  }
+}
+
+/** Whether the database has a sqlite_stat1 table. */
+export const STATISTICS_TABLE_SQL = "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'sqlite_stat1'";
+
+/**
+ * The table's sqlite_stat1 rows, which undo's rebuild removes with the
+ * table's indexes. Rows of ANALYZE's shape whose text fits `maxBytes` are
+ * kept as they are; other rows are read by no one, and undo has ANALYZE
+ * compute the table's statistics again ('recompute').
+ */
+export async function readColumnDropStatistics(
+  ops: { executeQuery(sql: string, params?: CellValue[]): Promise<QueryResultSet[]> },
+  table: string,
+  maxBytes: number
+): Promise<ColumnDropTableState['statistics'] | 'recompute'> {
+  const present = await ops.executeQuery(STATISTICS_TABLE_SQL);
+  if (!present[0]?.rows.length) return undefined;
+  // Measured before any row is read: count, stored bytes, and rows of
+  // another shape than ANALYZE writes.
+  const [count, bytes, other] = (await ops.executeQuery(
+    "SELECT count(*), coalesce(sum(octet_length(tbl) + coalesce(octet_length(idx), 0) + octet_length(stat)), 0), " +
+    "coalesce(sum(typeof(tbl) <> 'text' OR typeof(idx) NOT IN ('text', 'null') OR typeof(stat) <> 'text'), 0) " +
+    'FROM main.sqlite_stat1 WHERE tbl = ? COLLATE NOCASE',
+    [table]
+  ))[0]?.rows[0] ?? [0, 0, 0];
+  if (Number(count) === 0) return undefined;
+  // A JS string holds up to two bytes per stored byte.
+  if (Number(other) !== 0 || !(Number(bytes) * 2 <= maxBytes)) return 'recompute';
+  // An index name as the file stores it (storedText), as undo names the index.
+  const rows = ((await ops.executeQuery(
+    "SELECT tbl, idx, stat, CAST(idx AS BLOB), CAST('idx' AS BLOB) FROM main.sqlite_stat1 WHERE tbl = ? COLLATE NOCASE",
+    [table]
+  ))[0]?.rows ?? []).map(([tbl, idx, stat, bytes, sample]) => [
+    tbl,
+    bytes instanceof Uint8Array && sample instanceof Uint8Array ? storedText(bytes, sample, false) ?? idx : idx,
+    stat
+  ]);
+  return rows.every(isStatisticsRow) ? rows as ColumnDropTableState['statistics'] : 'recompute';
+}
+
+function isStatisticsRow(row: unknown): boolean {
+  return Array.isArray(row) && row.length === 3 && typeof row[0] === 'string'
+    && (row[1] === null || typeof row[1] === 'string') && typeof row[2] === 'string';
+}
+
+/**
+ * The first block of 128 private-use characters (U+E000 to U+F8FF) that no
+ * name or definition in the schema uses: undo writes kept bytes as these.
+ */
+export const COLUMN_DROP_STORED_TEXT_BLOCK_SQL = `
+WITH RECURSIVE block(base) AS (SELECT 57344 UNION ALL SELECT base + 128 FROM block WHERE base < 63616)
+SELECT base FROM block WHERE NOT EXISTS (
+  SELECT 1 FROM (SELECT name, sql FROM main.sqlite_schema UNION ALL SELECT name, sql FROM temp.sqlite_schema)
+  WHERE coalesce(name, '') || ' ' || coalesce(sql, '') GLOB '*[' || char(base) || '-' || char(base + 127) || ']*'
+) LIMIT 1`;
+
+/** A string from storedTextFromUtf8 with each kept byte as a character from the block at `base`. */
+function compilableStoredText(text: string, base: number): string {
+  return text.replace(/(?<![\uD800-\uDBFF])[\uDC80-\uDCFF]/g, unit => String.fromCharCode(base + unit.charCodeAt(0) - 0xdc80));
+}
+
+/** A name or definition as a parameter: its bytes when it keeps any (bound through CAST(? AS TEXT)). */
+function storedTextParam(text: string): CellValue {
+  return hasStoredBytes(text) ? storedTextBytes(text) : text;
+}
+
+function compilableState(state: ColumnDropTableState, compilable: (text: string) => string): ColumnDropTableState {
+  return {
+    ...state,
+    tableSql: compilable(state.tableSql),
+    columns: state.columns.map(compilable),
+    ...(state.generatedColumns ? { generatedColumns: state.generatedColumns.map(compilable) } : {}),
+    identity: state.identity.kind === 'primaryKey'
+      ? { ...state.identity, columns: state.identity.columns.map(column => ({ ...column, identifier: compilable(column.identifier) })) }
+      : state.identity,
+    schemaObjects: state.schemaObjects.map(object => ({
+      ...object,
+      identifier: compilable(object.identifier),
+      sql: compilable(object.sql)
+    }))
+  };
+}
+
+function stateKeepsBytes(state: ColumnDropTableState): boolean {
+  return [state.tableSql, ...state.columns, ...state.schemaObjects.flatMap(object => [object.identifier, object.sql])].some(hasStoredBytes);
+}
+
+/** Whether a column-drop undo needs columnDropStoredTextRestore. */
+export function columnDropKeepsStoredText(
+  deletedColumns: readonly { name: string }[],
+  snapshot: ColumnDropSnapshot
+): boolean {
+  return stateKeepsBytes(snapshot.before) || stateKeepsBytes(snapshot.after) || deletedColumns.some(column => hasStoredBytes(column.name));
+}
+
+/**
+ * How an undo restores a table whose schema text holds bytes that are not
+ * UTF-8, which no SQL text an engine passes to SQLite can carry: the table's
+ * rows of sqlite_schema are given the same text with those bytes as other
+ * characters (`enter`, under PRAGMA writable_schema; the tokenizer reads
+ * both as name characters), the restore runs on that text, and `leave`
+ * writes the rows back as the file had them, from their bytes. The indexes
+ * are then rebuilt and the generated columns computed again, from that text.
+ */
+export interface ColumnDropStoredTextRestore {
+  snapshot: ColumnDropSnapshot;
+  deletedColumns: Array<{ name: string; type: string }>;
+  enter: Array<[string, CellValue[]]>;
+  leave: Array<[string, CellValue[]]>;
+}
+
+/**
+ * `block` is COLUMN_DROP_STORED_TEXT_BLOCK_SQL's answer, read before the undo,
+ * so the characters the restore compiles name nothing else. A name that takes
+ * one of them meanwhile makes the undo fail and change nothing.
+ */
+export function columnDropStoredTextRestore<C extends { name: string; type: string }>(
+  table: string,
+  deletedColumns: readonly C[],
+  snapshot: ColumnDropSnapshot,
+  block: unknown
+): ColumnDropStoredTextRestore & { deletedColumns: C[] } {
+  const base = Number(block);
+  if (!Number.isSafeInteger(base) || base < 0xe000 || base > 0xf880 || base % 128 !== 0) {
+    throw new Error(`Cannot undo column drop on ${table}: the schema uses every character the undo could write its text with`);
+  }
+  const compilable = (text: string) => compilableStoredText(text, base);
+  const writable = 'PRAGMA writable_schema = ON';
+  const reset = 'PRAGMA writable_schema = RESET';
+  const tableRow = "type = 'table' AND name = ? COLLATE NOCASE";
+  const enter: Array<[string, CellValue[]]> = [[writable, []]];
+  if (hasStoredBytes(snapshot.after.tableSql)) {
+    enter.push([`UPDATE main.sqlite_schema SET sql = ? WHERE ${tableRow}`, [compilable(snapshot.after.tableSql), table]]);
+  }
+  for (const object of snapshot.after.schemaObjects) {
+    if (!hasStoredBytes(object.identifier) && !hasStoredBytes(object.sql)) continue;
+    enter.push([
+      'UPDATE main.sqlite_schema SET name = ?, sql = ? WHERE type = ? AND name = CAST(? AS TEXT)',
+      [compilable(object.identifier), compilable(object.sql), object.type, storedTextParam(object.identifier)]
+    ]);
+  }
+  enter.push([reset, []]);
+
+  // STORED generated columns hold values computed from the restore's text;
+  // an UPDATE of every row computes them again. The table's triggers are
+  // out of the schema while it runs.
+  const { before } = snapshot;
+  const recompute = (before.generatedColumns?.length ?? 0) > 0 && hasStoredBytes(before.tableSql);
+  const triggers = before.schemaObjects.filter(object => object.type === 'trigger');
+  const leave: Array<[string, CellValue[]]> = [[writable, []]];
+  if (recompute) {
+    for (const trigger of triggers) {
+      leave.push(["DELETE FROM main.sqlite_schema WHERE type = 'trigger' AND name = ?", [compilable(trigger.identifier)]]);
+    }
+  }
+  if (hasStoredBytes(before.tableSql)) {
+    leave.push([`UPDATE main.sqlite_schema SET sql = CAST(? AS TEXT) WHERE ${tableRow}`, [storedTextBytes(before.tableSql), table]]);
+  }
+  for (const object of before.schemaObjects) {
+    if (recompute && object.type === 'trigger') continue;
+    if (!hasStoredBytes(object.identifier) && !hasStoredBytes(object.sql)) continue;
+    leave.push([
+      'UPDATE main.sqlite_schema SET name = CAST(? AS TEXT), sql = CAST(? AS TEXT) WHERE type = ? AND name = ?',
+      [storedTextParam(object.identifier), storedTextParam(object.sql), object.type, compilable(object.identifier)]
+    ]);
+  }
+  leave.push([reset, []]);
+  if (recompute) {
+    const escapedTable = escapeMainIdentifier(table);
+    if (before.identity.kind === 'rowid') {
+      const taken = new Set(before.columns.map(column => column.toLowerCase()));
+      const alias = ['rowid', '_rowid_', 'oid'].find(name => !taken.has(name));
+      if (!alias) throw new Error(`Cannot undo column drop on ${table}: no name reaches its rowid`);
+      leave.push([`UPDATE ${escapedTable} SET ${alias} = ${alias}`, []]);
+    } else {
+      // Every column by its place: the names are the file's own bytes again.
+      const generated = new Set(before.generatedColumns);
+      const places = before.columns.map((_, index) => `c${index}`);
+      const stored = places.filter((_, index) => !generated.has(before.columns[index]));
+      leave.push([
+        `WITH s(${places.join(', ')}) AS (SELECT * FROM ${escapedTable}) INSERT OR REPLACE INTO ${escapedTable} SELECT ${stored.join(', ')} FROM s`,
+        []
+      ]);
+    }
+    leave.push([writable, []]);
+    for (const trigger of triggers) {
+      leave.push([
+        `INSERT INTO main.sqlite_schema (type, name, tbl_name, rootpage, sql) SELECT 'trigger', CAST(? AS TEXT), name, 0, CAST(? AS TEXT) FROM main.sqlite_schema WHERE ${tableRow}`,
+        [storedTextParam(trigger.identifier), storedTextParam(trigger.sql), table]
+      ]);
+    }
+    leave.push([reset, []]);
+  }
+  leave.push([`REINDEX ${escapeMainIdentifier(table)}`, []]);
+  return {
+    snapshot: { ...snapshot, before: compilableState(snapshot.before, compilable), after: compilableState(snapshot.after, compilable) },
+    deletedColumns: deletedColumns.map(column => ({ ...column, name: compilable(column.name) })),
+    enter,
+    leave
+  };
+}
+
+/**
+ * A stored definition as one statement to run: SQLite reads it up to a NUL,
+ * and a stored text may end in its own semicolon (nothing may follow that
+ * semicolon in a schema SQLite opens). SQLite stores the text it runs without
+ * the semicolon, which storedDefinition reads as the same definition.
+ */
+function definitionToRun(sql: string): string {
+  const text = sql.split('\0', 1)[0];
+  return text.endsWith(';') ? text.slice(0, -1) : text;
+}
+
+/**
+ * Statements that put a table's sqlite_stat1 rows back: the recorded rows, or
+ * ANALYZE of the table where they were not recorded. A database whose
+ * sqlite_stat1 table is gone by then (`statisticsTablePresent`, read with
+ * STATISTICS_TABLE_SQL in the undo's transaction) gets none: its statistics
+ * were removed after the drop.
+ */
+export function columnDropStatisticsRestore(
+  table: string,
+  state: ColumnDropTableState,
+  statisticsTablePresent: boolean
+): Array<[string, CellValue[]]> {
+  if (!statisticsTablePresent) return [];
+  if (state.recomputeStatistics) return [[`ANALYZE main.${escapeIdentifier(table)}`, []]];
+  return state.statistics ? [
+    ['DELETE FROM main.sqlite_stat1 WHERE tbl = ? COLLATE NOCASE', [table]],
+    ...state.statistics.map((row): [string, CellValue[]] => [
+      'INSERT INTO main.sqlite_stat1 (tbl, idx, stat) VALUES (?, CAST(? AS TEXT), ?)',
+      [row[0], row[1] === null ? null : storedTextParam(row[1]), row[2]]
+    ])
+  ] : [];
 }
 
 /**
@@ -675,7 +1194,6 @@ export function buildColumnDropRestorePlan(
     if (!column || typeof column.name !== 'string' || column.name === '' || deletedNames.has(column.name)) {
       throw new Error(`Invalid deleted column history for ${table}`);
     }
-    if (column.type !== '') validateSqlType(column.type);
     deletedNames.add(column.name);
   }
   const expectedAfterColumns = snapshot.before.columns.filter(column => !deletedNames.has(column));
@@ -713,22 +1231,22 @@ export function buildColumnDropRestorePlan(
 
   return {
     stageColumns: deletedColumns.map(column => {
-      const declaredType = column.type === '' ? '' : ` ${column.type}`;
+      const declaredType = column.type === '' ? '' : ` ${restoredColumnTypeSql(column.type)}`;
       return `ALTER TABLE ${escapedTable} ADD COLUMN ${escapeIdentifier(column.name)}${declaredType}`;
     }),
     dropCurrentSchemaObjects: snapshot.after.schemaObjects.map(object => (
       `DROP ${object.type.toUpperCase()} main.${escapeIdentifier(object.identifier)}`
     )),
     renameCurrentTable: `ALTER TABLE ${escapedTable} RENAME TO ${escapedRenameTarget}`,
-    createOriginalTable: snapshot.before.tableSql,
+    createOriginalTable: definitionToRun(snapshot.before.tableSql),
     copyRows:
       `INSERT OR ABORT INTO ${escapedTable} (${copyColumns.join(', ')}) ` +
       `SELECT ${copyColumns.join(', ')} FROM ${escapedStagingTable}`,
     dropStagingTable: `DROP TABLE ${escapedStagingTable}`,
     restoreSchemaObjects: snapshot.before.schemaObjects.map(object => (
       object.type === 'index'
-        ? qualifyMainCreateIndexSql(object.sql, object.identifier)
-        : qualifyMainCreateTriggerSql(object.sql, object.identifier)
+        ? qualifyMainCreateIndexSql(definitionToRun(object.sql), object.identifier)
+        : qualifyMainCreateTriggerSql(definitionToRun(object.sql), object.identifier)
     ))
   };
 }

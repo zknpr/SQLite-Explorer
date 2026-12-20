@@ -98,6 +98,7 @@ function loadDesktopWorkerFactory(options: {
         Worker: class {
           postMessage() {}
           on() {}
+          once() {}
           terminate() {}
         }
       };
@@ -145,6 +146,7 @@ function makeFileUri(scheme: string, filePath: string) {
 interface RoutingResult {
   config: DatabaseInitConfig | undefined;
   isReadOnly: boolean | undefined;
+  file?: string;
   error: Error | undefined;
   toasts: string[];
   outputLines: string[];
@@ -230,6 +232,7 @@ async function connectDesktop(options: {
     try {
       const connection = await bundle.establishConnection(fileUri, 'big.db');
       result.isReadOnly = connection.isReadOnly ?? false;
+      result.file = connection.file;
     } catch (error) {
       result.error = error as Error;
     }
@@ -264,6 +267,17 @@ describe('desktop workerFactory paged routing', () => {
       undefined,
       'normal extension opens must keep the worker-owned production default'
     );
+  });
+
+  it('passes on the file the worker read', async () => {
+    const result = await connectDesktop({
+      fileSize: 128 * 1024,
+      maxFileSizeBytes: 200 * MB,
+      walSize: null,
+      initResult: { isReadOnly: false, storage: 'memory', file: '7:42' }
+    });
+    assert.strictEqual(result.error, undefined);
+    assert.strictEqual(result.file, '7:42');
   });
 
   it('propagates a writable paged result without a read-only downgrade warning', async () => {

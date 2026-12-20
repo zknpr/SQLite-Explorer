@@ -18,6 +18,10 @@ import type { CellValue, RecordId } from './types';
  * @returns Safely escaped identifier wrapped in double quotes
  */
 export function escapeIdentifier(identifier: string): string {
+  // Only a string is escaped; any other value is refused.
+  if (typeof identifier !== 'string') {
+    throw new TypeError('SQL identifier must be a string');
+  }
   // History SQL escapes each column once per row; skip the replace when there
   // is no quote to double.
   return identifier.includes('"')

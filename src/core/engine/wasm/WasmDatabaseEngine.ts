@@ -1,5 +1,6 @@
 import { prepareReadQuery, buildReadTransport, decodeReadTransport, queryPlanRequest, decodeQueryPlan, SQL_RESULT_ROWS, SQL_MAX_COLUMNS } from '../../sql-workspace';
 import { isReadStatement } from '../../read-statement';
+import { NO_EDIT_LIMIT_MS, editCallScope, outsideEditCall } from '../../edit-limit';
 /**
  * WebAssembly-based SQLite database engine (sql.js).
  *
@@ -40,6 +41,7 @@ import type {
   CellTextEncoding,
   OversizedCellMetadata,
   DatabaseWriteResult,
+  SaveDestination,
   ColumnDropTableState,
   StoredCellState
 } from '../../types';
@@ -86,7 +88,9 @@ import {
   CellHistoryConflictError,
   LegacyCellHistoryError,
   parseStoredCellState,
+  storedCellHoldsWrite,
   storedCellStatesEqual,
+  storedIntegerOfRecordedReal,
   type StoredCellSqlFragment
 } from '../../cell-history';
 import {
@@ -99,6 +103,13 @@ import {
   RowHistoryConflictError,
   rowHistoryStates
 } from '../../row-history';
+import {
+  assertWebviewTransportPayload,
+  MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+  MAX_WEBVIEW_BINARY_VALUE_BYTES,
+  WEBVIEW_TRANSPORT_SURFACES,
+  WebviewPayloadLimitError
+} from '../../webview-transport';
 import {
   buildExactNumericTextQuery,
   buildRowIdExactRealTextQueries,
@@ -134,6 +145,7 @@ import {
 } from '../../cell-pack';
 import { getNodeFs } from '../../platform/fs';
 import { assertDatabaseFileGenerationCurrent, writeDatabaseSnapshotAtomically, type DatabaseFileGeneration } from '../../../atomicDatabaseWrite';
+import type { HeldFolder } from '../../../folderAccess';
 import { VIEW_SOURCE_CHANGED_MESSAGE } from '../../view-utils';
 import {
   buildCappedCountProbeSql,
@@ -146,6 +158,8 @@ import {
   shouldAnswerCountWithUpperBound
 } from '../../paged-count';
 import {
+  assertDeleteChangedOnlyItsRows,
+  assertUpdateChangedOnlyItsRows,
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
   assertNoUntrackedMutationPrograms,
@@ -158,11 +172,13 @@ import {
   buildRecordIdentityPredicate,
   buildUpdateTriggerProbeSql,
   buildTableIdentityMap,
+  shadowTablesOf,
   classifyTableIdentity,
   encodePrimaryKeyRecordId,
   isPrimaryKeyRecordId,
   MAIN_TABLE_ROOT_PAGE_SQL,
   parseMainTableRootPage,
+  parseTotalChanges,
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
   TABLE_IDENTITY_METADATA_SQL,
@@ -190,6 +206,8 @@ import {
   buildCreateViewTriggerSql,
   buildCreateViewSql,
   extractViewColumnListSql,
+  viewColumnListToKeep,
+  VIEW_COLUMN_NAMES_SQL,
   extractViewSelectSql,
   escapeMainViewIdentifier,
   explainIncludesTriggerProgram,
@@ -234,6 +252,12 @@ import {
 import {
   assertNoNewColumnDropForeignKeyViolations,
   assertColumnDropTableStateCurrent,
+  assertColumnDropTableTextExact,
+  columnDropStatisticsRestore,
+  STATISTICS_TABLE_SQL,
+  columnDropKeepsStoredText,
+  columnDropStoredTextRestore,
+  COLUMN_DROP_STORED_TEXT_BLOCK_SQL,
   assertTableSchemaStateCurrent,
   buildColumnDropRestorePlan,
   captureColumnDropForeignKeyBaseline,
@@ -241,10 +265,12 @@ import {
   COLUMN_DROP_FOREIGN_KEY_VIOLATION_BYTES_LIMIT,
   COLUMN_DROP_FOREIGN_KEY_VIOLATION_LIMIT,
   COLUMN_DROP_TABLE_STATE_SQL,
+  COLUMN_DROP_TABLE_TEXT_SQL,
   columnDropValueStates,
   executeSchemaPreservingColumnDrop,
   mapColumnDropTableState,
-  normalizeColumnDropForeignKeyViolation
+  normalizeColumnDropForeignKeyViolation,
+  restoredColumnTypeSql
 } from '../../column-drop';
 import {
   normalizePagedWritableOverlay,
@@ -330,10 +356,27 @@ export interface WasmPackHeap {
     _sqlite3_column_type(statement: number, column: number): number;
     _sqlite3_column_blob(statement: number, column: number): number;
     _sqlite3_column_bytes(statement: number, column: number): number;
+    _sqlite3_column_name(statement: number, column: number): number;
+    _sqlite3_column_text(statement: number, column: number): number;
+    _sqlite3_column_double(statement: number, column: number): number;
+    _sqlite3_data_count(statement: number): number;
     _sqlite3_sql(statement: number): number;
     UTF8ToString(pointer: number): string;
   };
 }
+
+/**
+ * WebAssembly memory never shrinks: a statement that needed a large heap
+ * leaves its module that large for as long as the module lives. Past `bytes`,
+ * the connection moves to a new module's instance (releaseGrownHeap).
+ */
+export const wasmHeapRelease = { bytes: 512 * 1024 * 1024 };
+
+/** The connection's settings an export or a new instance must keep. */
+const WASM_CONNECTION_PRAGMAS = [
+  'foreign_keys', 'journal_mode', 'synchronous', 'cache_size',
+  'locking_mode', 'temp_store', 'query_only'
+] as const;
 
 // Keyed by the module's Database class: every engine on one module shares it.
 const wasmPackHeaps = new WeakMap<object, WasmPackHeap>();
@@ -438,6 +481,14 @@ function buildWasmInsert(
  * Default query timeout in milliseconds (30 seconds).
  */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
+/** One limit over several calls: each stops once `at` passes, reporting timeoutMs. */
+interface SharedDeadline { timeoutMs: number; at: number }
+type ColumnDropPragma = 'foreign_keys' | 'legacy_alter_table' | 'ignore_check_constraints';
+// Edit statements the engine steps itself, outside executeQuery, get at least
+// the limit native gives each write statement: a short queryTimeout must not
+// cut a write short, which rolls back the caller's whole transaction. A longer
+// queryTimeout raises it, as it does on native.
+const EDIT_STATEMENT_MIN_TIMEOUT_MS = DEFAULT_QUERY_TIMEOUT_MS;
 const PROGRESS_HANDLER_INTERVAL = 1000;
 // Generated history statements run synchronously in chunks of this many rows,
 // each chunk under one handler registration (see mapInDeadlineChunks).
@@ -461,6 +512,147 @@ interface WasmQueryReadSessionState {
 }
 
 const MAX_QUERY_READ_ROWS = 128;
+
+/**
+ * The bytes of a view preview's response that the host's guard
+ * (measureWebviewTransportPayload) refuses: a BLOB longer than
+ * MAX_WEBVIEW_BINARY_VALUE_BYTES, or more than
+ * MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES in all. A preview counts its column
+ * names, TEXT values (their UTF-8 bytes, all of which sql.js decodes) and
+ * BLOBs as SQLite holds them, before sql.js copies them, and keeps the
+ * guard's error once they pass either limit. The guard counts at least as
+ * much for the same response: a BLOB as Base64, a TEXT as its JSON text,
+ * which keeps every byte (TextDecoder turns a byte it cannot decode into a
+ * three-byte U+FFFD) except a leading byte-order mark, and a separator for
+ * each array item, which makes up for that mark. So a preview refused here
+ * is one the guard would refuse.
+ */
+class PreviewResponseBudget {
+  /** The guard's error for this response, once it has passed a limit. */
+  refusal: WebviewPayloadLimitError | undefined;
+  /**
+   * Whether the value that passed a limit is more than one response carries
+   * by itself: a TEXT past the aggregate limit or a BLOB past the binary
+   * value limit. Such a value is not read; the guard refuses the response at
+   * or before it whatever it holds.
+   */
+  withheld = false;
+  private bytes = 0;
+
+  addBlob(bytes: number): void {
+    if (bytes > MAX_WEBVIEW_BINARY_VALUE_BYTES) this.refuse('binary-value', bytes, MAX_WEBVIEW_BINARY_VALUE_BYTES);
+    else this.add(bytes);
+  }
+
+  add(bytes: number): void {
+    this.bytes += bytes;
+    if (this.bytes > MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES) {
+      this.refuse('aggregate-payload', this.bytes, MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES);
+    }
+  }
+
+  private refuse(kind: 'binary-value' | 'aggregate-payload', actualBytes: number, limitBytes: number): void {
+    this.refusal ??= new WebviewPayloadLimitError({
+      surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse,
+      kind,
+      actualBytes,
+      limitBytes
+    });
+  }
+
+  /**
+   * A statement's column names, read as sql.js reads them: up to their NUL.
+   * Returns the column count, or undefined when the build lacks the heap
+   * export or the statement accessor.
+   */
+  addColumnNames(heap: WasmPackHeap | undefined, statement: number | undefined): number | undefined {
+    if (!heap || typeof statement !== 'number') return undefined;
+    const count = heap.module._sqlite3_column_count(statement);
+    for (let column = 0; column < count && !this.refusal; column++) {
+      const name = heap.module._sqlite3_column_name(statement, column) >>> 0;
+      if (name !== 0) this.add(Math.max(0, heap.module.HEAPU8.indexOf(0, name) - name));
+    }
+    return count;
+  }
+
+  /**
+   * The stepped row's first `columns` values, before sql.js copies them, up
+   * to the one that passes a limit. Returns how many of them may be read: the
+   * values counted, less the one that passed the limit when it is withheld.
+   * Undefined when the build lacks the heap export or the statement accessor.
+   */
+  addStepValues(heap: WasmPackHeap | undefined, statement: number | undefined, columns: number): number | undefined {
+    if (!heap || typeof statement !== 'number') return undefined;
+    let column = 0;
+    for (; column < columns && !this.refusal; column++) {
+      // Only TEXT and BLOB are asked for their bytes: sqlite3_column_bytes
+      // would turn a number into text in place.
+      const type = heap.module._sqlite3_column_type(statement, column);
+      if (type !== 3 && type !== 4) continue;
+      const bytes = heap.module._sqlite3_column_bytes(statement, column);
+      if (type === 3) this.add(bytes);
+      else this.addBlob(bytes);
+      if (this.refusal) {
+        this.withheld = bytes > (type === 3 ? MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES : MAX_WEBVIEW_BINARY_VALUE_BYTES);
+      }
+    }
+    return this.withheld ? column - 1 : column;
+  }
+
+  /** Without the heap export: names or values sql.js has copied. */
+  addCopied(values: ArrayLike<unknown>, columns: number): void {
+    for (let column = 0; column < columns && !this.refusal; column++) {
+      const value = values[column];
+      if (typeof value === 'string') this.add(value.length);
+      else if (value instanceof Uint8Array) this.addBlob(value.byteLength);
+    }
+  }
+}
+
+const previewTextDecoder = new TextDecoder();
+
+/**
+ * The stepped row as sql.js's get(null, { useBigInt: true }) reads it, for its
+ * first `count` of `columns` values and their REAL texts, and NULL for the
+ * rest.
+ */
+function readRowThrough(heap: WasmPackHeap, statement: number, columns: number, count: number): Array<CellValue | bigint> {
+  const module = heap.module;
+  const row: Array<CellValue | bigint> = [];
+  for (let column = 0, total = module._sqlite3_data_count(statement); column < total; column++) {
+    // The REAL text of value i is column columns + i (buildExactNumericTextQuery).
+    const type = column % columns < count ? module._sqlite3_column_type(statement, column) : 5;
+    let value: CellValue | bigint = null;
+    if (type === 2) {
+      value = module._sqlite3_column_double(statement, column);
+    } else if (type === 4) {
+      const bytes = module._sqlite3_column_bytes(statement, column);
+      const blob = module._sqlite3_column_blob(statement, column);
+      value = module.HEAPU8.slice(blob, blob + bytes);
+    } else if (type === 1 || type === 3) {
+      const text = module._sqlite3_column_text(statement, column);
+      const bytes = module._sqlite3_column_bytes(statement, column);
+      value = text ? previewTextDecoder.decode(module.HEAPU8.subarray(text, text + bytes)) : '';
+      if (type === 1) value = BigInt(value);
+    }
+    row.push(value);
+  }
+  return row;
+}
+
+/**
+ * Whether `data` alone passes the host's response limits. The guard counts
+ * the reply around it too, so it then refuses within `data`.
+ */
+function passesResponseLimit(data: object): boolean {
+  try {
+    assertWebviewTransportPayload(data, { surface: WEBVIEW_TRANSPORT_SURFACES.hostResponse });
+    return false;
+  } catch (error) {
+    if (error instanceof WebviewPayloadLimitError) return true;
+    throw error;
+  }
+}
 
 /**
  * State a page-on-demand (openPaged) open hands the engine. Presence of
@@ -489,8 +681,11 @@ export interface WasmEnginePagedState {
 }
 
 export class WasmDatabaseEngine implements DatabaseOperations {
-  private readonly instance: WasmDatabaseInstance;
+  // Replaced only by releaseGrownHeap, between operations.
+  private instance: WasmDatabaseInstance;
   private readonly queryTimeout: number;
+  /** The limit of each edit statement the engine steps itself: max(30 s, queryTimeout). */
+  private editStatementTimeoutMs: number;
   private readonly readOnlyMode: boolean;
   private readonly logger: WasmEngineLogHandler;
   /** Whether SQLite's json_patch() function is available (JSON1 extension). */
@@ -542,11 +737,14 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       absoluteTimeoutMs?: number;
     } = {},
     pagedState?: WasmEnginePagedState,
-    private readonly memorySource?: DatabaseFileGeneration
+    private readonly memorySource?: DatabaseFileGeneration,
+    // The folder memorySource was read in, held so that its checks follow it where it moves.
+    private readonly memorySourceFolder?: HeldFolder
   ) {
     this.instance = instance;
     this.pagedState = pagedState;
     this.queryTimeout = timeoutMs;
+    this.editStatementTimeoutMs = Math.max(EDIT_STATEMENT_MIN_TIMEOUT_MS, timeoutMs);
     this.readOnlyMode = readOnlyMode;
     this.logger = logger ?? ((level, ...args) => console[level](...args));
     this.cellReadSessionIdleTimeoutMs = normalizeCellReadTimeout(
@@ -649,7 +847,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
    */
   private async safeRollback(context: string): Promise<void> {
     try {
-      await this.executeQuery('ROLLBACK');
+      await outsideEditCall(() => this.executeQuery('ROLLBACK'));
     } catch (rollbackErr) {
       this.logger('warn', `Failed to rollback (${context}):`, rollbackErr);
     }
@@ -667,8 +865,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
    */
   private async safeRollbackSavepoint(savepointName: string, context: string): Promise<void> {
     try {
-      await this.executeQuery(`ROLLBACK TO ${savepointName}`);
-      await this.executeQuery(`RELEASE ${savepointName}`);
+      await outsideEditCall(async () => {
+        await this.executeQuery(`ROLLBACK TO ${savepointName}`);
+        await this.executeQuery(`RELEASE ${savepointName}`);
+      });
     } catch (rollbackErr) {
       this.logger('warn', `Failed to rollback savepoint (${context}):`, rollbackErr);
     }
@@ -705,16 +905,56 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     statement.free();
   }
 
+  /** For tests (the desktop integration API): the limit of an edit statement. */
+  setEditStatementLimitForTests(limitMs: number): void {
+    this.editStatementTimeoutMs = limitMs;
+  }
+
+  /**
+   * Runs one call of an edit the user runs again without a time limit: every
+   * statement it steps has none, and stops when `cancellation` is set. Only an
+   * engine in a worker thread can be given one, because a Cancel cannot reach
+   * an engine that steps a statement in the thread that would deliver it.
+   */
+  async withEditLimitLifted<T>(cancellation: Int32Array, operation: () => T | PromiseLike<T>): Promise<T> {
+    if (!editCallScope) throw new Error('An edit cannot be run without its time limit here');
+    return editCallScope.run({ cancellation }, async () => operation());
+  }
+
+  /**
+   * Runs one call of an edit the extension host waits for until `at`
+   * (Date.now()), `afterMs` after it sent it: no statement of the call steps
+   * past that moment, so the call rolls back rather than commit after the host
+   * has stopped waiting for it.
+   */
+  async withinHostWait<T>(at: number, afterMs: number, operation: () => T | PromiseLike<T>): Promise<T> {
+    if (!editCallScope) return operation();
+    return editCallScope.run({ until: { at, afterMs } }, async () => operation());
+  }
+
   /**
    * Run synchronous SQLite work with a real VM deadline and optional cooperative
    * cancellation. The handler is connection-global, so every registration is
    * paired with an unconditional clear before another engine operation can run.
    */
   private executeWithProgressHandler<T>(
-    operation: (restartDeadline: () => void) => T,
-    cancellation?: WasmQueryCancellation
+    operation: (restartDeadline: () => void, checkDeadline: () => void) => T,
+    cancellation?: WasmQueryCancellation,
+    limit: number | SharedDeadline = this.queryTimeout
   ): T {
+    const call = editCallScope?.getStore();
+    const lifted = call?.cancellation;
+    // A statement of an edit run without a time limit has none, whatever
+    // limit its caller gives; the user's Cancel stops it instead.
+    if (lifted) limit = NO_EDIT_LIMIT_MS;
+    const timeoutMs = typeof limit === 'number' ? limit : limit.timeoutMs;
+    // A statement of an edit's call stops when the host stops waiting for the
+    // call, whatever its own limit, and says so with the call's limit.
+    const until = call?.until;
+    const within = (at: number): number => (until && until.at < at ? until.at : at);
+    const timedOut = (): Error => new Error(`Query execution timed out after ${until && deadline === until.at ? until.afterMs : timeoutMs}ms`);
     const isCancelled = (): boolean => {
+      if (lifted && Atomics.load(lifted, 0) !== 0) return true;
       if (!cancellation) return false;
       if ('aborted' in cancellation) return cancellation.aborted;
       return cancellation.length > 0 && Atomics.load(cancellation, 0) !== 0;
@@ -730,7 +970,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     if (isCancelled()) throwCancellation();
 
-    let deadline = Date.now() + this.queryTimeout;
+    let deadline = within(typeof limit === 'number' ? Date.now() + timeoutMs : limit.at);
+    if (Date.now() >= deadline) throw timedOut();
     let termination: 'timeout' | 'cancelled' | undefined;
     this.instance.progress_handler(PROGRESS_HANDLER_INTERVAL, () => {
       if (isCancelled()) {
@@ -744,14 +985,19 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       return false;
     });
 
+    // SQLite's handler runs every PROGRESS_HANDLER_INTERVAL steps of one
+    // statement; a loop of short statements checks the clock between them.
+    const checkDeadline = (): void => {
+      if (isCancelled()) termination = 'cancelled';
+      else if (Date.now() >= deadline) termination = 'timeout';
+      if (termination) throw new Error('Query execution stopped');
+    };
     try {
-      return operation(() => { deadline = Date.now() + this.queryTimeout; });
+      return operation(() => { if (typeof limit === 'number') deadline = within(Date.now() + timeoutMs); }, checkDeadline);
     } catch (error) {
       const pagedReadError = this.pagedState?.getReadError?.();
       if (pagedReadError) throw pagedReadError;
-      if (termination === 'timeout') {
-        throw new Error(`Query execution timed out after ${this.queryTimeout}ms`);
-      }
+      if (termination === 'timeout') throw timedOut();
       if (termination === 'cancelled' || isCancelled()) throwCancellation();
       throw error;
     } finally {
@@ -778,30 +1024,78 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     }
   }
 
-  /** Read a generated preview SELECT under the configured VM deadline. */
+  /**
+   * Read a generated preview SELECT under the configured VM deadline. Its
+   * names and values are counted before they are copied out of SQLite
+   * (PreviewResponseBudget).
+   */
   private executeSingleQuery(
     sql: string,
-    cancellation?: WasmQueryCancellation
+    cancellation: WasmQueryCancellation | undefined,
+    rowLimit: number
   ): QueryResultSet {
     return this.withWritesRefused(() => this.executeWithProgressHandler(() => {
+      const heap = this.packHeap();
+      const budget = new PreviewResponseBudget();
       const sourceStatement = this.prepareSingleStatement(sql);
-      const headers = sourceStatement.getColumnNames();
-      sourceStatement.free();
-      const transportQuery = buildExactNumericTextQuery(sql, headers.length);
+      let headers: string[];
+      let columnCount: number;
+      try {
+        const countedColumns = budget.addColumnNames(heap, sourceStatement.sqliteExplorerPointer?.());
+        headers = budget.refusal ? [] : sourceStatement.getColumnNames();
+        if (countedColumns === undefined) budget.addCopied(headers, headers.length);
+        columnCount = countedColumns ?? headers.length;
+      } finally {
+        sourceStatement.free();
+      }
+      const transportQuery = buildExactNumericTextQuery(sql, columnCount);
       const statement = this.prepareSingleStatement(transportQuery.sql);
+      const pointer = statement.sqliteExplorerPointer?.();
       const sourceRows: Array<Array<CellValue | bigint>> = [];
+      let steppedRows = 0;
+      // The row that passed the response limit and how many of its values
+      // were read.
+      let readThrough: [row: number, values: number] | undefined;
       try {
         while (statement.step()) {
-          const row = statement.get(null, { useBigInt: true });
+          // `sql` ends in LIMIT rowLimit.
+          if (++steppedRows > rowLimit) {
+            throw new Error(`The view preview returned more than its ${rowLimit} rows`);
+          }
+          // Rows after the one that passes the response limit are stepped but
+          // not copied, so an error in a later row is still the one reported.
+          // That row is copied through the value that passes it (see below),
+          // or up to it when that value is withheld.
+          if (budget.refusal) continue;
+          const countedColumns = budget.addStepValues(heap, pointer, columnCount);
+          if (budget.refusal && countedColumns !== undefined) readThrough = [sourceRows.length, countedColumns];
+          const row = readThrough
+            ? readRowThrough(heap!, pointer!, columnCount, readThrough[1])
+            : statement.get(null, { useBigInt: true });
           if (!row) {
             throw new Error('SQLite returned no row after a successful statement step');
           }
+          if (countedColumns === undefined) budget.addCopied(row, columnCount);
           sourceRows.push(row);
         }
         const { rows, exactIntegerTexts } = normalizeIntegerRowsForTransport(
           sourceRows,
           transportQuery.valueColumnCount
         );
+        if (budget.refusal) {
+          // When the names and values read pass the host's response limit by
+          // themselves, the host's guard, which measures every preview it
+          // sends (WebviewMessageHandler), refuses this response within them,
+          // where it is the whole preview's response, with the error it gave
+          // the whole preview. The values not read stand as NULLs after them
+          // and are left out of the check. Otherwise the preview's own refusal
+          // is thrown.
+          const read = readThrough
+            ? [...rows.slice(0, readThrough[0]), rows[readThrough[0]].slice(0, readThrough[1])]
+            : rows;
+          if (!passesResponseLimit({ headers, rows: read })) throw budget.refusal;
+          for (let index = rows.length; index < steppedRows; index++) rows.push(new Array(columnCount).fill(null));
+        }
         return { headers, rows, columns: headers, values: rows, exactIntegerTexts };
       } finally {
         statement.free();
@@ -885,7 +1179,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
   async executeQuery(
     sql: string,
     params?: CellValue[],
-    cancellation?: WasmQueryCancellation
+    cancellation?: WasmQueryCancellation,
+    limit?: SharedDeadline
   ): Promise<QueryResultSet[]> {
     this.assertNoActiveReadSession();
     const results: QueryResultSet[] = [];
@@ -929,7 +1224,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           executionState.currentStmt = undefined;
         }
         return results;
-      }, cancellation), isReadStatement(sql));
+      }, cancellation, limit), isReadStatement(sql));
     } catch (err) {
       // Ensure current statement is freed if iteration was interrupted
       const interruptedStmt = executionState.currentStmt;
@@ -1004,11 +1299,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     sqlTarget: CellReadSqlTarget
   ): CellMetadata {
     const query = buildCellMetadataQuery(sqlTarget);
-    return decodeCellMetadata(
-      this.queryRaw(query.sql, query.params).rows,
-      this.getCellTextEncoding(),
-      target
-    );
+    const rows = this.withWritesRefused(() => this.executeWithProgressHandler(
+      () => this.queryRaw(query.sql, query.params).rows
+    ));
+    return decodeCellMetadata(rows, this.getCellTextEncoding(), target);
   }
 
   async getCellMetadata(target: CellReadTarget): Promise<CellMetadata> {
@@ -1089,10 +1383,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     }
 
     const query = buildCellChunkQuery(session.sqlTarget);
-    const rows = this.queryRaw(
+    const rows = this.withWritesRefused(() => this.executeWithProgressHandler(() => this.queryRaw(
       query.sql,
       [byteOffset, maxBytes, ...query.params]
-    ).rows;
+    ).rows));
     if (rows.length !== 1) {
       throw new Error(`Snapshot cell ${session.target.table}.${session.target.column} disappeared`);
     }
@@ -1266,6 +1560,68 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     return content;
   }
 
+  /** Why the connection cannot move to another instance now, or undefined. */
+  heldState(): string | undefined {
+    if (this.instanceClosed || this.pagedState) return 'the database is not held as an image';
+    if (this.cellReadSession || this.queryReadSession || this.historyStatements) return 'a read session is open';
+    if (this.instance.exec('SELECT 1 FROM temp.sqlite_schema LIMIT 1').length > 0) return 'the connection has TEMP objects';
+    if ((this.instance.exec('PRAGMA database_list')[0]?.values.length ?? 0) > 2) return 'another database is attached';
+    try {
+      this.instance.exec('BEGIN');
+    } catch {
+      return 'a transaction is open';
+    }
+    this.instance.exec('ROLLBACK');
+    return undefined;
+  }
+
+  /** The Database class of the module the connection is on. */
+  instanceClass(): unknown {
+    return (this.instance as object).constructor;
+  }
+
+  /** The size of the current module's heap, where the build exports it. */
+  heapBytes(): number | undefined {
+    return this.instanceClosed ? undefined : this.packHeap()?.module.HEAPU8.length;
+  }
+
+  /**
+   * Moves this connection to the instance `openImage` opens from its image,
+   * with its connection PRAGMAs, so the old module and its heap can be freed.
+   * Called between operations. Returns why it stayed, where it did: a paged
+   * open, a read session, TEMP objects and an open transaction are state an
+   * image does not carry.
+   */
+  releaseGrownHeap(openImage: (image: Uint8Array) => WasmDatabaseInstance): string | undefined {
+    const held = this.heldState();
+    if (held !== undefined) return held;
+    const pragmas = WASM_CONNECTION_PRAGMAS.map(pragma => ({
+      pragma,
+      value: this.instance.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0]
+    }));
+    const next = openImage(this.exportDatabaseImage());
+    try {
+      for (const { pragma, value } of pragmas) {
+        if (!(typeof value === 'number' && Number.isSafeInteger(value))
+          && !(typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value))) {
+          throw new Error(`SQLite returned an invalid PRAGMA ${pragma} value`);
+        }
+        if (next.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0] === value) continue;
+        next.exec(`PRAGMA ${pragma} = ${typeof value === 'number' ? value : `'${value}'`}`);
+        if (next.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0] !== value) {
+          throw new Error(`SQLite did not apply PRAGMA ${pragma} on the new instance`);
+        }
+      }
+    } catch (error) {
+      next.close();
+      throw error;
+    }
+    const previous = this.instance;
+    this.instance = next;
+    previous.close();
+    return undefined;
+  }
+
   /** Export a buffer/paged-writable database and normalize the fork's save gate. */
   private exportDatabaseImage(): Uint8Array {
     this.restorePendingExportPragmas();
@@ -1276,10 +1632,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     // export keeps the connection; the check and restore stay so a save can
     // never continue with reset policy. Paged export does not reopen SQLite and
     // must not alter its snapshot.
-    const connectionPragmas = this.pagedState ? [] : [
-      'foreign_keys', 'journal_mode', 'synchronous', 'cache_size',
-      'locking_mode', 'temp_store', 'query_only'
-    ].map(pragma => {
+    const connectionPragmas = this.pagedState ? [] : WASM_CONNECTION_PRAGMAS.map(pragma => {
       const value = this.instance.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0];
       if (!(typeof value === 'number' && Number.isSafeInteger(value))
         && !(typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value))) {
@@ -1630,11 +1983,12 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_replay_cell_history');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
-      await this.assertUpdateHasNoTargetTableTriggerWrites(
+      const setsChildKeys = await this.assertUpdateHasNoTargetTableTriggerWrites(
         table,
         cells.map(cell => cell.columnName),
         identity.kind === 'rowid'
       );
+      const changesBefore = setsChildKeys ? this.readTotalChanges() : 0;
       const textEncoding = this.getCellTextEncoding();
       // Each row restarts the deadline, as when its UPDATE was its own call.
       this.withHistoryStatements(() => this.mapInDeadlineChunks(groups, ([originalRowId, rowCells]) => {
@@ -1664,13 +2018,18 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           `${table}.${cell.columnName}`,
           { textEncoding }
         ));
+        const guardStates = [...currentStates];
         const targetStates = rowCells.map((cell, index) => {
           const expected = direction === 'undo' ? cell.postState : cell.priorState;
           const recordedTarget = direction === 'undo' ? cell.priorState : cell.postState;
           const current = currentStates[index];
           if (cell.operation !== 'json_patch') {
             if (!storedCellStatesEqual(current, expected)) {
-              throw new CellHistoryConflictError(table, [cell.columnName]);
+              if (!storedIntegerOfRecordedReal(expected, current)) {
+                throw new CellHistoryConflictError(table, [cell.columnName]);
+              }
+              // Its guard holds the column to the affinity that makes them one value.
+              guardStates[index] = expected;
             }
             return recordedTarget;
           }
@@ -1693,7 +2052,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         });
 
         const writes = targetStates.map(state => buildStoredCellWrite(state, wasmBindPlaceholder));
-        const guards = currentStates.map((state, index) => buildStoredCellPredicate(
+        const guards = guardStates.map((state, index) => buildStoredCellPredicate(
           rowCells[index].columnName,
           state,
           wasmBindPlaceholder
@@ -1723,7 +2082,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         if (actualResult.rows.length !== 1) {
           throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
         }
-        const exactTarget = targetStates.every((state, index) => storedCellStatesEqual(
+        const exactTarget = targetStates.every((state, index) => storedCellHoldsWrite(
           state,
           parseStoredCellState(
             actualResult.rows[0][index * 2],
@@ -1736,6 +2095,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
         }
       }));
+      // Each UPDATE above changed exactly its own row.
+      if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), groups.length, groups.length);
       await this.executeQuery(`RELEASE ${savepointName}`);
     } catch (error) {
       await this.safeRollbackSavepoint(savepointName, 'replayCellHistory');
@@ -1780,7 +2141,12 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_history_delete_rows');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
-      await this.assertDeleteHasNoUntrackedPrograms(table);
+      // Keys between the rows of one history step are checked when its transaction
+      // ends. SQLite turns the setting off then; do not turn it off before, which
+      // drops the violations counted so far.
+      await this.executeQuery('PRAGMA defer_foreign_keys = ON');
+      const actions = await this.assertDeleteHasNoUntrackedPrograms(table);
+      const changesBefore = actions ? this.readTotalChanges() : 0;
       this.withHistoryStatements(() => this.mapInDeadlineChunks(rows, ({ snapshot, states }) => {
         const rowIdentity = buildRecordIdentityPredicate(snapshot.rowId, identity);
         const zeroCheck = buildRealZeroCheck(states);
@@ -1801,6 +2167,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         );
         if (this.readChangesCount() !== 1) throw new RowHistoryConflictError(table);
       }));
+      // Each DELETE above removed exactly its own row.
+      if (actions) assertDeleteChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), rows.length, rows.length);
       await this.executeQuery(`RELEASE ${savepointName}`);
     } catch (error) {
       await this.safeRollbackSavepoint(savepointName, 'deleteRowHistorySnapshots');
@@ -1821,6 +2189,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_history_restore_rows');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
+      // Keys between the rows of one history step are checked when its transaction
+      // ends. SQLite turns the setting off then; do not turn it off before, which
+      // drops the violations counted so far.
+      await this.executeQuery('PRAGMA defer_foreign_keys = ON');
       const probedShapes = new Set<string>();
       for (const entry of prepared) {
         const columns = entry.states.map(state => state.column);
@@ -1930,13 +2302,25 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     }
 
     const stagingTable = `__sqlite_explorer_column_restore_${crypto.randomUUID().replace(/-/g, '')}`;
+    // Schema text with bytes that are not UTF-8 is restored through text
+    // SQLite compiles, then written back as the file had it.
+    const storedText = columnDropKeepsStoredText(deletedColumns, columnDropSnapshot)
+      ? columnDropStoredTextRestore(
+          targetTable,
+          deletedColumns,
+          columnDropSnapshot,
+          (await this.executeQuery(COLUMN_DROP_STORED_TEXT_BLOCK_SQL))[0]?.rows[0]?.[0]
+        )
+      : undefined;
+    const restoreSnapshot = storedText?.snapshot ?? columnDropSnapshot;
+    const restoreColumns = storedText?.deletedColumns ?? deletedColumns;
     const plan = buildColumnDropRestorePlan(
       targetTable,
       stagingTable,
-      deletedColumns,
-      columnDropSnapshot
+      restoreColumns,
+      restoreSnapshot
     );
-    const readPragma = async (pragma: 'foreign_keys' | 'legacy_alter_table'): Promise<number> => {
+    const readPragma = async (pragma: ColumnDropPragma): Promise<number> => {
       const result = await this.executeQuery(`PRAGMA ${pragma}`);
       const value = Number(result[0]?.rows[0]?.[0]);
       if (value !== 0 && value !== 1) {
@@ -1945,7 +2329,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       return value;
     };
     const setPragma = async (
-      pragma: 'foreign_keys' | 'legacy_alter_table',
+      pragma: ColumnDropPragma,
       value: number
     ): Promise<void> => {
       await this.executeQuery(`PRAGMA ${pragma} = ${value ? 'ON' : 'OFF'}`);
@@ -1956,21 +2340,39 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     const foreignKeysBefore = await readPragma('foreign_keys');
     const legacyAlterBefore = await readPragma('legacy_alter_table');
+    const ignoreChecksBefore = await readPragma('ignore_check_constraints');
     const restoreSavepoint = this.createSavepointName('sp_undo_column_drop');
     let savepointStarted = false;
+    let schemaRewritten = false;
     let operationError: unknown;
     try {
       if (foreignKeysBefore !== 0) await setPragma('foreign_keys', 0);
       if (legacyAlterBefore !== 1) await setPragma('legacy_alter_table', 1);
+      // The restore puts back the table's own earlier rows, as they were.
+      if (ignoreChecksBefore !== 1) await setPragma('ignore_check_constraints', 1);
 
       await this.executeQuery(`SAVEPOINT ${restoreSavepoint}`);
       savepointStarted = true;
+      // Every statement of the restore that reads or writes rows, the index
+      // rebuild included, runs inside one edit statement limit.
+      const limit = { timeoutMs: this.editStatementTimeoutMs, at: Date.now() + this.editStatementTimeoutMs };
+      const run = (sql: string, params?: CellValue[]) => this.executeQuery(sql, params, undefined, limit);
       const foreignKeyBaseline = captureColumnDropForeignKeyBaseline(
         targetTable,
-        this.readBoundedColumnDropForeignKeyViolations(targetTable)
+        this.executeWithProgressHandler(
+          () => this.readBoundedColumnDropForeignKeyViolations(targetTable),
+          undefined,
+          limit
+        )
       );
       const current = await this.readColumnDropTableState(targetTable);
       assertColumnDropTableStateCurrent(targetTable, columnDropSnapshot.after, current);
+      assertColumnDropTableTextExact(
+        targetTable,
+        current,
+        (await this.executeQuery(COLUMN_DROP_TABLE_TEXT_SQL, [targetTable, targetTable]))[0]?.rows ?? [],
+        'undo column drop'
+      );
       const collision = await this.executeQuery(
         'SELECT 1 FROM main.sqlite_schema WHERE name = ? COLLATE NOCASE LIMIT 1',
         [stagingTable]
@@ -1996,35 +2398,56 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         }
       }
 
-      for (const sql of plan.stageColumns) await this.executeQuery(sql);
+      if (storedText) {
+        schemaRewritten = true;
+        for (const [sql, params] of storedText.enter) await run(sql, params);
+      }
+      for (const sql of plan.stageColumns) await run(sql);
+      // The table's own triggers and indexes go before the values are staged:
+      // undo puts the rows back as they were, and an UPDATE trigger would run
+      // once per restored row and change other rows or tables.
+      for (const sql of plan.dropCurrentSchemaObjects) await run(sql);
       await this.restoreDroppedColumnValues(
         targetTable,
-        deletedColumns,
-        columnDropSnapshot.before.identity
+        restoreColumns,
+        restoreSnapshot.before.identity,
+        limit
       );
-      for (const sql of plan.dropCurrentSchemaObjects) await this.executeQuery(sql);
-      await this.executeQuery(plan.renameCurrentTable);
-      this.runSingleStatement(plan.createOriginalTable);
-      await this.executeQuery(plan.copyRows);
-      await this.executeQuery(plan.dropStagingTable);
+      await run(plan.renameCurrentTable);
+      this.executeWithProgressHandler(() => this.runSingleStatement(plan.createOriginalTable), undefined, limit);
+      await run(plan.copyRows);
+      await run(plan.dropStagingTable);
       if (sequenceState) {
         // RENAME transfers the retired-ID high-water mark to staging, while
         // INSERT...SELECT seeds the recreated table only at max(rowid). Restore
         // the exact pre-rebuild entry after dropping staging removes the old one.
-        await this.executeQuery('DELETE FROM main.sqlite_sequence WHERE name = ?', [targetTable]);
-        await this.executeQuery(
-          'INSERT INTO main.sqlite_sequence(name, seq) VALUES (?, ?)',
-          [targetTable, sequenceState.value]
-        );
+        await run('DELETE FROM main.sqlite_sequence WHERE name = ?', [targetTable]);
+        await run('INSERT INTO main.sqlite_sequence(name, seq) VALUES (?, ?)', [targetTable, sequenceState.value]);
       }
-      for (const sql of plan.restoreSchemaObjects) this.runSingleStatement(sql);
+      this.executeWithProgressHandler((_restart, checkDeadline) => {
+        for (const sql of plan.restoreSchemaObjects) {
+          checkDeadline();
+          this.runSingleStatement(sql);
+        }
+      }, undefined, limit);
+      if (storedText) {
+        for (const [sql, params] of storedText.leave) await run(sql, params);
+      }
+      const statisticsTablePresent = ((await this.executeQuery(STATISTICS_TABLE_SQL))[0]?.rows.length ?? 0) > 0;
+      for (const [sql, params] of columnDropStatisticsRestore(targetTable, columnDropSnapshot.before, statisticsTablePresent)) {
+        await run(sql, params);
+      }
 
       const restored = await this.readColumnDropTableState(targetTable);
       assertColumnDropTableStateCurrent(targetTable, columnDropSnapshot.before, restored);
       assertNoNewColumnDropForeignKeyViolations(
         targetTable,
         foreignKeyBaseline,
-        this.readBoundedColumnDropForeignKeyViolations(targetTable)
+        this.executeWithProgressHandler(
+          () => this.readBoundedColumnDropForeignKeyViolations(targetTable),
+          undefined,
+          limit
+        )
       );
       await this.executeQuery(`RELEASE ${restoreSavepoint}`);
       savepointStarted = false;
@@ -2037,8 +2460,15 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     let pragmaRestoreError: unknown;
     try {
-      if (legacyAlterBefore !== 1) await setPragma('legacy_alter_table', legacyAlterBefore);
-      if (foreignKeysBefore !== 0) await setPragma('foreign_keys', foreignKeysBefore);
+      // Outside the edit's call, as its rollback: a Cancel or the host's
+      // moment that stopped the undo does not stop the connection's restore.
+      await outsideEditCall(async () => {
+        // The schema as the rolled-back file has it.
+        if (operationError !== undefined && schemaRewritten) await this.executeQuery('PRAGMA writable_schema = RESET');
+        if (ignoreChecksBefore !== 1) await setPragma('ignore_check_constraints', ignoreChecksBefore);
+        if (legacyAlterBefore !== 1) await setPragma('legacy_alter_table', legacyAlterBefore);
+        if (foreignKeysBefore !== 0) await setPragma('foreign_keys', foreignKeysBefore);
+      });
     } catch (error) {
       pragmaRestoreError = error;
     }
@@ -2077,7 +2507,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
   private async restoreDroppedColumnValues(
     table: string,
     deletedColumns: NonNullable<ModificationEntry['deletedColumns']>,
-    identity: TableIdentity
+    identity: TableIdentity,
+    limit: number | SharedDeadline = this.editStatementTimeoutMs
   ): Promise<void> {
     const rowUpdates = new Map<RecordId, Map<string, StoredCellSqlFragment>>();
     for (const column of deletedColumns) {
@@ -2100,27 +2531,30 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     // Storage classes multiply the statement shapes; keep a bounded few.
     const statements = new Map<string, WasmPreparedStatement>();
     try {
-      for (const [rowId, writes] of rowUpdates) {
-        const columnWrites = deletedColumns.map(column => writes.get(column.name) ?? { sql: '?', params: [null] });
-        const setClause = deletedColumns.map((column, index) => (
-          `${escapeIdentifier(column.name)} = ${columnWrites[index].sql}`
-        )).join(', ');
-        const predicate = buildRecordIdentityPredicate(rowId, identity);
-        const sql =
-          `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${setClause} WHERE ${predicate.sql}`;
-        let statement = statements.get(sql);
-        let owned = false;
-        if (!statement) {
-          statement = this.instance.prepare(sql);
-          if (statements.size < MAX_HISTORY_STATEMENTS) statements.set(sql, statement);
-          else owned = true;
+      this.executeWithProgressHandler((_restartDeadline, checkDeadline) => {
+        for (const [rowId, writes] of rowUpdates) {
+          checkDeadline();
+          const columnWrites = deletedColumns.map(column => writes.get(column.name) ?? { sql: '?', params: [null] });
+          const setClause = deletedColumns.map((column, index) => (
+            `${escapeIdentifier(column.name)} = ${columnWrites[index].sql}`
+          )).join(', ');
+          const predicate = buildRecordIdentityPredicate(rowId, identity);
+          const sql =
+            `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${setClause} WHERE ${predicate.sql}`;
+          let statement = statements.get(sql);
+          let owned = false;
+          if (!statement) {
+            statement = this.instance.prepare(sql);
+            if (statements.size < MAX_HISTORY_STATEMENTS) statements.set(sql, statement);
+            else owned = true;
+          }
+          try {
+            statement.run(normalizeWasmBindParams([...columnWrites.flatMap(write => write.params), ...predicate.params]));
+          } finally {
+            if (owned) statement.free();
+          }
         }
-        try {
-          statement.run(normalizeWasmBindParams([...columnWrites.flatMap(write => write.params), ...predicate.params]));
-        } finally {
-          if (owned) statement.free();
-        }
-      }
+      }, undefined, limit);
     } finally {
       for (const statement of statements.values()) statement.free();
     }
@@ -2135,8 +2569,9 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
       const addColumnStatements = deletedColumns.map(column => {
-        validateSqlType(column.type);
-        return `ALTER TABLE ${escapeMainIdentifier(targetTable)} ADD COLUMN ${escapeIdentifier(column.name)} ${column.type};`;
+        // A column without a declared type is added back without one.
+        const type = column.type === '' ? '' : ` ${restoredColumnTypeSql(column.type)}`;
+        return `ALTER TABLE ${escapeMainIdentifier(targetTable)} ADD COLUMN ${escapeIdentifier(column.name)}${type};`;
       }).join('\n');
       if (addColumnStatements) await this.executeQuery(addColumnStatements);
       await this.restoreDroppedColumnValues(targetTable, deletedColumns, { kind: 'rowid' });
@@ -2433,12 +2868,15 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     let pragmaRestoreError: unknown;
     if (pragmasPrepared && needsColumnRestorePragmas) {
       try {
-        if (legacyAlterBefore !== 1) {
-          await setBooleanPragma('legacy_alter_table', legacyAlterBefore);
-        }
-        if (foreignKeysBefore !== 0) {
-          await setBooleanPragma('foreign_keys', foreignKeysBefore);
-        }
+        // Outside the edit's call, as its rollback.
+        await outsideEditCall(async () => {
+          if (legacyAlterBefore !== 1) {
+            await setBooleanPragma('legacy_alter_table', legacyAlterBefore);
+          }
+          if (foreignKeysBefore !== 0) {
+            await setBooleanPragma('foreign_keys', foreignKeysBefore);
+          }
+        });
       } catch (error) {
         pragmaRestoreError = error;
       }
@@ -2505,7 +2943,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     try {
       const rowIdAliasColumn = await this.readRowIdAliasColumn(table);
-      await this.assertUpdateHasNoTargetTableTriggerWrites(table, [column]);
+      const setsChildKeys = await this.assertUpdateHasNoTargetTableTriggerWrites(table, [column]);
+      const changesBefore = setsChildKeys ? this.readTotalChanges() : 0;
       let sql: string;
       let params: CellValue[];
 
@@ -2588,6 +3027,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         column,
         patch ?? value
       );
+      if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), changes, 1);
       await this.executeQuery(`RELEASE ${savepointName}`);
       return newRowId;
     } catch (error) {
@@ -2655,12 +3095,15 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_replace_oversized_cell');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
-      await this.assertUpdateHasNoTargetTableTriggerWrites(
+      const setsChildKeys = await this.assertUpdateHasNoTargetTableTriggerWrites(
         table,
         [column],
         identity.kind === 'rowid'
       );
+      const changesBefore = setsChildKeys ? this.readTotalChanges() : 0;
       const newRowId = await updateAndResolveIdentity();
+      // Its one UPDATE changed exactly its own row.
+      if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), 1, 1);
       await this.executeQuery(`RELEASE ${savepointName}`);
       return newRowId;
     } catch (error) {
@@ -2817,9 +3260,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
    * Map rows synchronously in bounded chunks. Registering the sql.js progress
    * handler costs about as much as a small statement, so per-row history work
    * shares one registration per chunk, but each row restarts the deadline:
-   * queryTimeout bounds one row's statements, as when each was its own call.
+   * queryTimeout, or timeoutMs, bounds one row's statements, as when each was
+   * its own call.
    */
-  private mapInDeadlineChunks<T, R>(items: readonly T[], work: (item: T) => R): R[] {
+  private mapInDeadlineChunks<T, R>(items: readonly T[], work: (item: T) => R, timeoutMs?: number): R[] {
     const results: R[] = [];
     for (let start = 0; start < items.length; start += HISTORY_DEADLINE_CHUNK_ROWS) {
       const end = Math.min(items.length, start + HISTORY_DEADLINE_CHUNK_ROWS);
@@ -2828,7 +3272,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           restartDeadline();
           results.push(work(items[index]));
         }
-      });
+      }, undefined, timeoutMs);
     }
     return results;
   }
@@ -2961,10 +3405,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       ).rows[0]?.[0];
       const rowId = validateRowId(rawRowId as RecordId | bigint);
       const predicate = buildRecordIdentityPredicate(rowId, identity);
-      const current = this.queryRaw(
+      const current = this.executeWithProgressHandler(() => this.queryRaw(
         `SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`,
         predicate.params
-      );
+      ), undefined, this.editStatementTimeoutMs);
       if (current.rows.length !== 1) {
         throw new Error(
           `Insert into ${table} did not leave one addressable row; the insert was rolled back`
@@ -3105,10 +3549,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       const savepointName = this.createSavepointName('sp_delete_pk_rows');
       await this.executeQuery(`SAVEPOINT ${savepointName}`);
       try {
-        await this.assertDeleteHasNoUntrackedPrograms(table);
+        const actions = await this.assertDeleteHasNoUntrackedPrograms(table);
         const insertableColumns = await this.getInsertableColumnNames(table);
         if (maxUndoSnapshotBytes !== undefined) {
-          this.assertDeleteSnapshotWithinBudget(
+          this.executeWithProgressHandler(restartDeadline => this.assertDeleteSnapshotWithinBudget(
             table,
             insertableColumns,
             predicates,
@@ -3116,19 +3560,20 @@ export class WasmDatabaseEngine implements DatabaseOperations {
             false,
             maxUndoSnapshotBytes,
             'Delete',
-            true
-          );
+            true,
+            restartDeadline
+          ), undefined, this.editStatementTimeoutMs);
         }
         const chargeSnapshot = deleteSnapshotCharger(maxUndoSnapshotBytes);
         const deletedRows: DeletedRow[] = [];
         const textEncoding = this.getCellTextEncoding();
         const columnChunks = chunkRowHistoryColumns(insertableColumns);
         const currentRows = columnChunks.length === 1
-          ? predicates.map(predicate => this.queryRaw(
+          ? this.mapInDeadlineChunks(predicates, predicate => this.queryRaw(
             `SELECT ${insertableColumns.map(buildStoredCellStateProjection).join(', ')} ` +
             `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
             predicate.params
-          ).rows)
+          ).rows, this.editStatementTimeoutMs)
           : [this.readWideRowHistoryRows(table, '', columnChunks, rowIds.map(
             rowId => buildRecordIdentityPredicate(rowId, identity)
           ))];
@@ -3166,11 +3611,17 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           }));
         }
         assertOneRowPerIdentity(table, rowIds, deletedRows.map(row => row.rowId));
+        const changesBefore = actions ? this.readTotalChanges() : 0;
+        let deletedDirectly = 0;
         for (const predicate of predicates) {
           await this.executeQuery(
             `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
             predicate.params
           );
+          if (actions) deletedDirectly += this.readChangesCount();
+        }
+        if (actions) {
+          assertDeleteChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), deletedDirectly, deletedRows.length);
         }
         await this.executeQuery(`RELEASE ${savepointName}`);
         return deletedRows;
@@ -3189,10 +3640,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_delete_rowid_rows');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
-      await this.assertDeleteHasNoUntrackedPrograms(table);
+      const actions = await this.assertDeleteHasNoUntrackedPrograms(table);
       const insertableColumns = await this.getInsertableColumnNames(table);
       if (maxUndoSnapshotBytes !== undefined) {
-        this.assertDeleteSnapshotWithinBudget(
+        this.executeWithProgressHandler(restartDeadline => this.assertDeleteSnapshotWithinBudget(
           table,
           insertableColumns,
           predicates,
@@ -3200,20 +3651,21 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           true,
           maxUndoSnapshotBytes,
           'Delete',
-          true
-        );
+          true,
+          restartDeadline
+        ), undefined, this.editStatementTimeoutMs);
       }
       const chargeSnapshot = deleteSnapshotCharger(maxUndoSnapshotBytes);
       const deletedRows: DeletedRow[] = [];
       const textEncoding = this.getCellTextEncoding();
       const columnChunks = chunkRowHistoryColumns(insertableColumns);
       const currentRows = columnChunks.length === 1
-        ? predicates.map(predicate => this.queryRaw(
+        ? this.mapInDeadlineChunks(predicates, predicate => this.queryRaw(
           `SELECT CAST(rowid AS TEXT), ` +
           `${insertableColumns.map(buildStoredCellStateProjection).join(', ')} ` +
           `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
           predicate.params
-        ).rows)
+        ).rows, this.editStatementTimeoutMs)
         : [this.readWideRowHistoryRows(table, 'CAST(rowid AS TEXT), ', columnChunks, rowIds.map(
           rowId => buildRecordIdentityPredicate(rowId, identity)
         ))];
@@ -3245,11 +3697,17 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       if (deletedRows.length !== rowIds.length) {
         throw new Error(`Cannot delete from ${table}: one or more row identities no longer exist`);
       }
+      const changesBefore = actions ? this.readTotalChanges() : 0;
+      let deletedDirectly = 0;
       for (const predicate of predicates) {
         await this.executeQuery(
           `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
           predicate.params
         );
+        if (actions) deletedDirectly += this.readChangesCount();
+      }
+      if (actions) {
+        assertDeleteChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), deletedDirectly, deletedRows.length);
       }
       await this.executeQuery(`RELEASE ${savepointName}`);
       return deletedRows;
@@ -3474,6 +3932,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     }
   }
 
+  private readTotalChanges(): number {
+    return parseTotalChanges(this.queryRaw('SELECT total_changes()').rows[0]?.[0]);
+  }
+
   private readChangesCount(): number {
     const raw = this.queryRaw('SELECT changes()').rows[0]?.[0];
     const changes = typeof raw === 'bigint' ? Number(raw) : raw;
@@ -3603,7 +4065,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     includeSyntheticRowId: boolean,
     maxSnapshotBytes: number,
     operation: 'Delete' | 'Insert' = 'Delete',
-    sharedStorageClassLists = false
+    sharedStorageClassLists = false,
+    restartDeadline?: () => void
   ): void {
     const valueColumns = deleteSnapshotValueColumns(
       insertableColumns,
@@ -3616,6 +4079,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     // are read. A list in several chunks counts once per chunk.
     let storageClassLists = 0;
     for (const predicate of predicates) {
+      // A caller that holds the deadline gives each chunk its own.
+      restartDeadline?.();
       const query = buildDeleteSnapshotSizeQuery(table, valueColumns, predicate);
       const result = this.queryRaw(query.sql, query.params);
       const chunk = parseDeleteSnapshotSizeRow(result.rows[0]);
@@ -3649,14 +4114,14 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     columnChunks: readonly string[][],
     identities: readonly RecordIdentityPredicate[]
   ): Array<Array<CellValue | bigint>> {
-    return this.withHistoryStatements(() => identities.flatMap(identity => {
+    return this.withHistoryStatements(() => this.mapInDeadlineChunks(identities, identity => {
       const chunks = columnChunks.map((columns, index) => this.queryRaw(
         `SELECT ${index === 0 ? prefix : ''}${columns.map(buildStoredCellStateProjection).join(', ')} ` +
         `FROM ${escapeMainIdentifier(table)} WHERE ${identity.sql} LIMIT 2`,
         identity.params
       ).rows);
       return chunks.every(rows => rows.length === 1) ? [chunks.flatMap(rows => rows[0])] : [];
-    }));
+    }, this.editStatementTimeoutMs).flat());
   }
 
   private readRowHistorySnapshot(
@@ -3704,18 +4169,21 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     maxUndoSnapshotBytes?: number
   ): Promise<DeletedRow> {
     const insertableColumns = await this.getInsertableColumnNames(table);
-    if (maxUndoSnapshotBytes !== undefined) {
-      this.assertDeleteSnapshotWithinBudget(
-        table,
-        insertableColumns,
-        [buildRecordIdentityPredicate(rowId, identity)],
-        [rowId],
-        identity.kind === 'rowid',
-        maxUndoSnapshotBytes,
-        'Insert'
-      );
-    }
-    return this.readRowHistorySnapshot(table, identity, rowId, insertableColumns);
+    return this.executeWithProgressHandler(restartDeadline => {
+      if (maxUndoSnapshotBytes !== undefined) {
+        this.assertDeleteSnapshotWithinBudget(
+          table,
+          insertableColumns,
+          [buildRecordIdentityPredicate(rowId, identity)],
+          [rowId],
+          identity.kind === 'rowid',
+          maxUndoSnapshotBytes,
+          'Insert'
+        );
+        restartDeadline();
+      }
+      return this.readRowHistorySnapshot(table, identity, rowId, insertableColumns);
+    }, undefined, this.editStatementTimeoutMs);
   }
 
   private readPrimaryKeyRecordId(
@@ -3749,23 +4217,24 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     return parseRowIdAliasColumn(result[0]?.rows ?? [], table);
   }
 
+  /** Refuses triggers; returns whether an ON UPDATE SET NULL or SET DEFAULT action can change other rows. */
   private async assertUpdateHasNoTargetTableTriggerWrites(
     table: string,
     columns: readonly string[],
     hasIntrinsicRowId: boolean = true
-  ): Promise<void> {
+  ): Promise<boolean> {
     const rootPageResult = await this.executeQuery(MAIN_TABLE_ROOT_PAGE_SQL, [table]);
     const rootPage = parseMainTableRootPage(rootPageResult[0]?.rows ?? [], table);
     const result = await this.executeQuery(
       buildUpdateTriggerProbeSql(table, columns, hasIntrinsicRowId),
       hasIntrinsicRowId ? [0] : []
     );
-    assertNoApplicableUpdateTriggerTargetWrites(
+    return assertNoApplicableUpdateTriggerTargetWrites(
       table,
       rootPage,
       result[0]?.rows ?? [],
       hasIntrinsicRowId ? 'rowid' : 'primary-key'
-    );
+    ).setsChildKeys;
   }
 
   private async assertInsertHasNoUntrackedPrograms(
@@ -3776,9 +4245,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     assertNoUntrackedMutationPrograms('INSERT', table, result[0]?.rows ?? []);
   }
 
-  private async assertDeleteHasNoUntrackedPrograms(table: string): Promise<void> {
+  /** Refuses DELETE triggers; returns whether a foreign-key action can change other rows. */
+  private async assertDeleteHasNoUntrackedPrograms(table: string): Promise<boolean> {
     const result = await this.executeQuery(buildDeleteTriggerProbeSql(table));
-    assertNoUntrackedMutationPrograms('DELETE', table, result[0]?.rows ?? []);
+    return assertNoUntrackedMutationPrograms('DELETE', table, result[0]?.rows ?? []);
   }
 
   /** Resolve the post-update rowid while the caller's savepoint is still open. */
@@ -3794,11 +4264,11 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       && sqliteIdentifiersEqual(aliasColumn, updatedColumn);
     const predicateColumn = aliasWasUpdated ? escapeIdentifier(aliasColumn) : 'rowid';
     const candidate = aliasWasUpdated ? updatedValue : previousRowId;
-    const result = this.queryRaw(
+    const result = this.executeWithProgressHandler(() => this.queryRaw(
       `SELECT CAST(rowid AS TEXT) FROM ${escapeMainIdentifier(table)} ` +
       `WHERE ${predicateColumn} = ? LIMIT 2`,
       [candidate ?? null]
-    );
+    ), undefined, this.editStatementTimeoutMs);
     if (result.rows.length === 0) {
       throw unresolvableTriggeredRowIdUpdateError(table);
     }
@@ -3954,11 +4424,12 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     const savepointName = this.createSavepointName('sp_update_pk_batch');
     await this.executeQuery(`SAVEPOINT ${savepointName}`);
     try {
-      await this.assertUpdateHasNoTargetTableTriggerWrites(
+      const setsChildKeys = await this.assertUpdateHasNoTargetTableTriggerWrites(
         table,
         updates.map(update => update.column),
         false
       );
+      const changesBefore = setsChildKeys ? this.readTotalChanges() : 0;
       // Metadata-only preflight must run before the established full prior-value
       // SELECT below. Normal bounded edits retain the same SAVEPOINT and update path.
       if (!isHistoryReplay && maxEditValueBytes !== undefined) {
@@ -4084,6 +4555,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         }
       }));
 
+      // Each row's UPDATE above changed exactly that row.
+      if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), updatesByRow.size, updatesByRow.size);
       await this.executeQuery(`RELEASE ${savepointName}`);
       return results;
     } catch (error) {
@@ -4197,7 +4670,10 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     let columnListSql: string | undefined;
     try {
       selectSql = extractViewSelectSql(createSql);
-      columnListSql = extractViewColumnListSql(createSql);
+      columnListSql = await viewColumnListToKeep(
+        extractViewColumnListSql(createSql),
+        () => this.readViewColumnNames(view)
+      );
     } catch (err) {
       if (!allowUnparsed) throw err;
       // Dropping depends only on the schema object name. Preserve opaque raw SQL
@@ -4229,6 +4705,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       if (this.memorySource) {
         const fs = getNodeFs();
         if (!fs) throw new Error('Cannot verify the database source file');
+        await this.followMemorySource(fs);
         assertDatabaseFileGenerationCurrent(fs, this.memorySource);
       }
       this.pagedState?.assertBaseUnchanged?.();
@@ -4270,9 +4747,18 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     return {
       storedSql,
       columnListSql: typeof storedSql === 'string'
-        ? extractViewColumnListSql(storedSql)
+        ? await viewColumnListToKeep(extractViewColumnListSql(storedSql), () => this.readViewColumnNames(view))
         : undefined
     };
+  }
+
+  /** The view's column names as SQLite reports them. */
+  private async readViewColumnNames(view: string): Promise<string[]> {
+    const rows = (await this.executeQuery(VIEW_COLUMN_NAMES_SQL, [view]))[0]?.rows ?? [];
+    return rows.map(row => {
+      if (typeof row[0] !== 'string') throw new Error(`SQLite returned invalid view column metadata for ${view}`);
+      return row[0];
+    });
   }
 
   async validateViewDefinition(
@@ -4332,13 +4818,15 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         return this.executeSingleQuery(
           `WITH ${previewSource} ${columnListSql} AS (${body}\n) ` +
           `SELECT * FROM ${previewSource} LIMIT ${boundedLimit}`,
-          cancellation
+          cancellation,
+          boundedLimit
         );
       }
       return this.executeSingleQuery(
         `WITH ${previewSource} AS (${body}\n) ` +
         `SELECT * FROM ${previewSource} LIMIT ${boundedLimit}`,
-        cancellation
+        cancellation,
+        boundedLimit
       );
     }
 
@@ -4357,7 +4845,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       );
       const result = this.executeSingleQuery(
         `SELECT * FROM ${escapeMainViewIdentifier(view)} LIMIT ${boundedLimit}`,
-        cancellation
+        cancellation,
+        boundedLimit
       );
       await this.executeQuery(`ROLLBACK TO ${savepointName}`);
       await this.executeQuery(`RELEASE ${savepointName}`);
@@ -4592,10 +5081,11 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         await this.assertRowIdBatchPriorsWithinEditLimit(table, updates, editLimitBytes);
       }
       const rowIdAliasColumn = await this.readRowIdAliasColumn(table);
-      await this.assertUpdateHasNoTargetTableTriggerWrites(
+      const setsChildKeys = await this.assertUpdateHasNoTargetTableTriggerWrites(
         table,
         updates.map(update => update.column)
       );
+      const changesBefore = setsChildKeys ? this.readTotalChanges() : 0;
       if (
         rowIdAliasColumn !== undefined
         && updates.some(update => sqliteIdentifiersEqual(update.column, rowIdAliasColumn))
@@ -4607,16 +5097,21 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           editLimitBytes,
           isHistoryReplay
         );
+        // Each cell's UPDATE there changed exactly its own row.
+        if (setsChildKeys) assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), updates.length, updates.length);
         await this.executeQuery(`RELEASE ${savepointName}`);
         return results;
       }
+      let updatedDirectly = 0;
       const escapedTable = escapeMainIdentifier(table);
       const rowIds = [...new Set(updates.map(update => validateRowId(update.rowId)))];
       const columns = [...new Set(updates.map(update => update.column))];
       const rowIdPredicates = buildRecordIdentityPredicateChunks(rowIds, rowIdIdentity);
       const currentValues = new Map<string, Map<string, StoredCellState>>();
       const textEncoding = this.getCellTextEncoding();
-      for (const predicate of rowIdPredicates) {
+      // Each read and write of the table below runs under the edit statement
+      // limit, restarted per statement as when each was its own call.
+      this.mapInDeadlineChunks(rowIdPredicates, predicate => {
         // History needs exact int64 values, not the display query conversion.
         const current = this.queryRaw(
           `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
@@ -4633,7 +5128,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           )));
           currentValues.set(String(validateRowId(row[0] as RecordId)), values);
         }
-      }
+      }, this.editStatementTimeoutMs);
       const results: Array<Omit<CellUpdateResult, 'postState'>> = [];
       const processedUpdates = updates.map(update => {
         const rowId = validateRowId(update.rowId);
@@ -4716,7 +5211,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
               // Cache parsed patch objects to optimize JS fallback for batch updates
               const parsedPatchCache = new Map<string, unknown>();
 
-              for (const update of columnUpdates) {
+              this.mapInDeadlineChunks(columnUpdates, update => {
                   const rowIdNum = validateRowId(update.rowId);
 
                   if (useNativePatch) {
@@ -4759,18 +5254,22 @@ export class WasmDatabaseEngine implements DatabaseOperations {
                       // Standard update
                       stmt.run(normalizeWasmBindParams([update.value, rowIdNum]));
                   }
-              }
+                  if (setsChildKeys) updatedDirectly += this.readChangesCount();
+              }, this.editStatementTimeoutMs);
           } finally {
               stmt.free();
               if (selectStmt) selectStmt.free();
           }
+      }
+      if (setsChildKeys) {
+        assertUpdateChangedOnlyItsRows(table, changesBefore, this.readTotalChanges(), updatedDirectly, updates.length);
       }
 
       // A trigger may move or delete an intrinsic rowid after an otherwise
       // successful per-cell UPDATE. Never commit history that still names a
       // vanished identity.
       const remainingRowIds = new Set<string>();
-      for (const predicate of rowIdPredicates) {
+      this.mapInDeadlineChunks(rowIdPredicates, predicate => {
         const remaining = this.queryRaw(
           `SELECT CAST(rowid AS TEXT) FROM ${escapedTable} ` +
           `WHERE ${predicate.sql}`,
@@ -4779,13 +5278,13 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         for (const row of remaining.rows) {
           remainingRowIds.add(String(validateRowId(row[0] as RecordId)));
         }
-      }
+      }, this.editStatementTimeoutMs);
       if (rowIds.some(rowId => !remainingRowIds.has(String(rowId)))) {
         throw unresolvableTriggeredRowIdUpdateError(table);
       }
 
       const postValues = new Map<string, Map<string, StoredCellState>>();
-      for (const predicate of rowIdPredicates) {
+      this.mapInDeadlineChunks(rowIdPredicates, predicate => {
         const post = this.queryRaw(
           `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
           `FROM ${escapedTable} WHERE ${predicate.sql}`,
@@ -4801,7 +5300,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           )));
           postValues.set(String(validateRowId(row[0] as RecordId)), values);
         }
-      }
+      }, this.editStatementTimeoutMs);
       const completedResults: CellUpdateResult[] = results.map(result => {
         const postState = postValues.get(String(result.rowId))?.get(result.columnName);
         if (!postState) {
@@ -5343,8 +5842,9 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     // Shared paged count policy (see src/core/paged-count.ts): large paged
     // opens answer unfiltered counts without a complete b-tree scan — rowid
     // tables use their span, while WITHOUT ROWID tables use a capped probe.
-    // OP_Count never yields to the progress handler and a full scan through
-    // per-page host reads starves RPC deadlines. Every WHERE condition
+    // A full scan through per-page host reads takes minutes on a large file:
+    // the progress handler ends it at the deadline (this build calls it from
+    // OP_Count too), which leaves no count. Every WHERE condition
     // buildCountQuery emits binds at least one parameter, so params.length
     // is exactly the "filtered" signal the demo worker derives from its own
     // WHERE clauses.
@@ -5393,7 +5893,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
             );
             if (resolved) return resolved;
           } catch {
-            // Never trade a failed bounded probe for the non-interruptible scan.
+            // Never trade a failed bounded probe for the full scan.
           }
           return {
             count: resolveFileSizeRowUpperBound(this.pagedState.fileSizeBytes),
@@ -5424,6 +5924,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     const rows = schemaResult[0]?.rows || [];
     const identities = buildTableIdentityMap(identityResult[0]?.rows || []);
+    // This engine has every module whose shadow tables SQLite names, so it lists them as 'shadow'.
+    const shadowReasons = shadowTablesOf(identityResult[0]?.rows || []).reasons;
 
     const tables = rows
         .filter(r => r[0] === 'table')
@@ -5431,7 +5933,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
           const identifier = r[1] as string;
           const identity = identities.get(identifier);
           if (!identity) throw new Error(`Table not found: ${identifier}`);
-          return { identifier, identity };
+          const readOnlyReason = shadowReasons.get(identifier);
+          return { identifier, identity, ...(readOnlyReason ? { readOnlyReason } : {}) };
         });
 
     const views = rows
@@ -5568,6 +6071,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
    * Release database resources.
    */
   shutdown(): void {
+    this.memorySourceFolder?.close();
     if (this.queryReadSession) {
       try {
         const { sessionId } = this.queryReadSession;
@@ -5600,11 +6104,47 @@ export class WasmDatabaseEngine implements DatabaseOperations {
   }
 
   /**
+   * Where the folder the database was read in moved, and another folder is
+   * at its path, the file's place there becomes the place its generation is
+   * checked at (`memorySourceFolder`).
+   */
+  private async followMemorySource(fs: NonNullable<ReturnType<typeof getNodeFs>>): Promise<void> {
+    const source = this.memorySource;
+    const held = this.memorySourceFolder;
+    if (!source || !held) return;
+    const separator = Math.max(source.canonicalPath.lastIndexOf('/'), source.canonicalPath.lastIndexOf('\\'));
+    try {
+      const folder = fs.statSync(source.canonicalPath.slice(0, separator) || '/', { bigint: true });
+      if (`${folder.dev}:${folder.ino}` === held.identity) return;
+    } catch {
+      // Nothing there: the held folder answers.
+    }
+    const now = await held.whereNow();
+    if (now === undefined) return;
+    const name = source.canonicalPath.slice(separator + 1);
+    const located = `${now}${source.canonicalPath.slice(separator)}`;
+    // Only the file it read, under its name there.
+    let entry = held.entry(name);
+    if (entry === undefined) {
+      try {
+        const stats = fs.lstatSync(located, { bigint: true });
+        entry = { dev: stats.dev, ino: stats.ino, isFile: stats.isFile() };
+      } catch {
+        return;
+      }
+    }
+    if (!entry.isFile || entry.dev !== source.fingerprint?.dev || entry.ino !== source.fingerprint.ino) return;
+    Object.assign(source, { sourcePath: located, canonicalPath: located });
+  }
+
+
+  /**
    * Write database directly to file system.
    */
   async writeToFile(
     path: string,
-    cancellation?: WasmOperationCancellation
+    cancellation?: WasmOperationCancellation,
+    expected?: SaveDestination
   ): Promise<DatabaseWriteResult | void> {
     if (this.pagedState?.writable) {
       throw new Error(
@@ -5616,8 +6156,13 @@ export class WasmDatabaseEngine implements DatabaseOperations {
 
     const signal = cancellationCheck(cancellation);
     signal?.throwIfAborted();
+    if (expected?.source && this.memorySource) {
+      // The file read is now there, in the folder it was read from, which
+      // moved: its generation is checked there, and a save of it lands there.
+      Object.assign(this.memorySource, { sourcePath: expected.source, canonicalPath: fs.realpathSync.native(expected.source) });
+    }
     const data = this.exportDatabaseImage();
-    await writeDatabaseSnapshotAtomically(
+    const { installed } = await writeDatabaseSnapshotAtomically(
       fs,
       this.memorySource?.sourcePath,
       path,
@@ -5629,10 +6174,15 @@ export class WasmDatabaseEngine implements DatabaseOperations {
       },
       signal,
       (level, message, error) => this.logger(level, message, error),
-      this.memorySource
+      this.memorySource,
+      undefined,
+      false,
+      expected,
+      // Where the snapshot would be staged, it is copied from this image.
+      data
     );
     // The image and its history remain authoritative in memory; only paged
     // and native engines need to reopen a descriptor after replacing a file.
-    return { requiresReopen: false };
+    return { requiresReopen: false, installed };
   }
 }

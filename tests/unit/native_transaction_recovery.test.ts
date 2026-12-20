@@ -11,6 +11,8 @@ import type { EstablishedDatabaseConnection } from '../../src/connectionTypes';
 import { importRowsAtomically } from '../../src/core/bulk-import';
 import { runReadSnapshot } from '../../src/core/operation-serializer';
 import { InvocationTimeoutError } from '../../src/core/rpc';
+import { HostBridge } from '../../src/hostBridge';
+import type { ModificationEntry } from '../../src/core/types';
 
 async function withNativeDatabase(
     testContext: TestContext,
@@ -267,5 +269,118 @@ it('retires a native connection when a nested savepoint cannot be recovered', as
         });
     } finally {
         callMock.mock.restore();
+    }
+});
+
+// Each generated value and each index key costs about a millisecond, so the
+// restore's row writes (fixture slow_rows) or its index rebuild (fixture
+// slow_index) outlast a write deadline of a few hundred milliseconds.
+for (const [table, fixtureSql] of [
+    ['slow_rows', `
+        CREATE TABLE slow_rows(id INTEGER PRIMARY KEY, n INTEGER, c INTEGER,
+            g INTEGER GENERATED ALWAYS AS (length(hex(zeroblob(1000000 + n)))) STORED);
+        WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1200)
+        INSERT INTO slow_rows(n, c) SELECT i, i FROM s;`],
+    ['slow_index', `
+        CREATE TABLE slow_index(id INTEGER PRIMARY KEY, n INTEGER, c INTEGER);
+        WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1200)
+        INSERT INTO slow_index(n, c) SELECT i, i FROM s;
+        CREATE INDEX slow_index_cost ON slow_index(length(hex(zeroblob(1000000 + n))));`]
+] as const) {
+    it(`answers a native write past its deadline with the worker's own error and keeps the connection (${table})`, async testContext => {
+        const workers: NativeWorkerProcess[] = [];
+        const start = NativeWorkerProcess.prototype.start;
+        testContext.mock.method(NativeWorkerProcess.prototype, 'start', function (this: NativeWorkerProcess, ...args: unknown[]) {
+            workers.push(this);
+            return (start as (...startArgs: unknown[]) => Promise<void>).apply(this, args);
+        });
+        await withNativeDatabase(testContext, async ({ databaseOps: engine, onDidInvalidate }, file) => {
+            const invalidations: Error[] = [];
+            const listener = onDidInvalidate?.(error => invalidations.push(error));
+            try {
+                const recorded: ModificationEntry[] = [];
+                const bridge = new HostBridge({ webviews: new Map(), context: {}, isReadOnly: false } as never, {
+                    uri: vscode.Uri.file(file), isConnected: true, fileParts: { filename: 'test.db' },
+                    isReadOnlyMode: false, connectionGeneration: 1, databaseOperations: engine,
+                    undoMemoryLimitBytes: 64 * 1024 * 1024,
+                    recordExternalModification: (modification: ModificationEntry) => { recorded.push(modification); }
+                } as never);
+                const rows = `SELECT id, n, c FROM ${table} ORDER BY id`;
+                const original = independentRows(file, rows);
+                await bridge.deleteColumns(table, ['c']);
+                assert.equal(recorded.length, 1);
+                const dropped = independentRows(file, `SELECT * FROM ${table} ORDER BY id`);
+
+                const worker = workers.at(-1)!;
+                worker.writeTimeoutMs = 300;
+                await assert.rejects(engine.undoModification(recorded[0]), error => {
+                    assert.equal(error instanceof InvocationTimeoutError, false, String(error));
+                    assert.match(String((error as Error).message), /Query execution timed out after \d+ms/);                    return true;
+                });
+                assert.equal(invalidations.length, 0, String(invalidations[0]));
+                assert.deepEqual(independentRows(file, `SELECT * FROM ${table} ORDER BY id`), dropped);
+                assert.deepEqual((await engine.executeQuery(`SELECT count(*) FROM ${table}`))[0].rows, [[1200]]);
+
+                // The same entry undoes once the deadline allows it.
+                worker.writeTimeoutMs = 120_000;
+                await engine.undoModification(recorded[0]);
+                assert.deepEqual(independentRows(file, rows), original);
+                assert.deepEqual(independentRows(file, 'PRAGMA quick_check'), [{ quick_check: 'ok' }]);
+            } finally {
+                listener?.dispose();
+            }
+        }, { fixtureSql });
+    });
+}
+
+// The row restore and the index rebuild each take 20 s of the 30 s write
+// limit on the host's clock: the limit holds for the restore as a whole.
+it('stops a native column-drop restore whose phases together pass one write deadline', async testContext => {
+    const actualCall = NativeWorkerProcess.prototype.call;
+    const realNow = Date.now;
+    let offset = 0;
+    let clockMoves = true;
+    testContext.mock.method(NativeWorkerProcess.prototype, 'call', async function <T>(
+        this: NativeWorkerProcess,
+        method: string,
+        args: unknown[] = [],
+        timeoutMs?: number,
+        signal?: AbortSignal,
+        workerTimeoutMs?: number
+    ): Promise<T> {
+        const result = await actualCall.call(this, method, args, timeoutMs, signal, workerTimeoutMs) as T;
+        if (clockMoves && (method === 'execBatch' || (method === 'runSingle' && String(args[1]).startsWith('CREATE INDEX')))) {
+            offset += 20_000;
+        }
+        return result;
+    });
+    Date.now = () => realNow() + offset;
+    try {
+        await withNativeDatabase(testContext, async ({ databaseOps: engine }, file) => {
+            const recorded: ModificationEntry[] = [];
+            const bridge = new HostBridge({ webviews: new Map(), context: {}, isReadOnly: false } as never, {
+                uri: vscode.Uri.file(file), isConnected: true, fileParts: { filename: 'test.db' },
+                isReadOnlyMode: false, connectionGeneration: 1, databaseOperations: engine,
+                undoMemoryLimitBytes: 64 * 1024 * 1024,
+                recordExternalModification: (modification: ModificationEntry) => { recorded.push(modification); }
+            } as never);
+            const state = () => independentRows(file, "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'phased' ORDER BY name");
+            const original = state();
+            await bridge.deleteColumns('phased', ['removed']);
+            const dropped = state();
+            await assert.rejects(engine.undoModification(recorded[0]), /timed out after 30000ms/);
+            assert.deepEqual(state(), dropped);
+            clockMoves = false;
+            await engine.undoModification(recorded[0]);
+            assert.deepEqual(state(), original);
+            assert.deepEqual(independentRows(file, 'SELECT * FROM phased'), [{ id: 1, removed: 'r', kept: 'k' }]);
+        }, {
+            fixtureSql: `
+                CREATE TABLE phased (id INTEGER PRIMARY KEY, removed TEXT, kept TEXT);
+                CREATE INDEX phased_kept ON phased (kept);
+                INSERT INTO phased VALUES (1, 'r', 'k');`
+        });
+    } finally {
+        Date.now = realNow;
     }
 });

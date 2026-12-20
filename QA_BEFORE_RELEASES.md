@@ -1070,8 +1070,8 @@ video Play button does not clear seek or fullscreen.
 - [ ] `G21` Set batch Empty. Apply batch Empty, verify zero-length TEXT remains distinct from NULL, then undo/redo.
 - [ ] `G22` Toggle batch JSON Patch. Apply a JSON merge patch with nested values and deletion, preserving unrelated keys. Verify full-value editing still preserves literal JSON nulls.
 - [ ] `G23` Apply batch Changes. Apply a mixed batch and compare all targeted rows. A rejected batch must not leave a partial update.
-- [ ] `G24` Copy selected cells with Ctrl/Cmd+C. Copy a selected cell rectangle and paste into a real text editor. Check tabs, newlines, Unicode, and ordering.
-- [ ] `G25` Copy selected rows with Ctrl/Cmd+C. Copy selected rows and paste into a real text editor; verify row scope, headers where supplied, and values.
+- [ ] `G24` Copy selected cells with Ctrl/Cmd+C. Copy a selected cell rectangle and paste into a real text editor. Check tabs, newlines, Unicode, and ordering. A value that holds a tab or a line break, or starts with a double quote, arrives in double quotes (line breaks as LF), and in a copy of several lines so does one with an odd number of double quotes (`5" screen`); one that starts with `=` has an apostrophe in front. One cell arrives as stored.
+- [ ] `G25` Copy selected rows with Ctrl/Cmd+C. Copy selected rows and paste into a real text editor; verify row scope, headers where supplied, and values, written as in `G24`.
 - [ ] `G26` Smart Delete with Ctrl/Cmd+Delete/Backspace. Exercise smart delete for cells, rows, and columns separately, including confirmations and undo/redo.
 - [ ] `G27` Type global filter. Enter a global search term and verify the typed value and expected matching columns.
 - [ ] `G28` Apply global filter / Enter. Apply through the search control and Enter separately; rows/count/highlights reflect the term.

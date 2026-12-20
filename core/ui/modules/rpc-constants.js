@@ -9,6 +9,13 @@ const INTERACTIVE_RPC_METHODS = new Set([
     'dropView',
     'updateCell',
     'updateCellBatch',
+    // An edit the engine stopped at its time limit asks whether to run it
+    // again without one, and then runs as long as the user lets it.
+    'insertRow',
+    'deleteRows',
+    'createTable',
+    'createView',
+    'addColumn',
     'confirmLargeChanges',
     'confirmLargeSelection',
     'openCellEditor',
@@ -18,6 +25,9 @@ const INTERACTIVE_RPC_METHODS = new Set([
     'saveFile',
     'selectFile',
     'exportTable',
+    // Asked right before exportTable and queued behind the same worker work,
+    // so it waits as long as the export it belongs to.
+    'probeExportStop',
     'showInformationToast',
     'showWarningToast',
     'showErrorToast'

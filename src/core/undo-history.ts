@@ -314,6 +314,15 @@ interface TrackerState<T> {
 // ============================================================================
 
 /**
+ * Where a document's file was when a backup was made, away from the
+ * document's own path: `path`, in the folder `folder` (`dev:ino`).
+ */
+export interface BackupLocation {
+  path: string;
+  folder: string;
+}
+
+/**
  * Tracks database modifications with undo/redo support.
  *
  * The tracker maintains a timeline of modifications that can be
@@ -365,6 +374,10 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   private uncommittedEntriesEvicted: boolean = false;
   /** The engine named by the backup this tracker was deserialized from. */
   private backupEngine: 'native' | 'wasm' | undefined;
+  /** PRAGMA foreign_keys of the session a WebAssembly backup was written in. */
+  private backupForeignKeysValue: 0 | 1 | undefined;
+  /** Where the backup this tracker was deserialized from found its file, away from the document's own path. */
+  private backupFoundAt: BackupLocation | undefined;
   /** Monotonic counter advanced whenever the undo/redo history changes. */
   private mutationRevision: number = 0;
   /** Monotonic counter advanced when older checkpoint positions may no longer name the same saved state. */
@@ -817,9 +830,14 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    *
    * @param engineKind - The engine the history was made on, which a hot-exit
    *   restore must reopen (its entries are in the file only on native)
+   * @param location - Where the document's file was found, when its folder
+   *   had moved away from the document's own path
+   * @param foreignKeys - PRAGMA foreign_keys of a WebAssembly session; its
+   *   presence also says that each entry made with foreign keys off is marked
+   *   (foreignKeysOff), so a restore replays every entry as it was made
    * @returns Binary representation of state
    */
-  serialize(engineKind?: 'native' | 'wasm'): Uint8Array {
+  serialize(engineKind?: 'native' | 'wasm', location?: BackupLocation, foreignKeys?: 0 | 1): Uint8Array {
     const table = new StorageClassListTable();
     const indexed = (entries: readonly T[]) => entries.map(entry => indexRowStorageClasses(entry, table));
     const payload = {
@@ -829,6 +847,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
       revertOnRestore: indexed(this.revertOnRestore),
       uncommittedEntriesEvicted: this.uncommittedEntriesEvicted,
       ...(engineKind === undefined ? {} : { engineKind }),
+      ...(foreignKeys === undefined ? {} : { foreignKeys }),
+      ...(location === undefined ? {} : { location: { path: location.path, folder: location.folder } }),
       ...(table.lists.length === 0 ? {} : { storageClassLists: table.lists })
     };
     // Preserve every non-JSON SQLite value used by undo and hot-exit replay.
@@ -863,6 +883,13 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     tracker.backupEngine = payload.engineKind === 'native' || payload.engineKind === 'wasm'
       ? payload.engineKind
       : undefined;
+    tracker.backupForeignKeysValue = payload.foreignKeys === 0 || payload.foreignKeys === 1
+      ? payload.foreignKeys
+      : undefined;
+    const location = payload.location as Partial<BackupLocation> | undefined;
+    tracker.backupFoundAt = typeof location?.path === 'string' && typeof location.folder === 'string'
+      ? { path: location.path, folder: location.folder }
+      : undefined;
 
     // Recalculate sizes for active timeline entries, redo entries, and captured
     // branch-revert entries so restored trackers enforce the same memory
@@ -893,6 +920,20 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   /** The engine a deserialized backup was written on; undefined before backups named it. */
   get backupEngineKind(): 'native' | 'wasm' | undefined {
     return this.backupEngine;
+  }
+
+  /**
+   * PRAGMA foreign_keys of the session a deserialized WebAssembly backup was
+   * written in; undefined for a backup from before entries were marked, whose
+   * edits were all made with foreign keys off.
+   */
+  get backupForeignKeys(): 0 | 1 | undefined {
+    return this.backupForeignKeysValue;
+  }
+
+  /** Where a deserialized backup found its file, when that was away from the document's own path. */
+  get backupLocation(): BackupLocation | undefined {
+    return this.backupFoundAt;
   }
 
   /**
@@ -932,6 +973,15 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     return this.timeline
       .slice(this.checkpointIndex)
       .filter(entry => entry.undoPolicy === 'barrier');
+  }
+
+  /**
+   * True once an edit was recorded after the saved state had been undone:
+   * neither Undo nor Redo leads back to it, so the document stays unsaved
+   * until it is saved or reverted.
+   */
+  get savedStateBeyondHistory(): boolean {
+    return this.revertOnRestore.length > 0;
   }
 
   /**

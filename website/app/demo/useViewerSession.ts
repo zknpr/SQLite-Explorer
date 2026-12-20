@@ -127,6 +127,30 @@ function createSharedCancellationFlag(signal?: AbortSignal) {
   };
 }
 
+/**
+ * Where the page is not cross-origin isolated, a request's cancellation is a
+ * pair of blob: URLs the worker reads while SQLite steps (requestCancellation
+ * in the worker): the signal revokes stopToken, and liveToken, revoked once
+ * the request has ended, tells the worker that a stop URL it cannot read was
+ * revoked before the request reached it.
+ */
+function createStopUrlCancellation(signal?: AbortSignal) {
+  if (!signal || typeof URL.createObjectURL !== 'function') return undefined;
+  const stopToken = URL.createObjectURL(new Blob([]));
+  const liveToken = URL.createObjectURL(new Blob([]));
+  const stop = () => URL.revokeObjectURL(stopToken);
+  if (signal.aborted) stop();
+  else signal.addEventListener('abort', stop, { once: true });
+  return {
+    flag: { stopToken, liveToken },
+    dispose: () => {
+      signal.removeEventListener('abort', stop);
+      stop();
+      URL.revokeObjectURL(liveToken);
+    }
+  };
+}
+
 // ============================================================================
 // Session Hook
 // ============================================================================
@@ -251,9 +275,11 @@ export function useViewerSession() {
     signal?: AbortSignal
   ): Promise<unknown> => {
     signal?.throwIfAborted();
-    const sharedCancellation = createSharedCancellationFlag(signal);
     const workerArgs = [...args];
     const cancellationIndex = CANCELLATION_PARAMETER_INDEX[method];
+    const sharedCancellation = cancellationIndex === undefined
+      ? undefined
+      : createSharedCancellationFlag(signal) ?? createStopUrlCancellation(signal);
     if (sharedCancellation && cancellationIndex !== undefined) {
       while (workerArgs.length < cancellationIndex) workerArgs.push(undefined);
       workerArgs[cancellationIndex] = sharedCancellation.flag;
@@ -847,8 +873,8 @@ export function useViewerSession() {
   const closeQueryEditor = useCallback(() => setQueryEditorOpen(false), []);
 
   const executeReadQuery = useCallback(
-    async (sql: string, parameters: string) =>
-      await callWorker('executeReadQuery', [sql, parameters]) as QueryResultSet,
+    async (sql: string, parameters: string, signal?: AbortSignal) =>
+      await callWorker('executeReadQuery', [sql, parameters], signal) as QueryResultSet,
     [callWorker]
   );
 

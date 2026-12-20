@@ -14,9 +14,16 @@ import {
     isViewDefinitionConflictError,
     isViewSourceChangedError,
     isViewDefinitionSnapshotCurrent,
-    isViewTriggerSnapshotCurrent
+    isViewTriggerSnapshotCurrent,
+    sqlCommentRanges
 } from '../../../src/core/view-utils.ts';
 import { assertUsableSqlIdentifier } from '../../../src/core/sql-utils.ts';
+import {
+    holdsDirectionControl,
+    readBackDirectionControls,
+    writeOutDirectionControls,
+    writeOutTypedDirectionControls
+} from './direction-controls.js';
 
 let editingViewName = null;
 let editingViewDefinitionSql;
@@ -42,6 +49,7 @@ function getElements() {
         title: document.getElementById('viewModalTitle'),
         name: document.getElementById('viewNameInput'),
         sql: document.getElementById('viewSelectSql'),
+        sqlBackdrop: document.getElementById('viewSelectSqlBackdrop'),
         feedback: document.getElementById('viewValidationStatus'),
         preview: document.getElementById('viewPreview'),
         triggerOptions: document.getElementById('viewTriggerOptions'),
@@ -51,6 +59,79 @@ function getElements() {
         reloadLatest: document.getElementById('btnReloadViewDefinition'),
         save: document.getElementById('btnSaveView')
     };
+}
+
+/**
+ * The editor wraps its lines. Under it, a layer holds the same text laid out
+ * the same way (viewer.css .view-sql-backdrop) with the comments as SQLite
+ * reads them tinted, so a row that wrapping starts inside a comment shows as
+ * comment.
+ */
+function syncViewSqlEditor() {
+    const { sql, sqlBackdrop } = getElements();
+    if (!sql || !sqlBackdrop) return;
+    const text = sql.value;
+    const parts = [];
+    let at = 0;
+    for (const [start, end] of sqlCommentRanges(text)) {
+        if (start > at) parts.push(document.createTextNode(text.slice(at, start)));
+        const comment = document.createElement('span');
+        comment.className = 'view-sql-comment';
+        comment.textContent = text.slice(start, end);
+        parts.push(comment);
+        at = end;
+    }
+    // The editor shows a row after a final line break, and the layer scrolls
+    // as far as the editor does: one more row keeps it from stopping short.
+    parts.push(document.createTextNode(`${text.slice(at)}\n `));
+    sqlBackdrop.replaceChildren(...parts);
+    syncViewSqlBackdrop();
+}
+
+/** Fit the comment layer to the inside of the editor and scroll it with it. */
+function syncViewSqlBackdrop() {
+    const { sql, sqlBackdrop } = getElements();
+    if (!sql || !sqlBackdrop) return;
+    Object.assign(sqlBackdrop.style, {
+        top: `${sql.offsetTop + sql.clientTop}px`,
+        left: `${sql.offsetLeft + sql.clientLeft}px`,
+        width: `${sql.clientWidth}px`,
+        height: `${sql.clientHeight}px`
+    });
+    sqlBackdrop.scrollTop = sql.scrollTop;
+    sqlBackdrop.scrollLeft = sql.scrollLeft;
+}
+
+/**
+ * A bidirectional control or direction mark typed or pasted into the editor
+ * is written out as the editor shows stored ones (direction-controls.js), the
+ * caret kept after the same text. Ordinary typing leaves the value alone, so
+ * the editor's own undo keeps working.
+ */
+function writeOutTypedControls(event) {
+    const sql = event.target;
+    if (event.isComposing || !holdsDirectionControl(sql.value)) return;
+    const caret = sql.selectionEnd ?? sql.value.length;
+    const before = writeOutTypedDirectionControls(sql.value.slice(0, caret));
+    sql.value = before + writeOutTypedDirectionControls(sql.value.slice(caret));
+    sql.setSelectionRange?.(before.length, before.length);
+}
+
+/** Show the editor's text from its start: caret and scroll at the top left. */
+function showViewSqlFromStart() {
+    const { sql } = getElements();
+    if (!sql) return;
+    sql.setSelectionRange?.(0, 0);
+    sql.scrollTop = 0;
+    sql.scrollLeft = 0;
+    // The editor has its size only once its dialog shows.
+    syncViewSqlBackdrop();
+}
+
+function loadViewSqlEditor(text) {
+    getElements().sql.value = writeOutDirectionControls(text);
+    syncViewSqlEditor();
+    showViewSqlFromStart();
 }
 
 function setFeedback(message, isError = false) {
@@ -107,7 +188,7 @@ function getDraft() {
     const elements = getElements();
     return {
         name: elements.name?.value ?? '',
-        selectSql: elements.sql?.value.trim() ?? '',
+        selectSql: readBackDirectionControls(elements.sql?.value ?? '').trim(),
         preserveTriggers: elements.preserveTriggers?.checked !== false
     };
 }
@@ -136,7 +217,7 @@ function applyViewDefinitionToEditor(definition) {
         sql: trigger.sql,
         ...(trigger.temporary ? { temporary: true } : {})
     }));
-    elements.sql.value = definition.selectSql;
+    loadViewSqlEditor(definition.selectSql);
     elements.preserveTriggers.checked = true;
 
     const triggerCount = definition.triggers?.length ?? 0;
@@ -171,6 +252,15 @@ export function initViews() {
     const sqlEditor = document.getElementById('viewSelectSql');
     sqlEditor?.addEventListener('keydown', handleTextareaTab);
     sqlEditor?.addEventListener('blur', () => resetTextareaTabFocusEscape(sqlEditor));
+    sqlEditor?.addEventListener('input', event => {
+        writeOutTypedControls(event);
+        syncViewSqlEditor();
+    });
+    sqlEditor?.addEventListener('scroll', syncViewSqlBackdrop);
+    // A resized editor, or one whose scrollbar comes or goes, wraps anew.
+    if (sqlEditor && typeof ResizeObserver === 'function') {
+        new ResizeObserver(syncViewSqlBackdrop).observe(sqlEditor);
+    }
     document.getElementById('btnValidateView')?.addEventListener('click', () => validateDraft());
     document.getElementById('btnPreviewView')?.addEventListener('click', previewDraft);
     document.getElementById('btnSaveView')?.addEventListener('click', saveDraft);
@@ -194,7 +284,7 @@ export function openCreateViewModal() {
     elements.title.textContent = 'Create View';
     elements.name.value = '';
     elements.name.disabled = false;
-    elements.sql.value = 'SELECT 1 AS value';
+    loadViewSqlEditor('SELECT 1 AS value');
     elements.sql.disabled = false;
     elements.triggerOptions.hidden = true;
     elements.preserveTriggers.checked = true;
@@ -207,6 +297,8 @@ export function openCreateViewModal() {
     setFeedback('');
     clearPreview();
     openModal('viewModal');
+    // As in openEditViewModal: set the start again once the dialog shows.
+    showViewSqlFromStart();
 }
 
 export async function openEditViewModal(view) {
@@ -237,6 +329,9 @@ export async function openEditViewModal(view) {
         setFeedback('');
         clearPreview();
         openModal('viewModal');
+        // A scroll offset from an earlier session comes back when the
+        // dialog shows, so the start is set again once it is shown.
+        showViewSqlFromStart();
         updateStatus('Ready');
     } catch (err) {
         if (!isSuperseded()) updateStatus(`Error: ${getErrorMessage(err)}`);
@@ -525,6 +620,7 @@ export async function dropViewFromSidebar(view) {
             state.gridOversizedCells = {};
             state.gridReadOnlyRowReasons = {};
             document.getElementById('tableNameLabel').textContent = 'No table selected';
+            document.getElementById('tableNameLabel').title = '';
             showEmptyState();
             updateToolbarButtons();
             persistState();

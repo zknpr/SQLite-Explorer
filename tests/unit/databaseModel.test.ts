@@ -3,6 +3,7 @@ import { describe, it, before, after, beforeEach, afterEach, mock } from 'node:t
 import assert from 'node:assert';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import Module from 'node:module';
 import esbuild from 'esbuild';
 import * as vscode from 'vscode';
@@ -15,17 +16,19 @@ import { NativeWorkerProcess } from '../../src/nativeWorker';
 import type { DatabaseOperations, LabeledModification, ModificationEntry } from '../../src/core/types';
 import { serializeOperations } from '../../src/core/operation-serializer';
 import { importRowsAtomically } from '../../src/core/bulk-import';
-import { encodePrimaryKeyRecordId } from '../../src/core/row-identity';
+import { encodePrimaryKeyRecordId, MAIN_TABLE_KIND_SQL } from '../../src/core/row-identity';
+import { DESTINATION_READ_CAP_BYTES } from '../../src/atomicWorkspaceWrite';
 
 const databaseModelPath = path.resolve(__dirname, '../../src/databaseModel.ts');
 const databaseModelSource = fs.readFileSync(databaseModelPath, 'utf8');
 
-function loadBrowserDatabaseModel() {
+// `browser: false` builds it as the desktop runs it; `outputChannel` stands in for the extension's.
+function loadBrowserDatabaseModel(options: { browser?: boolean; outputChannel?: { appendLine(line: string): void } } = {}) {
     const jsCode = esbuild.transformSync(databaseModelSource, {
         loader: 'ts',
         format: 'cjs',
         define: {
-            'import.meta.env.VSCODE_BROWSER_EXT': 'true'
+            'import.meta.env.VSCODE_BROWSER_EXT': String(options.browser ?? true)
         }
     }).code;
 
@@ -41,7 +44,7 @@ function loadBrowserDatabaseModel() {
             return { createDatabaseConnection: async () => ({}) };
         }
         if (request.endsWith('main')) {
-            return { GlobalOutputChannel: null };
+            return { GlobalOutputChannel: options.outputChannel ?? null };
         }
         return originalRequire.call(this, request);
     };
@@ -122,6 +125,7 @@ describe('isAutoCommitEnabled', () => {
         configMap = new Map();
         mockVscode.workspace.getConfiguration = () => ({
             get: (key: string, defaultVal: any) => configMap.has(key) ? configMap.get(key) : defaultVal,
+            inspect: (key: string) => ({ key, globalValue: configMap.get(key), workspaceValue: undefined }),
             update: () => Promise.resolve()
         });
 
@@ -150,6 +154,7 @@ describe('isAutoCommitEnabled', () => {
         configMap.clear();
         mockVscode.workspace.getConfiguration = () => ({
             get: (key: string, defaultVal: any) => configMap.has(key) ? configMap.get(key) : defaultVal,
+            inspect: (key: string) => ({ key, globalValue: configMap.get(key), workspaceValue: undefined }),
             update: () => Promise.resolve()
         });
     });
@@ -219,6 +224,19 @@ describe('isAutoCommitEnabled', () => {
 
 
 
+
+// Production DatabaseOperations always includes executeQuery: the document
+// reads PRAGMA foreign_keys through it on each WebAssembly connection.
+// Focused doubles that omit it answer that one statement, enforced.
+const answerForeignKeys = (ops: any) => {
+    if (ops && typeof ops === 'object') {
+        ops.executeQuery ??= async (sql: string) => {
+            if (sql !== 'PRAGMA foreign_keys') throw new Error(`Unexpected statement for a test double: ${sql}`);
+            return [{ headers: ['foreign_keys'], rows: [[1]] }];
+        };
+    }
+    return ops;
+};
 
 describe('DatabaseDocument save/saveAs fallback', () => {
     let DatabaseDocument: any;
@@ -300,6 +318,10 @@ describe('DatabaseDocument save/saveAs fallback', () => {
             activeWorkerMethods?: { [Symbol.dispose](): void };
             connectionFactory?: () => Promise<any>;
             onDidInvalidate?: import('../../src/connectionTypes').EstablishedDatabaseConnection['onDidInvalidate'];
+            documentClass?: unknown;
+            tracker?: unknown;
+            recoveredView?: boolean;
+            throughLink?: boolean;
         } = {}
     ) => {
         const mockViewerProvider = {
@@ -314,20 +336,35 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         // Production DatabaseOperations always includes ping. Supply the
         // no-op barrier for focused persistence doubles that omit it.
         dbOps.ping ??= async () => true;
-        const connectionFactory = options.connectionFactory ?? (async () => ({
-            workerMethods: { [Symbol.dispose]: () => {} },
-            establishConnection
-        }));
+        answerForeignKeys(dbOps);
+        const answeringConnections = (open: (...args: any[]) => any) => async (...args: any[]) => {
+            const result = await open(...args);
+            if (result?.databaseOps) answerForeignKeys(result.databaseOps);
+            return result;
+        };
+        const connectionFactory = options.connectionFactory
+            ? async () => {
+                const bundle = await options.connectionFactory!();
+                return bundle?.establishConnection
+                    ? { ...bundle, establishConnection: answeringConnections(bundle.establishConnection.bind(bundle)) }
+                    : bundle;
+            }
+            : (async () => ({
+                workerMethods: { [Symbol.dispose]: () => {} },
+                establishConnection: answeringConnections(establishConnection)
+            }));
 
-        return new (DatabaseDocument as any)(
+        return new ((options.documentClass ?? DatabaseDocument) as any)(
             mockViewerProvider,
             uri,
-            null, // tracker
+            options.tracker ?? null,
             options.autoCommitEnabled ?? false,
             {
                 databaseOps: dbOps,
                 isReadOnly: options.initialReadOnly ?? false,
                 storage: options.initialStorage,
+                recoveredView: options.recoveredView,
+                throughLink: options.throughLink,
                 onDidInvalidate: options.onDidInvalidate
             },
             options.activeWorkerMethods ?? { [Symbol.dispose]: () => {} },
@@ -531,6 +568,83 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         assert.strictEqual(doc.connectionGeneration, 1);
     });
 
+    it('save: records no file for a document whose open recorded none', async () => {
+        const ops = {
+            engineKind: Promise.resolve('wasm'),
+            writeToFile: async () => ({ requiresReopen: false, installed: { dev: 1n, ino: 5n } })
+        };
+        const doc = createDocBypassingFactory(ops, createFileUri('/test/unrecorded.db'));
+        try {
+            assert.strictEqual(doc.openedFrom, undefined);
+            await doc.save();
+            assert.strictEqual(doc.openedFrom, undefined);
+        } finally {
+            doc.dispose();
+        }
+    });
+
+    it('save: reopens a paged document only on the file its save left', async () => {
+        for (const [file, adopted] of [['7:10', false], ['7:9', true]] as const) {
+            let disposed = 0;
+            const replacementOps = { engineKind: Promise.resolve('wasm') };
+            const pagedOps = {
+                engineKind: Promise.resolve('wasm'),
+                writeToFile: async () => ({ requiresReopen: true, installed: { dev: 7n, ino: 9n } })
+            };
+            const doc = createDocBypassingFactory(pagedOps, createFileUri('/test/paged-installed.db'), undefined, {
+                initialStorage: 'paged',
+                connectionFactory: async () => ({
+                    workerMethods: { [Symbol.dispose]: () => { disposed++; } },
+                    establishConnection: async () => ({ databaseOps: replacementOps, isReadOnly: false, storage: 'paged', file })
+                })
+            });
+            try {
+                if (adopted) {
+                    await doc.save();
+                    assert.strictEqual(doc.databaseOperations, replacementOps);
+                    assert.strictEqual(doc.isReadOnlyMode, false);
+                    assert.strictEqual(disposed, 0);
+                } else {
+                    await assert.rejects(doc.save(), /^Error: The database was saved, but its path now leads to another file than the one just saved\. Reload opens the file there now\.$/);
+                    assert.notStrictEqual(doc.databaseOperations, replacementOps);
+                    assert.strictEqual(doc.isReadOnlyMode, true);
+                    assert.strictEqual(disposed, 1);
+                }
+            } finally {
+                doc.dispose();
+            }
+        }
+    });
+
+    it('saveAs: reopens a document whose own file it replaced only on the file the save left', async () => {
+        for (const [file, adopted] of [['3:5', false], ['3:4', true]] as const) {
+            const replacementOps = { engineKind: Promise.resolve('native') };
+            const ops = {
+                engineKind: Promise.resolve('native'),
+                writeToFile: async () => ({ requiresReopen: true, installed: { dev: 3n, ino: 4n } })
+            };
+            const doc = createDocBypassingFactory(
+                ops,
+                createFileUri('/test/own-file.db'),
+                async () => ({ databaseOps: replacementOps, isReadOnly: false, file })
+            );
+            try {
+                const saving = doc.saveAs(createFileUri('/test/own-file-alias.db'), undefined);
+                if (adopted) {
+                    await saving;
+                    assert.strictEqual(doc.databaseOperations, replacementOps);
+                } else {
+                    // The file was saved: the message says so, and that the path leads elsewhere now.
+                    await assert.rejects(saving, (error: Error) =>
+                        /^The database was saved, but its path now leads to another file than the one just saved\./.test(error.message));
+                    assert.notStrictEqual(doc.databaseOperations, replacementOps);
+                }
+            } finally {
+                doc.dispose();
+            }
+        }
+    });
+
     it('save: drains a deferred atomic batch before advancing the connection generation', async () => {
         const mutationStarted = createDeferred<void>();
         const finishMutation = createDeferred<void>();
@@ -539,6 +653,11 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         let savedValue = 'before';
         const rawOps = {
             engineKind: Promise.resolve('wasm' as const),
+            // The grid's edits first read the kind of their table.
+            executeQuery: async (sql: string) => {
+                assert.strictEqual(sql, MAIN_TABLE_KIND_SQL);
+                return [{ headers: ['type'], rows: [['table']] }];
+            },
             updateCellBatch: async () => {
                 events.push('mutation-start');
                 mutationStarted.resolve();
@@ -1216,6 +1335,141 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         }
     });
 
+    it('writes a read-only view whose journal holds a transaction only to another file: not by Save, nor by Save As over its own', async () => {
+        const bytes = new Uint8Array([7, 8, 9]);
+        const sourceUri = createUri('vscode-vfs', '/repo/main.db');
+        const targetUri = createUri('vscode-vfs', '/repo/copy.db');
+        const doc = createDocBypassingFactory({
+            engineKind: Promise.resolve('wasm'),
+            serializeDatabase: async () => bytes
+        }, sourceUri, undefined, { initialReadOnly: true, recoveredView: true });
+        const written: string[] = [];
+        let content: Uint8Array | undefined;
+        const originalFs = mockVscode.workspace.fs;
+        Object.defineProperty(mockVscode.workspace, 'fs', {
+            value: {
+                ...originalFs,
+                stat: async () => { throw Object.assign(new Error('not there'), { code: 'FileNotFound' }); },
+                writeFile: async (uri: any, data: Uint8Array) => { written.push(uri.toString()); content = data; },
+                rename: async (_from: any, to: any) => { written.push(`rename ${to.toString()}`); }
+            } as any,
+            writable: true,
+            configurable: true
+        });
+        try {
+            await assert.rejects(doc.save(undefined), /Document is read-only/);
+            await assert.rejects(
+                doc.saveAs(createUri('vscode-vfs', '/repo/main.db'), undefined),
+                /is shown read-only from a copy, because its rollback journal holds a transaction\. Save it with Save As to another file\./
+            );
+            assert.strictEqual(written.length, 0);
+            await doc.saveAs(targetUri, undefined);
+            assert.deepStrictEqual(content, bytes);
+            assert.ok(written.includes(`rename ${targetUri.toString()}`));
+            assert.ok(!written.some(at => at.includes('main.db')));
+        } finally {
+            Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+        }
+    });
+
+    it('writes a database reached through a link its file system does not resolve only to another file: not by Save, nor by Save As over its own', async () => {
+        const bytes = new Uint8Array([7, 8, 9]);
+        const sourceUri = createUri('vscode-remote', '/repo/linked.db');
+        const targetUri = createUri('vscode-remote', '/repo/copy.db');
+        const doc = createDocBypassingFactory({
+            engineKind: Promise.resolve('wasm'),
+            serializeDatabase: async () => bytes
+        }, sourceUri, undefined, { initialReadOnly: true, throughLink: true });
+        const written: string[] = [];
+        let content: Uint8Array | undefined;
+        const originalFs = mockVscode.workspace.fs;
+        Object.defineProperty(mockVscode.workspace, 'fs', {
+            value: {
+                ...originalFs,
+                stat: async () => { throw Object.assign(new Error('not there'), { code: 'FileNotFound' }); },
+                writeFile: async (uri: any, data: Uint8Array) => { written.push(uri.toString()); content = data; },
+                rename: async (_from: any, to: any) => { written.push(`rename ${to.toString()}`); }
+            } as any,
+            writable: true,
+            configurable: true
+        });
+        try {
+            await assert.rejects(doc.save(undefined), /Document is read-only/);
+            await assert.rejects(
+                doc.saveAs(createUri('vscode-remote', '/repo/linked.db'), undefined),
+                /is shown read-only, because it is reached through a link whose target this file system does not show\. Save it with Save As to another file\./
+            );
+            assert.strictEqual(written.length, 0);
+            await doc.saveAs(targetUri, undefined);
+            assert.deepStrictEqual(content, bytes);
+            assert.ok(written.includes(`rename ${targetUri.toString()}`));
+            assert.ok(!written.some(at => at.includes('linked.db')));
+        } finally {
+            Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+        }
+    });
+
+    it('save: refuses, as before, a workspace destination its file system marks as a link, writing nothing', async () => {
+        const sourceUri = createUri('vscode-remote', '/repo/linked.db');
+        const doc = createDocBypassingFactory({
+            engineKind: Promise.resolve('wasm'),
+            serializeDatabase: async () => new Uint8Array([1, 2, 3])
+        }, sourceUri);
+        const written: string[] = [];
+        const originalFs = mockVscode.workspace.fs;
+        Object.defineProperty(mockVscode.workspace, 'fs', {
+            value: {
+                ...originalFs,
+                // VS Code's disk provider types a linked file File | SymbolicLink.
+                stat: async () => ({ type: mockVscode.FileType.File | mockVscode.FileType.SymbolicLink, ctime: 1, mtime: 1, size: 3 }),
+                readFile: async () => new Uint8Array([1, 2, 3]),
+                writeFile: async (uri: any) => { written.push(uri.toString()); }
+            } as any,
+            writable: true,
+            configurable: true
+        });
+        try {
+            await assert.rejects(doc.save(undefined), /Cannot inspect the database destination before saving/);
+            assert.deepStrictEqual(written, []);
+        } finally {
+            Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+        }
+    });
+
+    it('saveAs: reads an existing destination within the size limit, and compares a larger one by its stat', async () => {
+        const sourceUri = createUri('vscode-vfs', '/repo/source.sqlite');
+        const targetUri = createUri('vscode-vfs', '/repo/copy.sqlite');
+        const originalFs = mockVscode.workspace.fs;
+        try {
+            const outcomes: Array<[number, number, number]> = [];
+            for (const [limit, size] of [[1000, 5000], [0, DESTINATION_READ_CAP_BYTES + 1], [8000, 5000], [0, 5000]]) {
+                const doc = createDocBypassingFactory({
+                    engineKind: Promise.resolve('wasm'),
+                    serializeDatabase: async () => new Uint8Array(3)
+                }, sourceUri);
+                doc.getFileSizeLimit = () => limit;
+                let reads = 0;
+                Object.defineProperty(mockVscode.workspace, 'fs', {
+                    value: {
+                        ...originalFs,
+                        stat: async () => ({ type: 1, ctime: 1, mtime: 1, size }),
+                        readFile: async () => { reads++; return new Uint8Array(size); },
+                        writeFile: async () => {},
+                        delete: async () => {}
+                    } as any,
+                    writable: true,
+                    configurable: true
+                });
+                await doc.saveAs(targetUri, undefined);
+                outcomes.push([limit, size, reads]);
+            }
+            // Read twice where it is read: before the save and right before the write.
+            assert.deepStrictEqual(outcomes, [[1000, 5000, 0], [0, DESTINATION_READ_CAP_BYTES + 1, 0], [8000, 5000, 2], [0, 5000, 2]]);
+        } finally {
+            Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+        }
+    });
+
     it('saveAs: enforces maxFileSize against the serialized image, not stale source metadata', async () => {
         const sourceUri = createUri('vscode-vfs', '/repo/source.sqlite');
         const targetUri = createUri('vscode-vfs', '/repo/copy.sqlite');
@@ -1775,6 +2029,310 @@ describe('DatabaseDocument save/saveAs fallback', () => {
                 configurable: true
             });
         }
+    });
+
+    describe('with the extension storage on this machine', () => {
+        let storageFolder: string;
+        beforeEach(() => {
+            storageFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-explorer-storage-'));
+        });
+        afterEach(() => {
+            fs.rmSync(storageFolder, { recursive: true, force: true });
+        });
+
+        const storageUri = () => ({ ...mockVscode.Uri.file(storageFolder), scheme: 'vscode-userdata' });
+        const copies = () => {
+            const folder = path.join(storageFolder, 'workspace-save-copies');
+            return fs.existsSync(folder) ? fs.readdirSync(folder).map(name => path.join(folder, name)) : [];
+        };
+        const providerOver = (resources: Map<string, Uint8Array>, writeFile: (uri: any, content: Uint8Array) => Promise<void>) => ({
+            ...mockVscode.workspace.fs,
+            stat: async (uri: any) => {
+                const bytes = resources.get(uri.toString());
+                if (!bytes) {
+                    const error = new Error('missing');
+                    (error as any).code = 'FileNotFound';
+                    throw error;
+                }
+                return { type: 1, ctime: 1, mtime: 1, size: bytes.byteLength };
+            },
+            readFile: async (uri: any) => resources.get(uri.toString())!,
+            writeFile,
+            delete: async (uri: any) => { resources.delete(uri.toString()); }
+        });
+        const withProvider = async (provider: unknown, run: () => Promise<void>) => {
+            const originalFs = mockVscode.workspace.fs;
+            Object.defineProperty(mockVscode.workspace, 'fs', { value: provider, writable: true, configurable: true });
+            try {
+                await run();
+            } finally {
+                Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+            }
+        };
+
+        it('save: keeps the complete copy of a non-file database there when the destination write fails', async () => {
+            const sourceUri = createUri('vscode-vfs', '/github/user/repo/test.db');
+            const image = new Uint8Array([4, 5, 6]);
+            const resources = new Map<string, Uint8Array>([[sourceUri.toString(), new Uint8Array([9, 9, 9])]]);
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => image
+            }, sourceUri);
+            doc.viewerProvider.context.globalStorageUri = storageUri();
+
+            await withProvider(providerOver(resources, async (uri, content) => {
+                if (uri.toString() === sourceUri.toString()) {
+                    resources.set(uri.toString(), new Uint8Array([4]));
+                    throw new Error('provider failed while writing the destination');
+                }
+                resources.set(uri.toString(), content);
+            }), async () => {
+                const error = await doc.save().then(() => undefined, (reason: unknown) => reason);
+                assert.ok(error instanceof Error);
+                const shown = (plainNotificationError(error) as Error).message;
+                const kept = copies();
+                assert.strictEqual(kept.length, 1, 'the complete copy must remain');
+                assert.match(shown, /^Failed to save database: /);
+                assert.ok(shown.includes(path.basename(kept[0])), shown);
+                assert.deepStrictEqual(new Uint8Array(fs.readFileSync(kept[0])), image);
+                assert.deepStrictEqual([...resources.keys()], [sourceUri.toString()]);
+            });
+        });
+
+        it('saveAs: writes an existing non-file destination in place after a copy there', async () => {
+            const sourceUri = createUri('untitled', '/new.sqlite');
+            const targetUri = createUri('vscode-vfs', '/repo/copy.sqlite');
+            const image = new Uint8Array([4, 5, 6]);
+            const resources = new Map<string, Uint8Array>([[targetUri.toString(), new Uint8Array([1, 2, 3])]]);
+            const written: Array<{ uri: string; length: number }> = [];
+            let copiesDuringWrite: string[] = [];
+            let besideBytes: Uint8Array | undefined;
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => image
+            }, sourceUri);
+            doc.viewerProvider.context.globalStorageUri = storageUri();
+
+            await withProvider(providerOver(resources, async (uri, content) => {
+                written.push({ uri: uri.toString(), length: content.byteLength });
+                if (uri.toString() === targetUri.toString()) copiesDuringWrite = copies();
+                else besideBytes = content.slice();
+                resources.set(uri.toString(), content);
+            }), async () => {
+                await doc.saveAs(targetUri, undefined);
+                assert.strictEqual(written.length, 2);
+                assert.notStrictEqual(written[0].uri, targetUri.toString());
+                assert.deepStrictEqual(besideBytes, new Uint8Array(image.byteLength), "the file beside the destination holds zeros of the image's length");
+                assert.deepStrictEqual(written[1], { uri: targetUri.toString(), length: image.byteLength });
+                assert.strictEqual(copiesDuringWrite.length, 1);
+                assert.deepStrictEqual(copies(), []);
+                assert.deepStrictEqual([...resources.keys()], [targetUri.toString()]);
+                assert.deepStrictEqual(resources.get(targetUri.toString()), image);
+            });
+        });
+
+        it('save and Save As: write the error of a failed non-file save, and the errors it came from, to the output channel', async () => {
+            const lines: string[] = [];
+            const { DatabaseDocument: LoggingDocument } = loadBrowserDatabaseModel({
+                browser: false,
+                outputChannel: { appendLine: line => lines.push(line) }
+            });
+            const sourceUri = createUri('vscode-vfs', '/github/user/repo/test.db');
+            const otherUri = createUri('vscode-vfs', '/github/user/repo/other.db');
+            const resources = new Map<string, Uint8Array>([
+                [sourceUri.toString(), new Uint8Array([9, 9, 9])],
+                [otherUri.toString(), new Uint8Array([8, 8, 8])]
+            ]);
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => new Uint8Array([7, 8, 9])
+            }, sourceUri, undefined, { documentClass: LoggingDocument });
+            // Neither the extension storage nor the temporary folder can take the copy.
+            const blocked = path.join(storageFolder, 'not-a-folder');
+            fs.writeFileSync(blocked, '');
+            doc.viewerProvider.context.globalStorageUri = { ...mockVscode.Uri.file(blocked), scheme: 'vscode-userdata' };
+            const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+            Object.assign(process.env, { TMPDIR: blocked, TEMP: blocked, TMP: blocked });
+            try {
+                await withProvider(providerOver(resources, async (uri, content) => {
+                    resources.set(uri.toString(), content);
+                }), async () => {
+                    // Save As passes the error on as it is; save shows it in its own message.
+                    const refusal = await doc.saveAs(otherUri, undefined).then(() => undefined, (reason: unknown) => reason);
+                    assert.ok(refusal instanceof Error);
+                    assert.match(refusal.message, /^No private copy of the database could be made in .* or in the temporary folder; the database was not changed\.$/);
+                    assert.ok(refusal.cause instanceof Error);
+                    const logged = [`[Save] Not saved: ${refusal.message}`, `[Save] Caused by: ${refusal.cause.message}`];
+                    // Lines that say where the copy went may come first.
+                    const failure = () => lines.filter(line => /^\[Save\] (Not saved|Caused by): /.test(line));
+                    assert.deepStrictEqual(failure(), logged);
+
+                    lines.length = 0;
+                    await assert.rejects(() => doc.save(), (error: Error) => error.message === `Failed to save database: ${refusal.message}`
+                        && (error.cause as Error | undefined)?.message === refusal.message);
+                    assert.deepStrictEqual(failure(), logged);
+                    assert.deepStrictEqual(resources.get(sourceUri.toString()), new Uint8Array([9, 9, 9]));
+                    assert.deepStrictEqual(resources.get(otherUri.toString()), new Uint8Array([8, 8, 8]));
+                });
+            } finally {
+                for (const [key, value] of Object.entries(saved)) {
+                    if (value === undefined) delete process.env[key];
+                    else process.env[key] = value;
+                }
+            }
+        });
+
+        it('saveAs: says once, without the credentials its address carries, that a destination past the size limit was compared by its stat', async () => {
+            const sourceUri = createUri('vscode-vfs', '/repo/source.sqlite');
+            const said: string[][] = [];
+            for (const [name, address] of [
+                ['with credentials', 'vscode-vfs://userpart:passpart@host.example/repo/copy.sqlite?token=querypart&x=1'],
+                ['plain', 'vscode-vfs://host.example/repo/copy.sqlite']
+            ]) {
+                const lines: string[] = [];
+                const { DatabaseDocument: LoggingDocument } = loadBrowserDatabaseModel({
+                    browser: false,
+                    outputChannel: { appendLine: line => lines.push(line) }
+                });
+                const doc = createDocBypassingFactory({
+                    engineKind: Promise.resolve('wasm'),
+                    serializeDatabase: async () => new Uint8Array(3)
+                }, sourceUri, undefined, { documentClass: LoggingDocument });
+                doc.getFileSizeLimit = () => 1000;
+                const target = { ...createUri('vscode-vfs', '/repo/copy.sqlite'), toString: () => address, with: (changes: { path?: string }) => createUri('vscode-vfs', changes.path ?? '/repo/copy.sqlite') };
+                // The instance the document loaded above uses.
+                (Module.createRequire(databaseModelPath)('./atomicWorkspaceWrite') as typeof import('../../src/atomicWorkspaceWrite')).comparedByStat.told = false;
+                const originalFs = mockVscode.workspace.fs;
+                Object.defineProperty(mockVscode.workspace, 'fs', {
+                    value: {
+                        ...originalFs,
+                        stat: async () => ({ type: 1, ctime: 1, mtime: 1, size: 5000 }),
+                        readFile: async () => { throw new Error('not read'); },
+                        writeFile: async () => {},
+                        delete: async () => {}
+                    } as any,
+                    writable: true,
+                    configurable: true
+                });
+                try {
+                    await doc.saveAs(target as any, undefined);
+                } finally {
+                    Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+                }
+                said.push([name, ...lines.filter(line => line.includes('compared with what it held by its size'))]);
+            }
+            assert.deepStrictEqual(said, [
+                ['with credentials', '[Save] A destination larger than 1000 bytes is compared with what it held by its size, times and permissions, not by its contents (said once per session): vscode-vfs://***@host.example/repo/copy.sqlite?***'],
+                ['plain', '[Save] A destination larger than 1000 bytes is compared with what it held by its size, times and permissions, not by its contents (said once per session): vscode-vfs://host.example/repo/copy.sqlite']
+            ]);
+        });
+
+        it('save: writes the errors a provider gives to the output channel without the credentials they carry', async () => {
+            const lines: string[] = [];
+            const { DatabaseDocument: LoggingDocument } = loadBrowserDatabaseModel({
+                browser: false,
+                outputChannel: { appendLine: line => lines.push(line) }
+            });
+            const sourceUri = createUri('vscode-vfs', '/github/user/repo/test.db');
+            const resources = new Map<string, Uint8Array>([[sourceUri.toString(), new Uint8Array([9, 9, 9])]]);
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => new Uint8Array([7, 8, 9])
+            }, sourceUri, undefined, { documentClass: LoggingDocument });
+            doc.viewerProvider.context.globalStorageUri = storageUri();
+            const secrets = ['userpart:passpart', 'querypart', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlcGFydA',
+                'ghp_abcdefghijklmnopqrstuvwxyz0123456789', 'bearerpart0123456789', 'apikeypart'];
+            const providerText = 'Unable to write https://userpart:passpart@storage.example/db/test.db?sig=querypart&x=1 ' +
+                `(token ${secrets[2]}, ${secrets[3]}, Authorization: Bearer ${secrets[4]}, api_key=${secrets[5]}) at /github/user/repo/test.db`;
+            await withProvider(providerOver(resources, async (uri, content) => {
+                if (uri.toString() === sourceUri.toString()) throw new Error(providerText);
+                resources.set(uri.toString(), content);
+            }), async () => {
+                await assert.rejects(() => doc.save());
+                const logged = lines.filter(line => line.startsWith('[Save]')).join('\n');
+                assert.match(logged, /(Not saved|Caused by): .*Unable to write https:\/\/\S*storage\.example\/db\/test\.db.* at \/github\/user\/repo\/test\.db/,
+                    'the provider\'s text reaches the channel with its host, path and words');
+                for (const secret of secrets) assert.ok(!logged.includes(secret), `the channel holds no ${secret}`);
+            });
+        });
+
+        it('save: writes each line about where the copy went to the output channel, with the error only where there is one', { skip: process.platform !== 'darwin' }, async t => {
+            const lines: string[] = [];
+            const { DatabaseDocument: LoggingDocument } = loadBrowserDatabaseModel({
+                browser: false,
+                outputChannel: { appendLine: line => lines.push(line) }
+            });
+            const sourceUri = createUri('vscode-vfs', '/github/user/repo/test.db');
+            const resources = new Map<string, Uint8Array>([[sourceUri.toString(), new Uint8Array([9, 9, 9])]]);
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => new Uint8Array([7, 8, 9])
+            }, sourceUri, undefined, { documentClass: LoggingDocument });
+            // No program that reads access entries is on this machine.
+            const childProcess = require('node:child_process') as typeof import('node:child_process');
+            const spawn = childProcess.spawnSync;
+            t.mock.method(childProcess, 'spawnSync', ((program: string, ...rest: unknown[]) => (['/bin/ls', '/bin/chmod', '/usr/bin/ruby'].includes(program)
+                ? { pid: 0, output: null, stdout: '', stderr: '', status: null, signal: null, error: Object.assign(new Error(`spawnSync ${program} ENOENT`), { code: 'ENOENT' }) }
+                : (spawn as (...all: unknown[]) => unknown)(program, ...rest))) as typeof spawn);
+            const temporary = path.join(storageFolder, 'temporary');
+            fs.mkdirSync(temporary, { mode: 0o700 });
+            const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+            Object.assign(process.env, { TMPDIR: temporary, TEMP: temporary, TMP: temporary });
+            try {
+                await withProvider(providerOver(resources, async (uri, content) => {
+                    resources.set(uri.toString(), content);
+                }), async () => {
+                    doc.viewerProvider.context.globalStorageUri = storageUri();
+                    await doc.save();
+                    assert.deepStrictEqual(resources.get(sourceUri.toString()), new Uint8Array([7, 8, 9]));
+                    assert.deepStrictEqual(lines.filter(line => line.startsWith('[Save] ')), [
+                        `[Save] The access entries of ${path.join(storageFolder, 'workspace-save-copies')} could not be read: no program that reads them can be started; its mode decides`
+                    ]);
+
+                    // The control: a line with an error after it. The storage cannot take the copy.
+                    lines.length = 0;
+                    const blocked = path.join(storageFolder, 'not-a-folder');
+                    fs.writeFileSync(blocked, '');
+                    doc.viewerProvider.context.globalStorageUri = { ...mockVscode.Uri.file(blocked), scheme: 'vscode-userdata' };
+                    resources.set(sourceUri.toString(), new Uint8Array([9, 9, 9]));
+                    await doc.save();
+                    assert.deepStrictEqual(resources.get(sourceUri.toString()), new Uint8Array([7, 8, 9]));
+                    const own = path.join(fs.realpathSync.native(temporary), `sqlite-explorer-copies-${process.geteuid!()}`);
+                    const made = lines.filter(line => line.startsWith(`[Save] The copy of the database is made in ${own} (`));
+                    assert.strictEqual(made.length, 1, lines.join('\n'));
+                    assert.match(made[0], /\(ENOTDIR: not a directory, mkdir .*\)$/);
+                    assert.ok(lines.includes(`[Save] The access entries of ${own} could not be read: no program that reads them can be started; its mode decides`), lines.join('\n'));
+                });
+            } finally {
+                for (const [key, value] of Object.entries(saved)) {
+                    if (value === undefined) delete process.env[key];
+                    else process.env[key] = value;
+                }
+            }
+        });
+
+        it('save: reports a refused non-file write with the same message and keeps no copy', async () => {
+            const sourceUri = createUri('vscode-vfs', '/github/user/repo/test.db');
+            const resources = new Map<string, Uint8Array>([[sourceUri.toString(), new Uint8Array([9, 9, 9])]]);
+            const doc = createDocBypassingFactory({
+                engineKind: Promise.resolve('wasm'),
+                serializeDatabase: async () => new Uint8Array([7, 8, 9])
+            }, sourceUri);
+            doc.viewerProvider.context.globalStorageUri = storageUri();
+
+            await withProvider(providerOver(resources, async (uri, content) => {
+                if (uri.scheme === sourceUri.scheme) throw new Error('NoPermissions: read-only filesystem');
+                resources.set(uri.toString(), content);
+            }), async () => {
+                await assert.rejects(
+                    () => doc.save(),
+                    (error: Error) => error.message === 'Failed to save database: NoPermissions: read-only filesystem'
+                );
+                assert.deepStrictEqual(copies(), []);
+                assert.deepStrictEqual([...resources.keys()], [sourceUri.toString()]);
+                assert.deepStrictEqual(resources.get(sourceUri.toString()), new Uint8Array([9, 9, 9]));
+            });
+        });
     });
 
     it('save: does not checkpoint edits recorded while writeFile is still pending', async () => {
@@ -2812,23 +3370,44 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         assert.strictEqual(writes, 1, 'the no-write lease must end before a later ordinary Save');
     });
 
-    it('rejects a failed Undo or Redo without links in the error VS Code shows', async t => {
-        // VS Code shows a rejected custom-document Undo or Redo in its own
-        // notification. SQLite's error quotes the name of the CHECK constraint
-        // a crafted file's rows already violate.
-        const VSCODE_LINK = /\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi;
-        const linked = '[Open details](command:workbench.action.showCommands)';
+    // SQLite's error quotes the name of the CHECK constraint a crafted file's
+    // rows already violate, and the notification shows it.
+    const VSCODE_LINK = /\[([^\]]+)\]\(((?:https?:\/\/|command:|file:)[^\)\s]+)(?: (["'])(.+?)(\3))?\)/gi;
+    const LINKED = '[Open details](command:workbench.action.showCommands)';
+
+    /** A document whose one edit, 'before' to 'after', the CHECK constraint refuses to undo or redo while it holds. */
+    async function documentWithGuardedEdit(t: { after(fn: () => void): void; mock: typeof mock }, earlierEdit = false) {
         const { operations } = await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false });
         const engine = operations as DatabaseOperations & { shutdown(): void };
         t.after(() => engine.shutdown());
         await engine.executeQuery(
-            `CREATE TABLE t(v TEXT CONSTRAINT "${linked}" CHECK (v NOT IN ('before', 'after')));`
+            `CREATE TABLE t(v TEXT CONSTRAINT "${LINKED}" CHECK (v NOT IN ('before', 'after')));`
             + " PRAGMA ignore_check_constraints = ON; INSERT INTO t VALUES ('after'); PRAGMA ignore_check_constraints = OFF"
         );
-        t.mock.method(mockVscode.window, 'showErrorMessage', async () => undefined);
+        const shown: string[] = [];
+        t.mock.method(mockVscode.window, 'showErrorMessage', async (message: string) => { shown.push(message); return undefined; });
+        t.mock.method(mockVscode.l10n, 't', (message: string, ...args: unknown[]) => message.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)])));
         const doc = createDocBypassingFactory(engine, createFileUri('/test/linked-history-error.db'));
-        let edit: { undo(): Promise<void>; redo(): Promise<void> } | undefined;
-        doc.onDidChange((event: { undo(): Promise<void>; redo(): Promise<void> }) => { edit = event; });
+        const published: Array<{ label: string; undo(): Promise<void>; redo(): Promise<void> }> = [];
+        doc.onDidChange((event: { label: string; undo(): Promise<void>; redo(): Promise<void> }) => { published.push(event); });
+        let keptUnsaved = 0;
+        doc.onDidKeepUnsavedChanges(() => { keptUnsaved++; });
+        if (earlierEdit) {
+            await engine.executeQuery("CREATE TABLE u(w TEXT); INSERT INTO u VALUES ('second')");
+            doc.recordModification({
+                label: 'Update u.w',
+                description: 'Update u.w',
+                modificationType: 'cell_update',
+                targetTable: 'u',
+                targetRowId: 1,
+                targetColumn: 'w',
+                priorValue: 'first',
+                newValue: 'second',
+                priorState: { storageClass: 'text', value: 'first' },
+                postState: { storageClass: 'text', value: 'second' }
+            });
+            published.pop();
+        }
         doc.recordModification({
             label: 'Update t.v',
             description: 'Update t.v',
@@ -2841,17 +3420,91 @@ describe('DatabaseDocument save/saveAs fallback', () => {
             priorState: { storageClass: 'text', value: 'before' },
             postState: { storageClass: 'text', value: 'after' }
         });
-        const withoutLinks = (error: unknown) => {
-            assert.match((error as Error).message, /Open details/, 'control arm: the constraint name supplied the error');
-            assert.deepStrictEqual([...(error as Error).message.matchAll(VSCODE_LINK)], []);
-            return true;
-        };
+        const value = async () => (await engine.executeQuery('SELECT v FROM t'))[0].rows[0][0];
+        const checks = (on: boolean) => engine.executeQuery(`PRAGMA ignore_check_constraints = ${on ? 'OFF' : 'ON'}`);
+        return { shown, published, value, checks, keptUnsaved: () => keptUnsaved };
+    }
+    const withoutLinks = (message: string | undefined) => {
+        assert.match(message ?? '', /Open details/, 'control arm: the constraint name supplied the error');
+        assert.deepStrictEqual([...(message ?? '').matchAll(VSCODE_LINK)], []);
+    };
+    const settled = () => new Promise(resolve => setTimeout(resolve, 0));
 
-        await assert.rejects(edit!.undo(), withoutLinks);
-        await engine.executeQuery('PRAGMA ignore_check_constraints = ON');
-        await edit!.undo();
-        await engine.executeQuery('PRAGMA ignore_check_constraints = OFF');
-        await assert.rejects(edit!.redo(), withoutLinks);
+    // A rejected Undo makes VS Code drop the document's whole undo history and
+    // show its tab clean, over unsaved WebAssembly edits too.
+    it('gives VS Code an Undo that failed again as a new edit, so it stays the next Undo, and shows the error without links', async t => {
+        const { shown, published, value, checks } = await documentWithGuardedEdit(t);
+        const [edit] = published;
+        await edit.undo();
+        withoutLinks(shown.pop());
+        assert.equal(await value(), 'after');
+        await settled();
+        assert.equal(published.length, 2);
+        const again = published[1];
+        assert.equal(again.label, edit.label);
+        // VS Code took the first as undone and may still offer its Redo, which
+        // must not apply the edit a second time.
+        await edit.redo();
+        await edit.undo();
+        assert.equal(await value(), 'after');
+        await checks(false);
+        await again.undo();
+        assert.equal(await value(), 'before');
+        await again.redo();
+        assert.equal(await value(), 'after');
+        await settled();
+        assert.equal(published.length, 2, 'an Undo and a Redo that worked publish nothing');
+        assert.deepStrictEqual(shown, []);
+    });
+
+    it('keeps the tab unsaved once an edit made after undoing the saved state leaves it beyond Undo and Redo, until a save', async () => {
+        const tracker = new ModificationTracker<any>();
+        const doc = createDocBypassingFactory({ undoModification: async () => {}, redoModification: async () => {} }, undefined, undefined, { tracker });
+        let kept = 0;
+        doc.onDidKeepUnsavedChanges(() => { kept++; });
+        const edits: Array<{ undo(): Promise<void> }> = [];
+        doc.onDidChange((event: { undo(): Promise<void> }) => { edits.push(event); });
+        const edit = (label: string) => doc.recordModification({ label, description: label, modificationType: 'cell_update', targetTable: 't', targetRowId: 1, targetColumn: 'v' });
+        edit('E');
+        edit('F');
+        await tracker.createCheckpoint();
+        // Control: an edit after the saved state, and an Undo back to it.
+        edit('G');
+        await edits[2].undo();
+        assert.equal(kept, 0);
+        assert.equal(tracker.hasUncommittedChanges(), false);
+        // Undo the saved edit, then edit: VS Code's save point now names the new edit.
+        await edits[1].undo();
+        edit('H');
+        assert.equal(kept, 1);
+        assert.equal(tracker.hasUncommittedChanges(), true);
+        edit('I');
+        assert.equal(kept, 2, 'it stays so until a save');
+        await tracker.createCheckpoint();
+        edit('J');
+        assert.equal(kept, 2);
+    });
+
+    it('resolves a Redo that failed, keeps the tab unsaved while edits are, and runs it after VS Code\'s next Undo and Redo', async t => {
+        const { shown, published, value, checks, keptUnsaved } = await documentWithGuardedEdit(t, true);
+        const [edit] = published;
+        await checks(false);
+        await edit.undo();
+        assert.equal(await value(), 'before');
+        await checks(true);
+        await edit.redo();
+        withoutLinks(shown.pop());
+        assert.equal(await value(), 'before');
+        assert.equal(keptUnsaved(), 1);
+        await settled();
+        assert.equal(published.length, 1, 'VS Code cannot be given a Redo');
+        // VS Code now takes the edit as applied: its Undo changes nothing, and
+        // the Redo after it runs the edit.
+        await edit.undo();
+        assert.equal(await value(), 'before');
+        await checks(false);
+        await edit.redo();
+        assert.equal(await value(), 'after');
     });
 
     it('keeps obsolete host Undo and Redo clean without replaying discarded history', async t => {
@@ -2923,6 +3576,11 @@ describe('DatabaseDocument save/saveAs fallback', () => {
         const replacementOps = { engineKind: Promise.resolve('native' as const) };
         const dbOps = {
             engineKind: Promise.resolve('native' as const),
+            // The grid's edits first read the kind of their table.
+            executeQuery: async (sql: string) => {
+                assert.strictEqual(sql, MAIN_TABLE_KIND_SQL);
+                return [{ headers: ['type'], rows: [['table']] }];
+            },
             updateCellBatch: async () => {
                 mutationStarted.resolve();
                 await finishMutation.promise;
@@ -3164,12 +3822,14 @@ describe('DatabaseDocument save/saveAs fallback', () => {
 
     it('preserves forced read-only, auto-commit, and SQL logging when reconnecting', async () => {
         const originalOps = { engineKind: Promise.resolve('wasm') };
-        let freshQueryCalls = 0;
+        const freshQueries: string[] = [];
         const freshOps = {
             engineKind: Promise.resolve('wasm'),
-            executeQuery: async () => {
-                freshQueryCalls++;
-                return [{ headers: ['value'], rows: [[1]] }];
+            executeQuery: async (sql: string) => {
+                freshQueries.push(sql);
+                return sql === 'PRAGMA foreign_keys'
+                    ? [{ headers: ['foreign_keys'], rows: [[1]] }]
+                    : [{ headers: ['value'], rows: [[1]] }];
             }
         };
         const connectionCalls: unknown[][] = [];
@@ -3195,13 +3855,18 @@ describe('DatabaseDocument save/saveAs fallback', () => {
             doc.uri,
             'reconnect.db',
             true,
-            true
+            true,
+            // No backup's engine, and no folder recorded to open it in.
+            undefined,
+            undefined
         ]]);
         assert.strictEqual(doc.isReadOnlyMode, true);
         assert.deepStrictEqual(queryResult[0].rows, [[1]]);
-        assert.strictEqual(freshQueryCalls, 1);
-        assert.strictEqual(loggedLines.length, 1);
-        assert.match(loggedLines[0], /\[reconnect\.db\] SELECT 1/);
+        // The reconnect reads the connection's foreign-key setting once.
+        assert.deepStrictEqual(freshQueries, ['PRAGMA foreign_keys', 'SELECT 1']);
+        assert.strictEqual(loggedLines.length, 2);
+        assert.match(loggedLines[0], /\[reconnect\.db\] PRAGMA foreign_keys/);
+        assert.match(loggedLines[1], /\[reconnect\.db\] SELECT 1/);
     });
 
     it('force-reloads saved bytes and rolls history back after a revert RPC timeout', async () => {
@@ -3568,11 +4233,11 @@ describe('DatabaseDocument hot-exit restore', () => {
             newValue: 'draft'
         });
         const backupData = tracker.serialize();
-        const restoreOps = {
+        const restoreOps = answerForeignKeys({
             engineKind: Promise.resolve('wasm' as const),
             applyModifications: async () => { throw new Error('restore failed'); }
-        };
-        const reconnectedOps = { engineKind: Promise.resolve('wasm' as const) };
+        });
+        const reconnectedOps = answerForeignKeys({ engineKind: Promise.resolve('wasm' as const) });
         const connectionCalls: unknown[][] = [];
         const originalFs = mockVscode.workspace.fs;
         const originalShowErrorMessage = mockVscode.window.showErrorMessage;
@@ -3655,6 +4320,162 @@ describe('DatabaseDocument hot-exit restore', () => {
         }
     });
 
+    it('marks WebAssembly edits made with foreign keys off and replays them so after a hot exit', async () => {
+        let openedEngine: 'native' | 'wasm' = 'wasm';
+        let backupBytes: Uint8Array | undefined;
+        let foreignKeys = 1;
+        // The setting a new connection opens with.
+        let openedForeignKeys = 1;
+        const replayed: Array<[string, number]> = [];
+        const originalFs = mockVscode.workspace.fs;
+        const moduleCache = require('module')._cache;
+        const workerFactoryPath = require.resolve('../../src/workerFactory');
+        const originalWorkerFactoryCacheEntry = moduleCache[workerFactoryPath];
+        const databaseModelModulePath = require.resolve('../../src/databaseModel');
+
+        Object.defineProperty(mockVscode.workspace, 'fs', {
+            value: {
+                ...originalFs,
+                readFile: async () => backupBytes,
+                writeFile: async (_uri: unknown, bytes: Uint8Array) => { backupBytes = bytes; }
+            },
+            writable: true,
+            configurable: true
+        });
+        moduleCache[workerFactoryPath] = {
+            id: workerFactoryPath,
+            filename: workerFactoryPath,
+            loaded: true,
+            exports: {
+                createDatabaseConnection: async () => ({
+                    establishConnection: async () => {
+                        foreignKeys = openedForeignKeys;
+                        return {
+                            databaseOps: {
+                                engineKind: Promise.resolve(openedEngine),
+                                ping: async () => {},
+                                undoModification: async () => {},
+                                applyModifications: async (entries: LabeledModification[]) => {
+                                    for (const entry of entries) replayed.push([entry.label, foreignKeys]);
+                                },
+                                executeQuery: async (sql: string) => {
+                                    const set = /^PRAGMA foreign_keys = (ON|OFF)$/.exec(sql);
+                                    if (set) foreignKeys = set[1] === 'ON' ? 1 : 0;
+                                    return set ? [] : [{ headers: ['foreign_keys'], rows: [[foreignKeys]] }];
+                                }
+                            },
+                            isReadOnly: false
+                        };
+                    },
+                    workerMethods: { [Symbol.dispose]: () => {} }
+                })
+            }
+        };
+        delete moduleCache[databaseModelModulePath];
+
+        try {
+            const { DatabaseDocument } = require('../../src/databaseModel');
+            let documentCount = 0;
+            const create = (backupId?: string) => DatabaseDocument.create(
+                {
+                    reporter: undefined,
+                    isVerified: true,
+                    context: { extensionUri: mockVscode.Uri.file('/ext') },
+                    forceReadOnly: false,
+                    outputChannel: undefined
+                },
+                mockVscode.Uri.file(`/test/foreign-keys-${++documentCount}.db`),
+                { backupId }
+            );
+            const cancellation = {
+                isCancellationRequested: false,
+                onCancellationRequested: () => ({ dispose: () => {} })
+            };
+            const edit = (label: string): LabeledModification => ({
+                label,
+                description: label,
+                modificationType: 'cell_update',
+                targetTable: 'items',
+                targetRowId: 1,
+                targetColumn: 'value',
+                priorValue: 'saved',
+                newValue: label
+            });
+            const backup = async (document: { backup: (uri: unknown, token: unknown) => Promise<unknown> }) => {
+                await document.backup(mockVscode.Uri.file('/backup/foreign-keys'), cancellation);
+                return JSON.parse(new TextDecoder().decode(backupBytes!));
+            };
+
+            const wasm = await create();
+            const on = edit('on');
+            const off = edit('off');
+            wasm.recordModification(on);
+            wasm.noteForeignKeys(false);
+            // The host bridge records through this method.
+            wasm.recordExternalModification(off);
+            assert.strictEqual(on.foreignKeysOff, undefined);
+            assert.strictEqual(off.foreignKeysOff, true);
+            const written = await backup(wasm);
+            assert.strictEqual(written.foreignKeys, 0);
+            assert.deepStrictEqual(written.timeline.map((entry: LabeledModification) => entry.foreignKeysOff), [undefined, true]);
+            wasm.noteForeignKeys(true);
+            assert.strictEqual((await backup(wasm)).foreignKeys, 1);
+            wasm.noteForeignKeys(false);
+            await backup(wasm);
+
+            // The restore replays each edit with its own setting and the
+            // session goes on with foreign keys off, marking its next edit.
+            const restored = await create('vscode-userdata:///backup/foreign-keys');
+            assert.deepStrictEqual(replayed, [['on', 1], ['off', 0]]);
+            assert.strictEqual(foreignKeys, 0);
+            const next = edit('next');
+            restored.recordModification(next);
+            assert.strictEqual(next.foreignKeysOff, true);
+
+            // A connection that opens with foreign keys off marks the edits
+            // made on it, at an open and at a reconnect.
+            openedForeignKeys = 0;
+            const opensOff = await create();
+            const atOpen = edit('at open');
+            opensOff.recordModification(atOpen);
+            assert.strictEqual(atOpen.foreignKeysOff, true);
+            openedForeignKeys = 1;
+            const reopened = await create();
+            openedForeignKeys = 0;
+            await reopened.reloadFromDisk();
+            const atReconnect = edit('at reconnect');
+            reopened.recordModification(atReconnect);
+            assert.strictEqual(atReconnect.foreignKeysOff, true);
+            const reopenedOn = await create();
+            openedForeignKeys = 1;
+            await reopenedOn.reloadFromDisk();
+            const enforcedAgain = edit('enforced again');
+            reopenedOn.recordModification(enforcedAgain);
+            assert.strictEqual(enforcedAgain.foreignKeysOff, undefined);
+
+            // Native writes every edit to the file: nothing is marked or recorded.
+            openedEngine = 'native';
+            const native = await create();
+            native.noteForeignKeys(false);
+            const nativeEdit = edit('native');
+            native.recordModification(nativeEdit);
+            assert.strictEqual(nativeEdit.foreignKeysOff, undefined);
+            assert.strictEqual((await backup(native)).foreignKeys, undefined);
+        } finally {
+            Object.defineProperty(mockVscode.workspace, 'fs', {
+                value: originalFs,
+                writable: true,
+                configurable: true
+            });
+            if (originalWorkerFactoryCacheEntry) {
+                moduleCache[workerFactoryPath] = originalWorkerFactoryCacheEntry;
+            } else {
+                delete moduleCache[workerFactoryPath];
+            }
+            delete moduleCache[databaseModelModulePath];
+        }
+    });
+
     it('restores a hot-exit backup on the engine that wrote it', async () => {
         // Native has written a backup's unsaved edits to the file already and
         // WebAssembly replays them, so a restore on the other engine would
@@ -3689,13 +4510,13 @@ describe('DatabaseDocument hot-exit restore', () => {
                     establishConnection: async (...args: unknown[]) => {
                         connectionCalls.push(args);
                         return {
-                            databaseOps: {
+                            databaseOps: answerForeignKeys({
                                 engineKind: Promise.resolve(openedEngine),
                                 ping: async () => {},
                                 applyModifications: async () => {
                                     if (replayFails) throw new Error('replay failed');
                                 }
-                            },
+                            }),
                             isReadOnly: false
                         };
                     },
@@ -3992,8 +4813,12 @@ describe('DatabaseDocument undo/redo error handling', () => {
 
         assert.ok(undoAction, 'Undo action should be emitted');
 
-        await assert.rejects(undoAction, /Test Undo Error/);
-        await assert.rejects(undoAction, /Test Undo Error/);
+        const failed = undoAction;
+        await undoAction!();
+        // VS Code is given the edit again as a new one, its next Undo.
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.notStrictEqual(undoAction, failed);
+        await undoAction!();
 
         assert.strictEqual(errorMessageShown, true, 'Error message should be shown for failed undo');
         assert.strictEqual(undoAttempts, 2, 'A failed undo must remain available for retry');
@@ -4048,8 +4873,11 @@ describe('DatabaseDocument undo/redo error handling', () => {
         assert.ok(redoAction, 'Redo action should be emitted');
 
         await undoAction!();
-        await assert.rejects(redoAction, /Test Redo Error/);
-        await assert.rejects(redoAction, /Test Redo Error/);
+        await redoAction!();
+        // VS Code takes it as redone: its next Undo finds it not redone, and
+        // the Redo after that runs it again.
+        await undoAction!();
+        await redoAction!();
 
         assert.strictEqual(errorMessageShown, true, 'Error message should be shown for failed redo');
         assert.strictEqual(redoAttempts, 2, 'A failed redo must remain available for retry');

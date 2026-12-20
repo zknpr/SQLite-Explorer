@@ -23,7 +23,7 @@ interface DemoSqlEditorProps {
   open: boolean;
   databaseName: string;
   onClose: () => void;
-  executeQuery: (sql: string, parameters: string) => Promise<QueryResultSet>;
+  executeQuery: (sql: string, parameters: string, signal?: AbortSignal) => Promise<QueryResultSet>;
 }
 
 export default function DemoSqlEditor({ open, databaseName, onClose, executeQuery }: DemoSqlEditorProps) {
@@ -31,11 +31,16 @@ export default function DemoSqlEditor({ open, databaseName, onClose, executeQuer
   const input = useRef<HTMLTextAreaElement>(null);
   const pending = useRef(false);
   const requestId = useRef(0);
+  /** Stops the running query: Cancel, closing the editor, or a new worker. */
+  const activeRun = useRef<AbortController | null>(null);
+  /** Cancel is removed when the query ends; focus then goes back to the SQL input. */
+  const cancelFocused = useRef(false);
   const [sql, setSql] = useState('SELECT 1 AS value;');
   const [parameters, setParameters] = useState('[]');
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<QueryResultSet | null>(null);
+  const [cancelled, setCancelled] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [page, setPage] = useState(0);
 
@@ -44,32 +49,48 @@ export default function DemoSqlEditor({ open, databaseName, onClose, executeQuer
       dialog.current?.showModal();
       input.current?.focus();
     } else {
+      activeRun.current?.abort();
       dialog.current?.close();
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!running && cancelFocused.current) {
+      cancelFocused.current = false;
+      input.current?.focus();
+    }
+  }, [running]);
+
   // The parent remounts this editor when replacing the worker, including reloads
   // of the same file. A retired connection must never repopulate the new editor.
-  useEffect(() => () => { requestId.current++; }, []);
+  useEffect(() => () => {
+    requestId.current++;
+    activeRun.current?.abort();
+  }, []);
 
   const run = async () => {
     if (pending.current || !sql.trim()) return;
     pending.current = true;
     const id = ++requestId.current;
+    const controller = new AbortController();
+    activeRun.current = controller;
     setRunning(true);
     setError(null);
+    setCancelled(false);
     setResult(null);
     setPage(0);
     const started = performance.now();
     try {
-      const nextResult = await executeQuery(sql, parameters);
+      const nextResult = await executeQuery(sql, parameters, controller.signal);
       if (requestId.current !== id) return;
       setResult(nextResult);
       setElapsed(Math.round(performance.now() - started));
     } catch (failure) {
       if (requestId.current !== id) return;
-      setError(failure instanceof Error ? failure.message : String(failure));
+      if (controller.signal.aborted) setCancelled(true);
+      else setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
+      if (activeRun.current === controller) activeRun.current = null;
       if (requestId.current === id) {
         pending.current = false;
         setRunning(false);
@@ -140,16 +161,26 @@ export default function DemoSqlEditor({ open, databaseName, onClose, executeQuer
           </details>
           <div className="my-4 flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-(--ui-subtle-fg)">1,000 rows · 128 columns · 4 MiB result limit · 30s timeout</p>
-            <button type="button" disabled={running || !sql.trim()} onClick={() => void run()}
-              className={`${buttonClass} flex items-center gap-2 bg-(--ui-accent) text-(--ui-accent-fg) hover:opacity-90`}>
-              <Play size={14} aria-hidden="true" />
-              {running ? 'Running…' : 'Run query'}
-              <span className="text-xs opacity-80" aria-hidden="true">⌘/Ctrl ↵</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {running && (
+                <button type="button" onClick={() => activeRun.current?.abort()}
+                  onFocus={() => { cancelFocused.current = true; }}
+                  onBlur={() => { cancelFocused.current = false; }}
+                  className={`${buttonClass} border border-(--ui-edge) hover:bg-(--ui-subtle)`}>
+                  Cancel query
+                </button>
+              )}
+              <button type="button" disabled={running || !sql.trim()} onClick={() => void run()}
+                className={`${buttonClass} flex items-center gap-2 bg-(--ui-accent) text-(--ui-accent-fg) hover:opacity-90`}>
+                <Play size={14} aria-hidden="true" />
+                {running ? 'Running…' : 'Run query'}
+                <span className="text-xs opacity-80" aria-hidden="true">⌘/Ctrl ↵</span>
+              </button>
+            </div>
           </div>
           {error && <p role="alert" className="mb-3 break-words rounded-md border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">{error}</p>}
           <div role="status" className="text-sm text-(--ui-subtle-fg)">
-            {running ? 'Running query…' : result ? `${count.toLocaleString('en-US')} ${count === 1 ? 'row' : 'rows'} · ${elapsed} ms` : 'Results will appear here.'}
+            {running ? 'Running query…' : cancelled ? 'Query cancelled.' : result ? `${count.toLocaleString('en-US')} ${count === 1 ? 'row' : 'rows'} · ${elapsed} ms` : 'Results will appear here.'}
           </div>
           {result && (
             <section aria-label="Query results" className="mt-3">

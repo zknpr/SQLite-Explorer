@@ -7,10 +7,15 @@ import { updateStatus } from './ui.js';
 import { openModal, closeModal, registerModalCloseHandler } from './modals.js';
 import { escapeHtml, getErrorMessage } from './utils.js';
 import { getSelectedRowActionEligibility } from './data-utils.js';
+import { copySelectionForSpreadsheet } from './clipboard.js';
 
 let nextExportSessionId = 0;
 let exportSession = null;
 let isSubmittingExport = false;
+
+// Cancel shows beside the status once an export has run this long, so an
+// ordinary export that ends at once never shows it.
+const EXPORT_CANCEL_DELAY_MS = 400;
 
 registerModalCloseHandler('exportModal', () => {
     exportSession = null;
@@ -36,6 +41,13 @@ export function initExport() {
     document.getElementById('btnExport')?.addEventListener('click', openExportModal);
     document.getElementById('btnSubmitExport')?.addEventListener('click', submitExport);
     document.getElementById('exportFormat')?.addEventListener('change', onExportFormatChange);
+    document.getElementById('btnCopyForSpreadsheet')?.addEventListener('click', submitCopyForSpreadsheet);
+}
+
+/** Copy for Spreadsheet, offered beside Export: it copies the grid selection. */
+async function submitCopyForSpreadsheet() {
+    await copySelectionForSpreadsheet();
+    closeModal('exportModal');
 }
 
 export function openExportModal() {
@@ -83,6 +95,16 @@ export function openExportModal() {
 
     // Update options based on default format
     onExportFormatChange();
+
+    // The grid selection cannot change while the dialog is open.
+    const copyButton = document.getElementById('btnCopyForSpreadsheet');
+    if (copyButton) {
+        const hasSelection = state.selectedCells.length > 0 || state.selectedRowIds.size > 0;
+        copyButton.disabled = !hasSelection;
+        copyButton.title = hasSelection
+            ? 'Copy the selected cells or rows for pasting into a spreadsheet'
+            : 'Select cells or rows to copy';
+    }
 
     openModal('exportModal');
 }
@@ -163,6 +185,39 @@ export function onExportFormatChange() {
     }
 }
 
+/**
+ * A Cancel button beside the status while the export runs, where the backend
+ * can stop an export (the web demo; VS Code shows its own progress). Returns
+ * the extras the export takes, or undefined.
+ */
+function startExportCancel() {
+    const button = document.getElementById('btnCancelExport');
+    if (backendApi.exportCanStop !== true || !button) return undefined;
+    const controller = new AbortController();
+    let timer;
+    const cancel = () => {
+        controller.abort();
+        clearTimeout(timer);
+        button.hidden = true;
+        updateStatus('Cancelling export...');
+    };
+    button.addEventListener('click', cancel);
+    return {
+        extras: {
+            signal: controller.signal,
+            onStoppable: () => {
+                if (controller.signal.aborted) return;
+                timer = setTimeout(() => { button.hidden = false; }, EXPORT_CANCEL_DELAY_MS);
+            }
+        },
+        dispose() {
+            clearTimeout(timer);
+            button.hidden = true;
+            button.removeEventListener('click', cancel);
+        }
+    };
+}
+
 export async function submitExport() {
     // closeModal() clears exportSession synchronously before exportTable settles.
     // A second click from the same double-click must therefore be guarded across
@@ -222,6 +277,7 @@ async function submitExportOnce(session, ownedSession) {
         }
     }
 
+    const exportCancel = startExportCancel();
     try {
         updateStatus('Exporting...');
         closeModal('exportModal');
@@ -231,7 +287,8 @@ async function submitExportOnce(session, ownedSession) {
             columns,
             null, // dbOptions
             null, // tableStore
-            { format, ...options } // exportOptions
+            { format, ...options }, // exportOptions
+            exportCancel?.extras
         );
 
         if (!isCurrentSession()) return;
@@ -251,5 +308,7 @@ async function submitExportOnce(session, ownedSession) {
     } catch (err) {
         console.error('Export failed:', err);
         if (isCurrentSession()) updateStatus(`Export failed: ${getErrorMessage(err)}`);
+    } finally {
+        exportCancel?.dispose();
     }
 }

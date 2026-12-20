@@ -1,7 +1,7 @@
 import './vscode_mock_setup'; // Must be first
 
 import assert from 'node:assert/strict';
-import childProcess, { spawnSync } from 'node:child_process';
+import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,8 +13,10 @@ import { createDatabaseEngine, type WasmDatabaseEngine } from '../../src/core/sq
 import type { DatabaseOperations } from '../../src/core/types';
 import { othersCanRenameIn } from '../../src/folderAccess';
 import { createNativeDatabaseConnection, isNativeAvailable, NativeWorkerProcess } from '../../src/nativeWorker';
-import { accessEntryTools } from '../../src/posixAccessEntries';
-import { entriesForOther, NO_REAL_ENTRIES, shareWithOther } from './helpers/access-entries';
+import { holdBesideNames, RENAMERS_REFUSED } from '../../src/pagedWritableSave';
+import { accessEntryTools, macStoredListTools } from '../../src/posixAccessEntries';
+import { runtimeWriteLock } from '../../src/runtimeWriteLock';
+import { allEntries, entriesForOther, nothingReadsEntries, NO_REAL_ENTRIES, OTHER_ACCOUNT, shareWithOther } from './helpers/access-entries';
 
 /**
  * A save that writes into its target (`writeInto` in `atomicDatabaseWrite.ts`)
@@ -188,6 +190,46 @@ describe('saving twice onto a file that keeps its own access list', onWindows, (
             assert.deepEqual(warnings.filter(message => !/durability/.test(message)), []);
         });
     }
+
+    it('the WebAssembly engine, Save onto the file it opened with a list of its own, in WAL mode, beside a log index another read left that others may change', async t => {
+        const { file, closing } = fixture(t, true, 'wal');
+        const engine = (await createDatabaseEngine({ content: null, filePath: file, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
+        closing.push(() => engine.shutdown());
+        const said: string[] = [];
+        const log = runtimeWriteLock.log;
+        runtimeWriteLock.log = (line: string) => { said.push(line); };
+        t.after(() => { runtimeWriteLock.log = log; });
+
+        await engine.updateCell('entries', 2, 'value', 'first');
+        await engine.writeToFile(file);
+        // A read of its own leaves the log index (and an empty log) beside the file: Everyone may change it, whatever the folder hands down.
+        assert.equal(valueOf(file, 2), 'first');
+        const cut = spawnSync('icacls', [`${file}-shm`, '/grant', '*S-1-1-0:(M)'], { encoding: 'utf8' });
+        assert.equal(cut.status, 0, `${cut.stdout}${cut.stderr}`);
+
+        // Control: while another connection has it open, the save is refused and the file is as it was.
+        await engine.updateCell('entries', 2, 'value', 'second');
+        const reader = new DatabaseSync(file, { readOnly: true });
+        try {
+            assert.equal((reader.prepare('SELECT value FROM entries WHERE id = 2').get() as { value: string }).value, 'first');
+            const refused = await engine.writeToFile(file).then(() => null, (error: Error) => error.message);
+            assert.notEqual(refused, null);
+            // The extension host's lock refuses it by the rule beside the database; the runtime's, by the lock the reader shares.
+            if (process.env.SQLITE_EXPLORER_TEST_LOCK_RUNTIME === '0') assert.match(refused!, /own\.db-shm', which SQLite would take as part of the database: it can be changed by accounts that cannot change the database/);
+            else assert.match(refused!, /Cannot acquire the exclusive SQLite lock/);
+            assert.equal((reader.prepare('SELECT value FROM entries WHERE id = 2').get() as { value: string }).value, 'first');
+            assert.equal(fs.existsSync(`${file}-shm`), true);
+        } finally {
+            reader.close();
+        }
+
+        // Let go of, it holds nothing to recover: replaced, and the save goes on.
+        await engine.writeToFile(file);
+        assert.equal(valueOf(file, 2), 'second');
+        if (process.env.SQLITE_EXPLORER_TEST_LOCK_RUNTIME === '0') {
+            assert.equal(said.filter(line => /removed '.*own\.db-shm', a file that accounts that may not change the database could change/.test(line)).length, 1);
+        }
+    });
 });
 
 describe('saving twice onto a file that has access-control entries of its own (macOS, Linux)', { skip: NO_REAL_ENTRIES }, () => {
@@ -262,8 +304,128 @@ describe('saving twice onto a file that has access-control entries of its own (m
     });
 });
 
+describe('saving twice onto a file whose stored list refuses its removal (macOS)', { skip: process.platform !== 'darwin' && 'macOS stored lists' }, () => {
+    // The stored list, read and set through descriptors, whatever the other tests in this file use.
+    const before = accessEntryTools.use;
+    beforeEach(() => { accessEntryTools.use = undefined; accessEntryTools.storedLists = undefined; });
+    afterEach(() => { accessEntryTools.use = before; accessEntryTools.storedLists = undefined; });
+
+    const stored = (file: string): string[] => {
+        const fd = fs.openSync(file, 'r');
+        try {
+            const read = macStoredListTools!.read([{ fd, path: file }]);
+            assert.ok(read, 'the stored list is read');
+            return read[0];
+        } finally {
+            fs.closeSync(fd);
+        }
+    };
+    /** A database whose list refuses every account its removal and lets one other account read it. */
+    const fixture = (t: TestContext, journal: string): { directory: string; file: string; closing: Array<() => unknown>; list: string[] } => {
+        const { directory, closing } = scratch(t);
+        // Run last, before the folder is removed: the entry refuses that.
+        closing.push(() => { execFileSync('/bin/chmod', ['-R', '-N', directory]); });
+        const file = path.join(directory, 'refusing.db');
+        seed(file);
+        const mode = new DatabaseSync(file);
+        try {
+            assert.equal(mode.prepare(`PRAGMA journal_mode=${journal}`).get()?.journal_mode, journal);
+        } finally {
+            mode.close();
+        }
+        execFileSync('/bin/chmod', ['+a', 'everyone deny delete', file]);
+        shareWithOther(file);
+        const list = stored(file);
+        assert.equal(list.length, 2);
+        return { directory, file, closing, list };
+    };
+    // Beside it only what an engine has open in WAL mode.
+    const besides = (directory: string, journal: string): string[] =>
+        fs.readdirSync(directory).filter(name => name !== 'refusing.db' && (journal !== 'wal' || !/^refusing\.db-(wal|shm)$/.test(name)));
+
+    for (const journal of ['delete', 'wal'] as const) {
+        it(`the native engine, Save As onto its own file${journal === 'wal' ? ', in WAL mode' : ''}, writes into it, which keeps its number and its list`, async t => {
+            const { directory, file, closing, list } = fixture(t, journal);
+            const id = fs.statSync(file, { bigint: true }).ino;
+            const log: string[] = [];
+            const engine = await nativeEngine(t, file, log, closing);
+            if (!engine) return;
+
+            for (const [save, value] of [[1, 'first'], [2, 'second']] as const) {
+                await engine.updateCell('entries', 2, 'value', value);
+                await engine.writeToFile!(file);
+                assert.equal(valueOf(file, 2), value, `save ${save}`);
+                assert.deepEqual(await page(engine), [[1, 'one'], [2, value]], `save ${save}`);
+            }
+
+            assert.equal(fs.statSync(file, { bigint: true }).ino, id);
+            assert.deepEqual(stored(file), list);
+            assert.deepEqual(log.filter(line => /could not be reopened|replaced, moved, deleted|could not be verified|could not be looked at|access-control/.test(line)), []);
+            assert.deepEqual(besides(directory, journal), []);
+        });
+    }
+
+    it('the WebAssembly engine, Save onto the file it opened, writes into it, which keeps its number and its list', async t => {
+        const { directory, file, closing, list } = fixture(t, 'delete');
+        const id = fs.statSync(file, { bigint: true }).ino;
+        const warnings: string[] = [];
+        const engine = (await createDatabaseEngine({ content: null, filePath: file, maxSize: 0, readOnlyMode: false },
+            (level, ...args) => { if (level === 'warn') warnings.push(args.map(String).join(' ')); })).operations as WasmDatabaseEngine;
+        closing.push(() => engine.shutdown());
+
+        for (const [save, value] of [[1, 'first'], [2, 'second']] as const) {
+            await engine.updateCell('entries', 2, 'value', value);
+            await engine.writeToFile(file);
+            assert.equal(valueOf(file, 2), value, `save ${save}`);
+        }
+
+        assert.equal(fs.statSync(file, { bigint: true }).ino, id);
+        assert.deepEqual(stored(file), list);
+        assert.deepEqual(warnings.filter(message => !/durability/.test(message)), []);
+        assert.deepEqual(besides(directory, 'delete'), []);
+    });
+});
+
+describe('saving twice onto a file whose entries nothing here reads (Linux)', { skip: process.platform !== 'linux' ? 'Linux hosts' : NO_REAL_ENTRIES }, () => {
+    for (const journal of ['delete', 'wal'] as const) {
+        it(`the native engine, Save As onto its own file${journal === 'wal' ? ', in WAL mode' : ''}, writes into it, which keeps its entries`, async t => {
+            const { directory, closing } = scratch(t);
+            const file = path.join(directory, 'kept.db');
+            seed(file);
+            const mode = new DatabaseSync(file);
+            try {
+                assert.equal(mode.prepare(`PRAGMA journal_mode=${journal}`).get()?.journal_mode, journal);
+            } finally {
+                mode.close();
+            }
+            // Its group may not use it; one other account may. The mode's group bits are the entries' mask.
+            fs.chmodSync(file, 0o660);
+            execFileSync('/usr/bin/setfacl', ['-m', `g::---,u:${OTHER_ACCOUNT}:rw-`, file]);
+            const entries = allEntries(file);
+            const id = fs.statSync(file, { bigint: true }).ino;
+            nothingReadsEntries(t);
+            const log: string[] = [];
+            const engine = await nativeEngine(t, file, log, closing);
+            if (!engine) return;
+
+            for (const [save, value] of [[1, 'first'], [2, 'second']] as const) {
+                await engine.updateCell('entries', 2, 'value', value);
+                await engine.writeToFile!(file);
+                assert.equal(valueOf(file, 2), value, `save ${save}`);
+                assert.deepEqual(await page(engine), [[1, 'one'], [2, value]], `save ${save}`);
+            }
+
+            assert.equal(fs.statSync(file, { bigint: true }).ino, id);
+            assert.deepEqual(allEntries(file), entries);
+            assert.deepEqual(log.filter(line => /could not be reopened|replaced, moved, deleted|could not be verified|could not be looked at/.test(line)), []);
+            // Beside it only what the engine has open in WAL mode.
+            assert.deepEqual(fs.readdirSync(directory).filter(name => name !== 'kept.db' && (journal !== 'wal' || !/^kept\.db-(wal|shm)$/.test(name))), []);
+        });
+    }
+});
+
 describe('the native engine, Save As into a folder other accounts can rename in', { skip: process.platform === 'win32' && 'POSIX modes' }, () => {
-    it('has its snapshot written in the temporary folder, and saves', async t => {
+    it('has its snapshot made beside the destination by the engine, through its directory\'s descriptor, and saves, unless its lock is taken in this process with that folder counted', async t => {
         const { directory, closing } = scratch(t);
         const source = path.join(directory, 'source.db');
         seed(source);
@@ -274,12 +436,26 @@ describe('the native engine, Save As into a folder other accounts can rename in'
         const target = path.join(shared, 'private.db');
         seed(target);
         fs.chmodSync(target, 0o600);
+        const found = { bytes: fs.readFileSync(target), ino: fs.statSync(target).ino };
+        // Where the bundled runtime does not take the save's lock, this process takes it (`lockHere`), and
+        // the database's own folder counts unless the names beside the database are held with entries no
+        // other account can remove (`guarded`): every account may rename in that folder and none but its
+        // owner may write the database, so the save is refused there and the file left as it was.
+        const besideGuarded = (() => {
+            const held = holdBesideNames(target);
+            held.letGo();
+            return held.guarded.has(`${target}-journal`) && held.guarded.has(`${target}-wal`);
+        })();
+        const refused = runtimeWriteLock.binary === null && !besideGuarded;
         const log: string[] = [];
         // Where the engine is told to write its snapshot.
         const written: string[] = [];
+        // Where the engine makes that file itself (makeOutput).
+        const engineMade: string[] = [];
         const original = NativeWorkerProcess.prototype.call;
         t.mock.method(NativeWorkerProcess.prototype, 'call', function (this: NativeWorkerProcess, ...args: Parameters<typeof original>) {
             if (args[0] === 'vacuumInto') written.push(String((args[1] as unknown[])[0]));
+            if (args[0] === 'makeOutput') engineMade.push(String((args[1] as unknown[])[0]));
             return original.apply(this, args);
         });
         // How the save makes the file it copies the snapshot into, and by which path it opens it.
@@ -300,12 +476,26 @@ describe('the native engine, Save As into a folder other accounts can rename in'
         if (!engine) return;
         await engine.updateCell('entries', 2, 'value', 'edited');
 
+        if (refused) {
+            await assert.rejects(engine.writeToFile!(target), (error: NodeJS.ErrnoException) => {
+                assert.equal(error.code, RENAMERS_REFUSED);
+                assert.equal(error.message, `Accounts that can rename files in ${shared} cannot write this database. Give them write access to the database, or use Save As to a folder only you can change.`);
+                return true;
+            });
+            assert.deepEqual(fs.readFileSync(target), found.bytes);
+            assert.equal(fs.statSync(target).ino, found.ino);
+            assert.equal(fs.statSync(target).mode & 0o777, 0o600);
+            return;
+        }
         await engine.writeToFile!(target);
 
+        // The engine makes the file in the directory made beside the destination, through that
+        // directory's descriptor, and writes it through the file's own: nothing in the temporary folder.
         assert.equal(written.length, 1);
-        assert.equal(fs.realpathSync(path.dirname(path.dirname(written[0]))), fs.realpathSync(os.tmpdir()), written[0]);
-        // On Linux through a descriptor of the directory it made beside the destination. Elsewhere a
-        // helper process makes the file from inside that directory, and the save opens it by name.
+        assert.equal(path.dirname(path.dirname(written[0])), fs.realpathSync(shared), written[0]);
+        assert.deepEqual(engineMade, [path.dirname(written[0])]);
+        // The save then opens it on Linux through a descriptor of that directory, elsewhere by name, and
+        // a helper process renames it onto the destination from inside the directory.
         assert.equal(made.length, 1);
         if (process.platform === 'linux') assert.match(made[0], /^\/proc\/self\/fd\/\d+\/private\.db$/);
         else assert.equal(path.basename(path.dirname(made[0])).startsWith('.private.db.sqlite-explorer-'), true, made[0]);

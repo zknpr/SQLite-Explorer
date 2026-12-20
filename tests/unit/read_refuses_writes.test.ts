@@ -96,6 +96,38 @@ async function assertReadsRefuseWrites(ops: DatabaseOperations, exportUsesReadOn
     );
 }
 
+/**
+ * SQLite 3.55 skips the triggers when it reads the schema of a database whose
+ * file is opened read-only. query_only must not count as that: the first read
+ * of a database that holds a trigger loads its schema with writes refused, and
+ * the edit after it must still see the trigger, which history refuses to run.
+ */
+const TRIGGER_SCHEMA = 'CREATE TABLE notes (id INTEGER PRIMARY KEY, label TEXT); ' +
+    'CREATE TABLE audit (entry TEXT); ' +
+    "CREATE TRIGGER notes_audit AFTER UPDATE OF label ON notes BEGIN INSERT INTO audit VALUES ('label ' || new.label); END; " +
+    "INSERT INTO notes (label) VALUES ('one')";
+
+async function triggerDatabaseImage(): Promise<Uint8Array> {
+    const seed = (await createDatabaseEngine({ content: null, maxSize: 0, readOnlyMode: false })).operations as WasmDatabaseEngine;
+    try {
+        await seed.executeQuery(TRIGGER_SCHEMA);
+        return await seed.serializeDatabase();
+    } finally {
+        seed.shutdown();
+    }
+}
+
+async function assertTriggersSurviveFirstRead(ops: DatabaseOperations): Promise<void> {
+    const page = await ops.fetchTableData('notes', { limit: 10, offset: 0 });
+    assert.equal(page.rows.length, 1);
+    await assert.rejects(ops.updateCell('notes', 1, 'label', 'edited'), /applicable UPDATE trigger can run/);
+    const audit = async () => (await ops.executeQuery('SELECT entry FROM audit'))[0]?.rows.map(row => row[0]) ?? [];
+    assert.deepEqual(await audit(), []);
+    // The connection that writes has the trigger.
+    await ops.executeQuery("UPDATE notes SET label = 'direct' WHERE id = 1");
+    assert.deepEqual(await audit(), ['label direct']);
+}
+
 async function assertTimedOutReadLeavesWritesAllowed(ops: DatabaseOperations): Promise<void> {
     await ops.executeQuery('CREATE TABLE notes (id INTEGER PRIMARY KEY, label TEXT)');
     await ops.executeQuery("INSERT INTO notes (label) VALUES ('one')");
@@ -202,5 +234,48 @@ describe('reads refuse writes', () => {
         };
         await assertReadsRefuseWrites(await open('reads.db'), true);
         await assertTimedOutReadLeavesWritesAllowed(await open('timeout.db', 1000));
+    });
+
+    it('keeps the triggers a first read loads, on the WebAssembly engine', async () => {
+        const engine = (await createDatabaseEngine({
+            content: await triggerDatabaseImage(), maxSize: 0, readOnlyMode: false
+        })).operations as WasmDatabaseEngine;
+        try {
+            await assertTriggersSurviveFirstRead(engine);
+        } finally {
+            engine.shutdown();
+        }
+    });
+
+    it('keeps the triggers a first read loads, on the paged WebAssembly engine', async () => {
+        fs.mkdirSync('.tmp', { recursive: true });
+        const directory = fs.mkdtempSync(path.resolve('.tmp/read-refuses-writes-'));
+        directories.push(directory);
+        const file = path.join(directory, 'paged-triggers.db');
+        fs.writeFileSync(file, await triggerDatabaseImage());
+        const opened = await createDatabaseEngine({
+            content: null, filePath: file, maxSize: 0, pagedOpenThresholdBytes: 1024, allowPagedFallback: true, readOnlyMode: false
+        });
+        assert.equal(opened.storage, 'paged');
+        try {
+            await assertTriggersSurviveFirstRead(opened.operations as WasmDatabaseEngine);
+        } finally {
+            (opened.operations as WasmDatabaseEngine).shutdown();
+        }
+    });
+
+    it('keeps the triggers a first read loads, through the bundled native worker', async (context) => {
+        if (!await isNativeAvailable(process.cwd())) {
+            if (process.env.FUZZ_EXPECT_TARGET) throw new Error(`Missing native runtime for ${process.env.FUZZ_EXPECT_TARGET}`);
+            return context.skip('Bundled native runtime unavailable');
+        }
+        fs.mkdirSync('.tmp', { recursive: true });
+        const directory = fs.mkdtempSync(path.resolve('.tmp/read-refuses-writes-'));
+        directories.push(directory);
+        const file = path.join(directory, 'triggers.db');
+        fs.writeFileSync(file, await triggerDatabaseImage());
+        const native = await createNativeDatabaseConnection(vscode.Uri.file(process.cwd()));
+        context.after(() => native.workerMethods[Symbol.dispose]());
+        await assertTriggersSurviveFirstRead((await native.establishConnection(vscode.Uri.file(file), 'triggers.db', false)).databaseOps);
     });
 });

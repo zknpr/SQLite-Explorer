@@ -18,6 +18,7 @@ import {
 import { MAX_UNREPRESENTABLE_TEXT_PREVIEW_BYTES } from '../../../src/core/cell-containment.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
 import { getErrorMessage, normalizeBinaryData } from './utils.js';
+import { indentedJsonPages, storedJsonIndentLevels, storedJsonPages } from './json-format.js';
 
 
 const FILE_SIGNATURES = {
@@ -92,7 +93,8 @@ function setupInspectorTextSelection(pre) {
     });
 }
 
-function createInspectorTextPreview(pre, text) {
+/** The pages of text: 64K code units or 1,024 line breaks each, whichever ends first. */
+function inspectorTextPages(text) {
     const boundaries = [0];
     for (let start = 0; start < text.length;) {
         let end = Math.min(start + MAX_INSPECTOR_TEXT_PAGE_CODE_UNITS, text.length);
@@ -112,12 +114,45 @@ function createInspectorTextPreview(pre, text) {
         boundaries.push(end);
         start = end;
     }
+    return {
+        count: boundaries.length - 1,
+        page: index => text.slice(boundaries[index], boundaries[index + 1])
+    };
+}
+
+// Indented JSON is kept within the longest string V8 builds, the most
+// JSON.stringify could have indented.
+const MAX_INDENTED_JSON_CODE_UNITS = 2 ** 29 - 24;
+
+/**
+ * Pages of JSON indented as JSON.stringify(value, null, 2) writes it, and the
+ * levels indented. When the whole value would be too long, the outer levels of
+ * the stored text that fit are indented and deeper containers are shown as
+ * stored: deciding and showing that takes one pass over the text, and nothing
+ * for each level, however deep the nesting. Null when not even one level fits.
+ */
+function inspectorJsonPages(text, value) {
+    const options = {
+        pageCodeUnits: MAX_INSPECTOR_TEXT_PAGE_CODE_UNITS,
+        pageBreaks: MAX_INSPECTOR_TEXT_PAGE_BREAKS,
+        maxCodeUnits: MAX_INDENTED_JSON_CODE_UNITS
+    };
+    // Stops once the text passes the bound, which nesting reaches within
+    // about the square root of the bound levels.
+    const pages = indentedJsonPages(value, options);
+    if (pages) return { pages, levels: Infinity };
+    const levels = storedJsonIndentLevels(text, MAX_INDENTED_JSON_CODE_UNITS);
+    if (levels === null || levels === 0) return null;
+    return { pages: storedJsonPages(text, levels, options), levels };
+}
+
+function createInspectorTextPreview(pre, textPages) {
     // content-visibility:auto is not a bound: a selection makes offscreen
     // blocks eligible for layout. Retain only one bounded page in the DOM.
     // Bound line count too, including small newline-only values.
-    renderInspectorTextPage(pre, text.slice(0, boundaries[1] ?? 0));
+    renderInspectorTextPage(pre, textPages.count > 0 ? textPages.page(0) : '');
     setupInspectorTextSelection(pre);
-    const pages = boundaries.length - 1;
+    const pages = textPages.count;
     if (pages <= 1) return pre;
 
     const wrapper = document.createElement('div');
@@ -152,7 +187,7 @@ function createInspectorTextPreview(pre, text) {
             return;
         }
         currentPage = page;
-        renderInspectorTextPage(pre, text.slice(boundaries[page], boundaries[page + 1]));
+        renderInspectorTextPage(pre, textPages.page(page));
         input.value = String(page + 1);
         previous.disabled = page === 0;
         next.disabled = last.disabled = page === pages - 1;
@@ -1596,15 +1631,27 @@ export class BlobInspector {
         } else if (type.type === 'text' || type.type === 'json') {
             const text = decodedText ?? new TextDecoder().decode(data);
             const pre = document.createElement('pre');
+            let textPages = null;
             if (type.type === 'json') {
+                // Indented JSON is built one page at a time, from the parsed value.
+                let parsed;
                 try {
-                    pre.textContent = JSON.stringify(JSON.parse(text), null, 2);
+                    parsed = { value: JSON.parse(text) };
                 } catch {
-                    pre.textContent = text;
+                    // Shown as stored.
                 }
-            } else {
-                pre.textContent = text;
+                if (parsed) {
+                    const indented = inspectorJsonPages(text, parsed.value);
+                    textPages = indented?.pages ?? null;
+                    if (!indented) {
+                        updateStatus('JSON shown as stored: indented, it would be too long to show');
+                    } else if (indented.levels !== Infinity) {
+                        const levels = indented.levels === 1 ? '1 level' : `${indented.levels.toLocaleString()} levels`;
+                        updateStatus(`Formatted ${levels} deep; deeper levels shown as stored`);
+                    }
+                }
             }
+            textPages ??= inspectorTextPages(text);
             pre.style.whiteSpace = 'pre-wrap';
             pre.style.wordBreak = 'break-all';
             pre.style.fontFamily = 'var(--vscode-editor-font-family, monospace)';
@@ -1613,7 +1660,7 @@ export class BlobInspector {
             pre.style.width = '100%';
             pre.style.height = '100%';
             pre.style.overflow = 'auto';
-            this.previewContainer.appendChild(createInspectorTextPreview(pre, pre.textContent));
+            this.previewContainer.appendChild(createInspectorTextPreview(pre, textPages));
         } else if (type.type === 'pdf') {
              // VS Code webview sandbox does not support inline PDF rendering.
              // Show file info and a download button that uses the VS Code save dialog.

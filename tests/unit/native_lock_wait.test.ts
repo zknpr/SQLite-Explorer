@@ -25,6 +25,8 @@ import type { DatabaseOperations } from '../../src/core/types';
 
 /** Long enough to be told from no wait at all, short beside the engine's wait. */
 const HELD_MS = 150;
+/** The wait the engine gives its connections (`LOCK_WAIT_MS` in natives/native-worker.js), read from there. */
+const LOCK_WAIT_MS = Number(/^const LOCK_WAIT_MS = (\d+);$/m.exec(fs.readFileSync(path.join(__dirname, '..', '..', 'natives', 'native-worker.js'), 'utf8'))![1]);
 
 async function fixture(t: TestContext) {
     const root = process.cwd();
@@ -97,6 +99,8 @@ async function timed<T>(run: () => Promise<T>): Promise<{ ms: number; result?: T
 }
 
 const page = (engine: DatabaseOperations) => engine.fetchTableData('entries', { columns: ['id', 'value'], limit: 10, offset: 0 });
+/** The wait the engine's main connection has for a lock, read in a request of its own. */
+const lockWait = async (engine: DatabaseOperations) => Number((await engine.executeQuery('SELECT timeout FROM pragma_busy_timeout'))[0].rows[0][0]);
 
 describe('the native engine beside another program that holds the file', () => {
     it('writes an edit once a reader lets go', async t => {
@@ -193,10 +197,13 @@ describe('the native engine beside another program that holds the file', () => {
         // between requests. Only this engine can end it, so a wait would hold
         // up the one thread that could.
         const session = await engine.openCellReadSession({ table: 'entries', column: 'large', rowId: 1 });
+        // No wait at all while the session is open, however fast the machine is.
+        assert.equal(await lockWait(engine), 0);
         const refused = await timed(() => engine.updateCell('entries', 2, 'value', 'edited'));
         assert.match(String(refused.error?.message), /database is locked/);
-        assert.ok(refused.ms < 300, `the edit failed after ${refused.ms} ms`);
+        assert.ok(refused.ms < LOCK_WAIT_MS, `the edit failed after ${refused.ms} ms`);
         await engine.closeCellReadSession(session.sessionId);
+        assert.equal(await lockWait(engine), LOCK_WAIT_MS);
         // With the session gone the engine waits for another program again.
         const reader = f.hold('reader');
         setTimeout(reader.letGo, HELD_MS);

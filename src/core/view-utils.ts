@@ -52,7 +52,8 @@ function scanSqlTokens(sql: string): SqlToken[] {
     }
     if (char === '-' && next === '-') {
       index += 2;
-      while (index < sql.length && sql[index] !== '\n' && sql[index] !== '\r') index++;
+      // SQLite ends a line comment only at LF.
+      while (index < sql.length && sql[index] !== '\n') index++;
       continue;
     }
     if (char === '/' && next === '*') {
@@ -422,15 +423,19 @@ export function assertViewTriggerSnapshotIsMutationSafe(definition: ViewDefiniti
 }
 
 /**
- * Remove one optional statement terminator from an editable SELECT body.
- * SQLite still performs the actual syntax and semantic validation.
+ * From a position: whitespace other than LF, then the line comment or LF that
+ * ends it, if one does. Only used inside trimmed text, which never ends in
+ * whitespace.
  */
-export function normalizeViewSelectSql(selectSql: string): string {
-  const trimmed = selectSql.trim();
-  if (!trimmed) {
-    throw new Error('View SELECT definition is required');
-  }
+const COMMENT_WHITESPACE_RUN = /[^\S\n]*(--|\n)?/y;
 
+/**
+ * Scan a SELECT body or stored statement: the text with each carriage
+ * return of a line comment shown as the view editor shows it (one character
+ * for one, so offsets do not move), and the offset of its last character
+ * outside comments and whitespace, or -1.
+ */
+function scanLineCommentCarriageReturns(text: string): { shown: string; lastSqlToken: number } {
   // A semicolon is still the statement terminator when only comments follow
   // it. Track the last non-comment SQL token instead of looking at the final
   // character, while treating quoted semicolons as expression text.
@@ -438,13 +443,31 @@ export function normalizeViewSelectSql(selectSql: string): string {
   let quote: "'" | '"' | '`' | ']' | undefined;
   let inLineComment = false;
   let inBlockComment = false;
+  let shown = '';
+  let copied = 0;
+  let runEnd = 0;
+  let runStop: string | undefined;
 
-  for (let index = 0; index < trimmed.length; index++) {
-    const char = trimmed[index];
-    const next = trimmed[index + 1];
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index];
+    const next = text[index + 1];
 
     if (inLineComment) {
-      if (char === '\n' || char === '\r') inLineComment = false;
+      // SQLite ends a line comment only at LF. A CR of a run of whitespace
+      // inside the comment is shown as a space, unless the run ends at LF or
+      // at another line comment. Each run is read once.
+      if (char === '\r') {
+        if (index >= runEnd) {
+          COMMENT_WHITESPACE_RUN.lastIndex = index;
+          runStop = COMMENT_WHITESPACE_RUN.exec(text)![1];
+          runEnd = COMMENT_WHITESPACE_RUN.lastIndex;
+        }
+        if (!runStop) {
+          shown += `${text.slice(copied, index)} `;
+          copied = index + 1;
+        }
+      }
+      if (char === '\n') inLineComment = false;
       continue;
     }
     if (inBlockComment) {
@@ -485,6 +508,98 @@ export function normalizeViewSelectSql(selectSql: string): string {
       quote = ']';
     }
   }
+  return { shown: copied ? shown + text.slice(copied) : text, lastSqlToken };
+}
+
+// Characters SQLite's tokenizer reads as part of a name (IdChar): ASCII
+// letters, digits, '_' and '$', and every character outside ASCII.
+function isSqliteIdChar(char: string): boolean {
+  return /[A-Za-z0-9_$]/.test(char) || char.charCodeAt(0) > 0x7f;
+}
+
+/**
+ * The comments of SQL text as SQLite's tokenizer reads them (sqlite3GetToken):
+ * a line comment from `--` up to the line feed that ends it (no other
+ * character does), a block comment from `/*` through `*\/` or to the end of
+ * the text. Text in quotes or brackets and a parameter name, including the
+ * `(...)` a `$`, `@`, `:` or `#` name may end with, are never part of one,
+ * and quotes or brackets left open run to the end. Returns [start, end)
+ * offsets in order.
+ */
+export function sqlCommentRanges(sql: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let index = 0;
+  while (index < sql.length) {
+    const char = sql[index];
+    const next = sql[index + 1];
+    if (char === '-' && next === '-') {
+      const lineFeed = sql.indexOf('\n', index + 2);
+      const end = lineFeed === -1 ? sql.length : lineFeed;
+      ranges.push([index, end]);
+      index = end;
+    } else if (char === '/' && next === '*' && index + 2 < sql.length) {
+      // `/*` that ends the text is a slash and a star.
+      const close = sql.indexOf('*/', index + 2);
+      const end = close === -1 ? sql.length : close + 2;
+      ranges.push([index, end]);
+      index = end;
+    } else if (char === "'" || char === '"' || char === '`') {
+      // A doubled quote stays inside; read as adjacent quoted parts.
+      const close = sql.indexOf(char, index + 1);
+      index = close === -1 ? sql.length : close + 1;
+    } else if (char === '[') {
+      const close = sql.indexOf(']', index + 1);
+      index = close === -1 ? sql.length : close + 1;
+    } else if (char === '$' || char === '@' || char === ':' || char === '#') {
+      let at = index + 1;
+      let named = false;
+      while (at < sql.length) {
+        const c = sql[at];
+        if (isSqliteIdChar(c)) {
+          named = true;
+          at++;
+        } else if (c === '(' && named) {
+          at++;
+          while (at < sql.length && !/[\t\n\v\f\r ]/.test(sql[at]) && sql[at] !== ')') at++;
+          if (sql[at] === ')') at++;
+          break;
+        } else if (c === ':' && sql[at + 1] === ':') {
+          at += 2;
+        } else {
+          break;
+        }
+      }
+      index = at;
+    } else if (isSqliteIdChar(char)) {
+      // A name, keyword or number runs on through '$': none starts there.
+      index++;
+      while (index < sql.length && isSqliteIdChar(sql[index])) index++;
+    } else {
+      index++;
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Stored SQL with the carriage returns of its line comments shown as the view
+ * editor shows them, and nothing else changed: no whitespace or terminator is
+ * removed, so the text keeps what SQLite stored.
+ */
+export function showLineCommentCarriageReturns(sql: string): string {
+  return scanLineCommentCarriageReturns(sql).shown;
+}
+
+/**
+ * Remove one optional statement terminator from an editable SELECT body.
+ * SQLite still performs the actual syntax and semantic validation.
+ */
+export function normalizeViewSelectSql(selectSql: string): string {
+  const body = selectSql.trim();
+  if (!body) {
+    throw new Error('View SELECT definition is required');
+  }
+  const { shown: trimmed, lastSqlToken } = scanLineCommentCarriageReturns(body);
 
   if (lastSqlToken >= 0 && trimmed[lastSqlToken] === ';') {
     return (
@@ -645,12 +760,14 @@ export function normalizeViewDefinitionError(
 }
 
 interface ViewSqlParts {
-  selectStart: number;
+  selectSql: string;
   columnListSql?: string;
 }
 
 /** Locate the declaration's top-level AS without treating quoted text as SQL structure. */
-function locateViewSqlParts(createSql: string): ViewSqlParts {
+function locateViewSqlParts(storedSql: string): ViewSqlParts {
+  // SQLite reads a stored statement only up to its first NUL.
+  const createSql = storedSql.split('\0')[0];
   let depth = 0;
   let columnListStart = -1;
   let columnListEnd = -1;
@@ -670,7 +787,7 @@ function locateViewSqlParts(createSql: string): ViewSqlParts {
     }
     if (depth === 0 && isSqlKeyword(token, 'AS')) {
       return {
-        selectStart: token.end,
+        selectSql: createSql.slice(token.end),
         columnListSql: columnListStart !== -1 && columnListEnd !== -1
           ? createSql.slice(columnListStart, columnListEnd)
           : undefined
@@ -689,13 +806,60 @@ function locateViewSqlParts(createSql: string): ViewSqlParts {
  * by SQLite itself before its SAVEPOINT is released.
  */
 export function extractViewSelectSql(createSql: string): string {
-  const { selectStart } = locateViewSqlParts(createSql);
-  return normalizeViewSelectSql(createSql.slice(selectStart));
+  return normalizeViewSelectSql(locateViewSqlParts(createSql).selectSql);
 }
 
 /** Return the stored explicit column-list SQL, including its parentheses. */
 export function extractViewColumnListSql(createSql: string): string | undefined {
   return locateViewSqlParts(createSql).columnListSql;
+}
+
+/**
+ * Whether a stored column-list slice reads as SQLite's view column list and
+ * nothing else: names, each with an optional COLLATE name and ASC or DESC,
+ * separated by commas, inside one pair of parentheses.
+ */
+export function isViewColumnListWellFormed(columnListSql: string): boolean {
+  const tokens = scanSqlTokens(columnListSql);
+  const last = tokens[tokens.length - 1];
+  if (tokens[0]?.kind !== 'symbol' || tokens[0].value !== '(' || tokens[0].start !== 0
+      || last?.kind !== 'symbol' || last.value !== ')' || last.end !== columnListSql.length) {
+    return false;
+  }
+  let index = 1;
+  for (;;) {
+    if (!isSqlIdentifierToken(tokens[index])) return false;
+    index++;
+    if (isSqlKeyword(tokens[index], 'COLLATE')) {
+      if (!isSqlIdentifierToken(tokens[index + 1])) return false;
+      index += 2;
+    }
+    if (isSqlKeyword(tokens[index], 'ASC') || isSqlKeyword(tokens[index], 'DESC')) index++;
+    const separator = tokens[index];
+    if (separator?.kind !== 'symbol') return false;
+    if (separator.value === ')') return index === tokens.length - 1;
+    if (separator.value !== ',') return false;
+    index++;
+  }
+}
+
+/** A main view's column names as SQLite reports them, in order (bind the view's name). */
+export const VIEW_COLUMN_NAMES_SQL = "SELECT name FROM pragma.pragma_table_xinfo(?, 'main') ORDER BY cid";
+
+/**
+ * The column list a view edit keeps: the stored list verbatim when it reads as
+ * a column list (isViewColumnListWellFormed), otherwise one built from the
+ * view's column names as SQLite reports them, so that an edit re-emits names
+ * and nothing else.
+ */
+export async function viewColumnListToKeep(
+  columnListSql: string | undefined,
+  readColumnNames: () => Promise<readonly string[]>
+): Promise<string | undefined> {
+  if (columnListSql === undefined || isViewColumnListWellFormed(columnListSql)) return columnListSql;
+  const names = await readColumnNames();
+  if (names.length === 0) throw new Error('SQLite reported no columns for the view');
+  return `(${names.map(name => escapeIdentifier(name)).join(', ')})`;
 }
 
 /** Build CREATE VIEW while preserving a stored explicit column list verbatim. */

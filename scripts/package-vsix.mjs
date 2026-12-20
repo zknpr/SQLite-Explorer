@@ -77,6 +77,12 @@ export function getNativeStageFiles(variant) {
   }
   return [
     'natives/native-worker.js',
+    // Run by the same binary to hold a save's SQLite lock (src/runtimeWriteLock.ts).
+    'natives/write-lock.js',
+    // And on macOS to read and set a save's access-control lists, on Linux to read what a directory hands down (src/posixAccessEntries.ts).
+    ...(variant.target.startsWith('darwin-') || variant.target.startsWith('linux-') ? ['natives/access-entries.js'] : []),
+    // And on Windows to hold the folders on the way to a save's file on a network share (remoteFolders in src/runtimeWriteLock.ts).
+    ...(variant.target.startsWith('win32-') ? ['natives/hold-folders.js'] : []),
     `natives/${variant.triple}/${variant.binary}`,
     `natives/${variant.triple}/query-plan.${variant.target.startsWith('darwin-') ? 'dylib' : variant.target.startsWith('win32-') ? 'dll' : 'so'}`
   ];

@@ -536,8 +536,9 @@ await runCase('close-active-query', async (context, step) => {
     // query holds the engine. A Ctrl+W that follows the click at once is
     // sometimes lost, sent by this tool or through the X server alike, and a
     // second one then closes the tab; sent 150 ms or more after the click it
-    // was never lost. What drops it is not known. The tab is closed with its
-    // own button, so this step does not cover that key.
+    // was never lost. VS Code's own Markdown preview loses that key the same
+    // way and a text editor tab does not, so it is not this extension's. The
+    // tab is closed with its own button, so this step does not cover that key.
     await databaseTab.click(); await databaseTab.hover();
     await databaseTab.getByRole('button', { name: /^Close/ }).click();
     await waitForValue(() => databaseTab.count(), 0, 'the database editor closed');

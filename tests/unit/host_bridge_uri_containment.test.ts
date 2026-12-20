@@ -97,8 +97,9 @@ function createBridge(documentUriString: string): HostBridge {
 type MutableWorkspace = {
     getWorkspaceFolder: (uri: unknown) => unknown;
     fs: {
-        stat: (uri: unknown) => Promise<{ size: number }>;
+        stat: (uri: unknown) => Promise<{ type?: number; size: number }>;
         readFile: (uri: unknown) => Promise<Uint8Array>;
+        readDirectory?: (uri: unknown) => Promise<[string, number][]>;
     };
 };
 
@@ -145,7 +146,7 @@ describe('HostBridge.readWorkspaceFileUri containment', () => {
         readUris = [];
         uriApi.parse = parseUriForTest;
         workspaceApi.getWorkspaceFolder = () => undefined;
-        workspaceApi.fs.stat = async () => ({ size: FILE_PAYLOAD.byteLength });
+        workspaceApi.fs.stat = async () => ({ type: vscode.FileType.File, size: FILE_PAYLOAD.byteLength });
         workspaceApi.fs.readFile = async (uri: unknown) => {
             readUris.push(String((uri as { toString(): string }).toString()));
             return FILE_PAYLOAD;
@@ -247,6 +248,104 @@ describe('HostBridge.readWorkspaceFileUri containment', () => {
             /file too large.*16.*mb/i
         );
         assert.deepStrictEqual(readUris, ['file:///home/user/elsewhere/growing.bin']);
+    });
+
+    it('refuses a link that leads to neither a file nor a folder without reading it', async () => {
+        installWorkspaceFolders(['file:///home/user/elsewhere']);
+        workspaceApi.fs.stat = async () => ({ type: vscode.FileType.SymbolicLink, size: 0 });
+        const bridge = createBridge('file:///home/user/data/main.db');
+
+        await assert.rejects(
+            bridge.readWorkspaceFileUri('file:///home/user/elsewhere/linked.bin'),
+            /link that does not lead to a file/
+        );
+        assert.deepStrictEqual(readUris, []);
+    });
+
+    it('refuses a local entry that is neither a file nor a folder, and a link to one that reports a size, without reading them', async () => {
+        installWorkspaceFolders(['file:///home/user/elsewhere']);
+        const bridge = createBridge('file:///home/user/data/main.db');
+        const outcomes: string[] = [];
+        for (const stat of [{ type: vscode.FileType.Unknown, size: 0 }, { type: vscode.FileType.SymbolicLink, size: 24 }]) {
+            workspaceApi.fs.stat = async () => stat;
+            outcomes.push(await bridge.readWorkspaceFileUri('file:///home/user/elsewhere/special.bin').then(() => 'read', (error: Error) => error.message));
+        }
+        assert.deepStrictEqual(readUris, []);
+        assert.match(outcomes[0], /it is not a file/);
+        assert.match(outcomes[1], /link that does not lead to a file/);
+    });
+
+    it('reads a local link to a file and an untyped stat as before', async () => {
+        installWorkspaceFolders(['file:///home/user/elsewhere']);
+        const bridge = createBridge('file:///home/user/data/main.db');
+        for (const stat of [
+            { type: vscode.FileType.File | vscode.FileType.SymbolicLink, size: 0 },
+            { size: 0 }
+        ]) {
+            workspaceApi.fs.stat = async () => stat;
+            assert.strictEqual(await bridge.readWorkspaceFileUri('file:///home/user/elsewhere/blob.bin'), FILE_PAYLOAD);
+        }
+        assert.strictEqual(readUris.length, 2);
+    });
+
+    it('refuses, without listing or reading, an entry of another provider typed as neither a file nor a folder', async () => {
+        installWorkspaceFolders(['vscode-vfs://github/owner/repo']);
+        const bridge = createBridge('vscode-vfs://github/owner/repo/main.db');
+        let listed = 0;
+        // Every folder up to the root lists nothing as a file.
+        workspaceApi.fs.readDirectory = async () => { listed++; return []; };
+        const outcomes: string[] = [];
+        try {
+            for (const stat of [
+                { type: vscode.FileType.SymbolicLink, size: 24 },
+                { type: vscode.FileType.Unknown, size: 0 },
+                { size: 0 }
+            ]) {
+                workspaceApi.fs.stat = async () => stat;
+                outcomes.push(await bridge.readWorkspaceFileUri('vscode-vfs://github/owner/repo/blob.bin').then(() => 'read', (error: Error) => error.message));
+            }
+        } finally {
+            delete workspaceApi.fs.readDirectory;
+        }
+        assert.deepStrictEqual(outcomes, Array(3).fill("'blob.bin' is not a file, so it cannot be read into a cell."));
+        assert.deepStrictEqual([readUris.length, listed], [0, 0]);
+    });
+
+    it('refuses a remote workspace entry that is neither a file, a folder nor a link without reading it', async () => {
+        installWorkspaceFolders(['vscode-remote://ssh-remote+host/home/user/elsewhere']);
+        workspaceApi.fs.stat = async () => ({ type: vscode.FileType.Unknown, size: 0 });
+        const bridge = createBridge('vscode-remote://ssh-remote+host/home/user/data/main.db');
+
+        await assert.rejects(
+            bridge.readWorkspaceFileUri('vscode-remote://ssh-remote+host/home/user/elsewhere/special.bin'),
+            /it is not a file/
+        );
+        assert.deepStrictEqual(readUris, []);
+    });
+
+    it('refuses a remote workspace link that leads to neither a file nor a folder, whatever size it reports, without reading it', async () => {
+        installWorkspaceFolders(['vscode-remote://ssh-remote+host/home/user/elsewhere']);
+        const bridge = createBridge('vscode-remote://ssh-remote+host/home/user/data/main.db');
+        const outcomes: string[] = [];
+        for (const size of [24, 0]) {
+            workspaceApi.fs.stat = async () => ({ type: vscode.FileType.SymbolicLink, size });
+            outcomes.push(await bridge.readWorkspaceFileUri('vscode-remote://ssh-remote+host/home/user/elsewhere/linked.bin').then(() => 'read', (error: Error) => error.message));
+        }
+        assert.deepStrictEqual(readUris, []);
+        for (const outcome of outcomes) assert.match(outcome, /link that does not lead to a file/);
+    });
+
+    it('reads a remote workspace file and an untyped stat as before', async () => {
+        installWorkspaceFolders(['vscode-remote://ssh-remote+host/home/user/elsewhere']);
+        const bridge = createBridge('vscode-remote://ssh-remote+host/home/user/data/main.db');
+        for (const stat of [
+            { type: vscode.FileType.File, size: 0 },
+            { size: 0 }
+        ]) {
+            workspaceApi.fs.stat = async () => stat;
+            assert.strictEqual(await bridge.readWorkspaceFileUri('vscode-remote://ssh-remote+host/home/user/elsewhere/blob.bin'), FILE_PAYLOAD);
+        }
+        assert.strictEqual(readUris.length, 2);
     });
 
     it('allows a non-file URI inside a workspace folder (remote/virtual workspaces)', async () => {

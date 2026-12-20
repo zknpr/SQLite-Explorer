@@ -44,11 +44,12 @@ function generator(seed: number) {
 const VALUES: ReadonlyArray<readonly [string, () => CellValue]> = [
     ['int', () => 7], ['int3e9', () => 3000000000], ['big', () => 9007199254740993n], ['big3e9', () => 3000000000n],
     ['real', () => 1 / 3], ['text', () => 'héllo'], ['numtext', () => '12'], ['empty', () => ''],
-    ['nul', () => 'a\u0000b'], ['blob', () => new Uint8Array([0, 255])], ['null', () => null]
+    ['nul', () => 'a\u0000b'], ['blob', () => new Uint8Array([0, 255])], ['null', () => null],
+    ['-0', () => -0], ['-2^63', () => -(2 ** 63)], ['inf', () => 'Inf']
 ];
 const LITERALS = [
     '5.0', '-0.0', '3000000000', '9007199254740993', "CAST(X'FF61' AS TEXT)", "CAST(X'EFBBBF61' AS TEXT)",
-    'char(55296)', "'a' || char(0) || 'b'", "X'00'", 'NULL', '1e300'
+    'char(55296)', "'a' || char(0) || 'b'", "X'00'", 'NULL', '1e300', '-9223372036854775808.0', "'Inf'", '-1e999'
 ];
 const NEW_COLUMNS = ['n1', 'N2', 'with space', 'ünï', 'x"q', 'select'];
 const TYPES = ['', 'TEXT', 'INTEGER', 'REAL', 'BLOB', 'NUMERIC', 'VARCHAR(5)'];
@@ -75,7 +76,7 @@ async function columnsOf(ops: DatabaseOperations): Promise<string[]> {
         .map(row => String(row[0]));
 }
 
-/** Schema, then every cell's storage class and stored bytes in key order. */
+/** Schema, then every cell's storage class and stored bytes in key order; quote() writes REAL -0.0 as 0.0, so its sign is read with atan2. */
 async function contents(ops: DatabaseOperations, kind: Kind): Promise<string> {
     const info = (await ops.executeQuery(
         "SELECT cid AS c, name AS n, type AS t, \"notnull\" AS nn, dflt_value AS d, pk AS p FROM pragma_table_info('t') ORDER BY cid"
@@ -84,7 +85,9 @@ async function contents(ops: DatabaseOperations, kind: Kind): Promise<string> {
     const projection = info.map((row, index) => {
         const column = quote(String(row[1]));
         return `typeof(${column}) AS t${index}, CASE WHEN typeof(${column}) = 'text' ` +
-            `THEN 'x' || hex(CAST(${column} AS BLOB)) ELSE quote(${column}) END AS v${index}`;
+            `THEN 'x' || hex(CAST(${column} AS BLOB)) ` +
+            `WHEN typeof(${column}) = 'real' AND ${column} = 0 AND atan2(${column}, -1.0) < 0 THEN '-0.0' ` +
+            `ELSE quote(${column}) END AS v${index}`;
     }).join(', ');
     const order = kind === 'plain' || kind === 'alias' ? 'rowid' : quote(keyColumns(kind)[0]);
     const cells = (await ops.executeQuery(`SELECT ${projection} FROM t ORDER BY ${order}`))[0]?.rows ?? [];

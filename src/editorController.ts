@@ -28,14 +28,92 @@ import { WebviewMessageHandler } from './webviewMessageHandler';
 import { HostBridge } from './hostBridge';
 import type { CellMaterializationService } from './cellMaterialization';
 import type { ModificationEntry, ModificationType, RecordId } from './core/types';
-import { confirmFileReplacement } from './fileReplacementConfirmation';
+import { assertDatabaseFolderUnchanged, confirmFileReplacement, looksOf, lookUp, replacedFileElsewhere, takesItsPlace, type FolderLooks } from './fileReplacementConfirmation';
+import { SAVE_AS_CHANGED } from './fileReplacementMetadata';
+import type { SaveDestination } from './core/types';
 import { withPlainErrors } from './notificationText';
 
 /** Coalesce provider opens that race before their shared document is registered. */
 const PendingDocumentOpens = new Map<string, { uri: vsc.Uri; document: Promise<DatabaseDocument> }>();
 
+/**
+ * A local Save As destination as resolved before the replacement prompt, the
+ * identity of its folder as the folder rule found it, the identity of the
+ * folder the resolved path is in, and the file the prompt names besides it.
+ * A folder lookup that fails here is made once more; one that fails again
+ * leaves its part out, and the destination then counts as changed after the
+ * prompt (assertConfirmedDestination).
+ */
+async function resolveBeforeConfirming(
+  destination: vsc.Uri
+): Promise<{ resolved?: string; folder?: string; resolvedFolder?: string; elsewhere?: string; looks?: FolderLooks } | undefined> {
+  if (import.meta.env?.VSCODE_BROWSER_EXT || destination.scheme !== 'file' || uiKindToString(vsc.env.uiKind) === 'web') return undefined;
+  const fs = (await import('fs')).promises;
+  const path = require('node:path') as typeof import('node:path');
+  const chosenFolder = path.dirname(destination.fsPath);
+  const lookUpOnceMore = (folderPath: string) => lookUp(folderPath) ?? lookUp(folderPath);
+  let resolved: string;
+  try { resolved = await fs.realpath(destination.fsPath); }
+  catch {
+    return { folder: lookUpOnceMore(chosenFolder) && assertDatabaseFolderUnchanged(chosenFolder, chosenFolder), looks: looksOf(chosenFolder) };
+  }
+  const elsewhere = await replacedFileElsewhere(fs, destination.fsPath, resolved);
+  const folder = elsewhere === undefined
+    ? assertDatabaseFolderUnchanged(chosenFolder, path.dirname(resolved))
+    : lookUpOnceMore(chosenFolder);
+  return { resolved, folder, resolvedFolder: elsewhere === undefined ? folder : lookUpOnceMore(path.dirname(resolved)), elsewhere, looks: looksOf(path.dirname(resolved)) };
+}
+
+/**
+ * The replacement was confirmed for what the name resolved to before the
+ * prompt, or for the chosen name's own file in the folder it was in then
+ * (by identity). A name that now leads anywhere else is refused, and so is
+ * the same resolved path once its folder is another one (by identity), or
+ * cannot be looked up. One that no longer resolves goes to the writer unless
+ * its folder is now another, or is not found. Where something was at the
+ * name, a folder that was not found before the prompt was not confirmed, so
+ * the destination counts as changed.
+ * Answers what the writer must find: the path as resolved now and the
+ * identity of its folder.
+ */
+async function assertConfirmedDestination(
+  destination: vsc.Uri,
+  confirmed: { resolved?: string; folder?: string; resolvedFolder?: string; looks?: FolderLooks } | undefined,
+  resolved: string | undefined
+): Promise<SaveDestination | undefined> {
+  if (import.meta.env?.VSCODE_BROWSER_EXT || !confirmed) return;
+  const fs = (await import('fs')).promises;
+  const path = require('node:path') as typeof import('node:path');
+  let at = resolved;
+  try { at ??= path.join(await fs.realpath(path.dirname(destination.fsPath)), path.basename(destination.fsPath)); } catch { /* none found */ }
+  const folder = at && lookUp(path.dirname(at));
+  const expected = folder ? { path: at!, folder } : undefined;
+  // Nothing was at the name before the prompt: no folder was confirmed.
+  const nothingWasThere = confirmed.resolved === undefined;
+  if (resolved && resolved === confirmed.resolved) {
+    if (confirmed.resolvedFolder && folder === confirmed.resolvedFolder) return expected;
+  } else if (!resolved) {
+    if (confirmed.folder ? folder === confirmed.folder : nothingWasThere) return expected;
+    // Nothing under the name now, in another folder at its path: nothing is
+    // replaced, so no answer is missing, and a folder that may take the place
+    // of the one confirmed (`takesItsPlace`) receives the file.
+    const was = confirmed.looks?.id === (confirmed.resolvedFolder ?? confirmed.folder) ? confirmed.looks : undefined;
+    const free = folder && await fs.lstat(at!).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+    if (free && takesItsPlace(path.dirname(at!), folder, was)
+      && assertDatabaseFolderUnchanged(path.dirname(destination.fsPath), path.dirname(at!)) === folder) return expected;
+  } else if (!(await fs.lstat(destination.fsPath)).isSymbolicLink()) {
+    if (!confirmed.folder && nothingWasThere) {
+      return { path: resolved, folder: assertDatabaseFolderUnchanged(path.dirname(destination.fsPath), path.dirname(resolved)) };
+    }
+    if (confirmed.folder && folder === confirmed.folder) return expected;
+  }
+  throw new Error(SAVE_AS_CHANGED);
+}
+
 /** Match the path the atomic writer replaces without changing persisted document keys. */
-async function findSaveAsDestinations(destination: vsc.Uri): Promise<{ targets: DatabaseDocument[]; writeUri: vsc.Uri }> {
+async function findSaveAsDestinations(
+  destination: vsc.Uri, confirmed?: { resolved?: string; folder?: string; resolvedFolder?: string; looks?: FolderLooks }
+): Promise<{ targets: DatabaseDocument[]; writeUri: vsc.Uri }> {
   const key = await generateDatabaseDocumentKey(destination);
   const targets = new Set<DatabaseDocument>();
   const exact = DocumentRegistry.get(key) ?? await PendingDocumentOpens.get(key)?.document;
@@ -52,6 +130,7 @@ async function findSaveAsDestinations(destination: vsc.Uri): Promise<{ targets: 
     }
   };
   const destinationPath = await canonicalPath(destination);
+  await assertConfirmedDestination(destination, confirmed, destinationPath);
   if (destinationPath === undefined) return { targets: [...targets], writeUri: destination };
   const candidates = [
     ...[...DocumentRegistry.values()].map(document => ({ uri: document.uri, document: Promise.resolve(document) })),
@@ -67,21 +146,23 @@ async function findSaveAsDestinations(destination: vsc.Uri): Promise<{ targets: 
 
 /** Close all aliases before writing, then let each document recover independently. */
 async function replaceSaveAsDestinations(
-  targets: DatabaseDocument[], write: () => Promise<void>, cancellation: vsc.CancellationToken
+  targets: DatabaseDocument[], write: () => Promise<{ dev: bigint; ino: bigint } | undefined>, cancellation: vsc.CancellationToken
 ): Promise<void> {
-  if (!targets.length) return write();
+  if (!targets.length) return void await write();
   let ready = 0;
-  let finish!: (outcome: { error: unknown } | { saved: true }) => void;
-  const outcome = new Promise<{ error: unknown } | { saved: true }>(resolve => { finish = resolve; });
+  type Outcome = { error: unknown } | { saved: { dev: bigint; ino: bigint } | undefined };
+  let finish!: (outcome: Outcome) => void;
+  const outcome = new Promise<Outcome>(resolve => { finish = resolve; });
   const results = await Promise.allSettled(targets.map(async target => {
     try {
       await target.replaceFromSaveAs(async () => {
         if (++ready === targets.length) {
-          try { await write(); finish({ saved: true }); }
+          try { finish({ saved: await write() }); }
           catch (error) { finish({ error }); }
         }
         const result = await outcome;
         if ('error' in result) throw result.error;
+        return result.saved;
       }, cancellation);
     } catch (error) {
       // A refused/dirty alias releases peers that already closed their handles.
@@ -652,14 +733,40 @@ export class DatabaseEditorProvider extends DatabaseViewerProvider implements vs
    */
   async saveCustomDocumentAs(document: DatabaseDocument, destination: vsc.Uri, cancellation: vsc.CancellationToken): Promise<void> {
     if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
+    let confirmed = await resolveBeforeConfirming(destination);
     if (destination.toString() !== document.uri.toString()
-      && !(await confirmFileReplacement(destination))) throw new vsc.CancellationError();
-    if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
-    const { targets, writeUri } = await findSaveAsDestinations(destination);
-    if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
-    await replaceSaveAsDestinations(
-      targets.filter(target => target !== document), () => document.saveAs(writeUri, cancellation), cancellation
-    );
+      && !(await confirmFileReplacement(destination, undefined, confirmed?.elsewhere))) throw new vsc.CancellationError();
+    // A change found after an answer is asked about once more, saying so and
+    // naming what the name leads to now, as often as it changes. A destination
+    // whose folder is not found then cannot be written, nor one found as it
+    // was asked about last, which no answer would change.
+    for (;;) {
+      if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
+      try {
+        const found = await findSaveAsDestinations(destination, confirmed);
+        if (cancellation?.isCancellationRequested) throw new vsc.CancellationError();
+        return await replaceSaveAsDestinations(found.targets.filter(target => target !== document), async () => {
+          let expected: SaveDestination | undefined;
+          if (confirmed) {
+            // Again once the documents open at the destination have let go of it,
+            // and the writer must find what this finds.
+            let resolved: string | undefined;
+            try { resolved = await (await import('fs')).promises.realpath(destination.fsPath); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+            expected = await assertConfirmedDestination(destination, confirmed, resolved);
+          }
+          return document.saveAs(found.writeUri, cancellation, expected);
+        }, cancellation);
+      } catch (error) {
+        if ((error as Error | undefined)?.message !== SAVE_AS_CHANGED) throw error;
+        const asked = confirmed;
+        confirmed = await resolveBeforeConfirming(destination);
+        if (!confirmed?.folder || (asked && (['resolved', 'folder', 'resolvedFolder'] as const).every(key => asked[key] === confirmed![key]))) throw error;
+        if (!(await confirmFileReplacement(destination, !!confirmed.resolved, confirmed.elsewhere, true))) {
+          throw new vsc.CancellationError();
+        }
+      }
+    }
   }
 
   /**

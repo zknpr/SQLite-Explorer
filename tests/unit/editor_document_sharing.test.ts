@@ -780,7 +780,12 @@ it('binds optional-view RPC to the provider that owns its webview panel', async 
 
 it('reports native write-through once when instantCommit resolves to manual save', async () => {
     const messages: string[] = [];
-    const outputChannel = { appendLine: (message: string) => { messages.push(message); } };
+    // A WebAssembly open also logs the statement that reads its foreign-key setting.
+    const outputChannel = {
+        appendLine: (message: string) => {
+            if (!/\] PRAGMA foreign_keys$/.test(message)) messages.push(message);
+        }
+    };
     const provider = createProvider('sqlite-explorer.view', outputChannel);
 
     try {

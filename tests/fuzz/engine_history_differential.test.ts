@@ -28,9 +28,9 @@ after(() => { assert.strictEqual(nativeRequestsWrittenByV8.count, 0, 'no request
 // FUZZ_SEEDS / FUZZ_STEPS: databases and steps per database. FUZZ_SEED: first
 // seed. FUZZ_EXPECT_TARGET: fail unless the native runtime is present.
 //
-// -0 is left out of the values: the native engine keeps it a REAL -0.0 so
-// cell history round-trips it, where sql.js binds INTEGER 0 (bindableParams in
-// natives/native-worker.js).
+// A bound -0 is INTEGER 0 on both engines (sql.js binds it so, and so does
+// bindableParams in natives/native-worker.js); REAL -0.0 reaches a cell only
+// through the literal step, and contents() shows its sign.
 const SEEDS = Number(process.env.FUZZ_SEEDS ?? 300);
 const STEPS = Number(process.env.FUZZ_STEPS ?? 40);
 const FIRST_SEED = Number(process.env.FUZZ_SEED ?? 1);
@@ -58,10 +58,12 @@ const VALUES: ReadonlyArray<readonly [string, () => CellValue]> = [
     ['int3e9', () => 3000000000], ['safemax', () => Number.MAX_SAFE_INTEGER], ['safemin', () => -Number.MAX_SAFE_INTEGER],
     ['big2^53+1', () => 9007199254740993n], ['bigmin', () => -9223372036854775808n], ['bigmax', () => 9223372036854775807n],
     ['big5', () => 5n], ['big-5', () => -5n], ['big3e9', () => 3000000000n],
+    ['-0', () => -0], ['-2^63', () => -(2 ** 63)],
     ['half', () => 0.5], ['-2.25', () => -2.25], ['third', () => 1 / 3], ['1e300', () => 1e300], ['-1e-300', () => -1e-300],
     ['0.1+0.2', () => 0.1 + 0.2], ['1e16', () => 1e16], ['2^63', () => 2 ** 63],
     ['empty', () => ''], ['a', () => 'a'], ['A', () => 'A'], ['unicode', () => 'ünï'], ['emoji', () => '😀'],
     ['long', () => 'x'.repeat(300)], ['text12', () => '12'], ['text3.5', () => '3.5'], ['spaced7', () => ' 7 '],
+    ['Inf', () => 'Inf'], ['-inf', () => '-inf'], ['+INF', () => '+INF'],
     ['hex', () => '0x10'], ['nul', () => 'a\u0000b'], ['lone-surrogate', () => '\ud800x'], ['crlf', () => 'a\r\nb'],
     ['json', () => '{"a":1}'], ['json-nested', () => '{"a":{"x":1},"b":[1]}'], ['json-array', () => '[1,2]'],
     ['blob0', () => new Uint8Array([])], ['blob2', () => new Uint8Array([0, 255])], ['blob-digits', () => new Uint8Array([49, 50])],
@@ -75,10 +77,12 @@ const LITERALS: ReadonlyArray<readonly [string, string]> = [
     ['real5', '5.0'], ['real100', '100.0'], ['real-0', '-0.0'], ['big', '9007199254740993'], ['int3e9', '3000000000'],
     ['msTimestamp', '1730000000000'], ['int-2^31-1', '-2147483649'], ['invalidUtf8', "CAST(X'FF61' AS TEXT)"],
     ['bom', "CAST(X'EFBBBF61' AS TEXT)"], ['surrogate', 'char(55296)'], ['nul', "'a' || char(0) || 'b'"],
-    ['lead', "CAST(X'C0' AS TEXT)"], ['1e300', '1e300'], ['blob', "X'00'"], ['text12', "'12'"], ['null', 'NULL']
+    ['lead', "CAST(X'C0' AS TEXT)"], ['1e300', '1e300'], ['blob', "X'00'"], ['text12', "'12'"], ['null', 'NULL'],
+    ['real-2^63', '-9223372036854775808.0'], ['textInf', "'Inf'"], ['text-inf', "'-inf'"], ['-1e999', '-1e999']
 ];
 const PATCHES: ReadonlyArray<readonly [string, string]> = [
-    ['set', '{"b":2}'], ['remove', '{"a":null}'], ['nested', '{"a":{"y":2}}'], ['array', '{"c":[1,2]}'], ['malformed', 'not json']
+    ['set', '{"b":2}'], ['remove', '{"a":null}'], ['nested', '{"a":{"y":2}}'], ['array', '{"c":[1,2]}'], ['malformed', 'not json'],
+    ['keywordLabel', '{null:1}']
 ];
 const KINDS = ['alias', 'plain', 'withoutRowid', 'textKey'] as const;
 type Kind = typeof KINDS[number];
@@ -107,13 +111,15 @@ function tableSql(kind: Kind, random: () => number): string {
     }
 }
 
-/** Storage class and stored bytes of every cell, rows in key order. */
+/** Storage class and stored bytes of every cell, rows in key order; quote() writes REAL -0.0 as 0.0, so its sign is read with atan2. */
 async function contents(ops: DatabaseOperations, kind: Kind): Promise<string> {
     const cells = ['id', ...COLUMNS, ...(kind === 'textKey' ? ['k'] : [])];
     // Native executeQuery keys row values by column name, so each is aliased.
     const projection = cells.map((column, index) => (
         `typeof("${column}") AS t${index}, CASE WHEN typeof("${column}") = 'text' ` +
-        `THEN 'x' || hex(CAST("${column}" AS BLOB)) ELSE quote("${column}") END AS v${index}`
+        `THEN 'x' || hex(CAST("${column}" AS BLOB)) ` +
+        `WHEN typeof("${column}") = 'real' AND "${column}" = 0 AND atan2("${column}", -1.0) < 0 THEN '-0.0' ` +
+        `ELSE quote("${column}") END AS v${index}`
     )).join(', ');
     const order = kind === 'plain' ? 'rowid' : orderColumn(kind);
     return JSON.stringify((await ops.executeQuery(`SELECT ${projection} FROM t ORDER BY ${order}`))[0]?.rows ?? []);

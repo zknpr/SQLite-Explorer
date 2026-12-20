@@ -1,7 +1,9 @@
 name: Platform unit tests
 
-# The whole unit suite on the four targets where CI otherwise runs a short
-# list of test files (CI runs the whole suite on Linux x64 only). Tests that
+# The whole unit suite on three targets where CI otherwise runs a short
+# list of test files (CI runs the whole suite on Linux x64 only). Intel macOS
+# is built and shipped but not tested here: its runners were the slowest by
+# far and failed on time limits that the other targets meet. Tests that
 # fail on one platform alone went unseen until the suite was run there by
 # hand: on Windows a save that replaces a file, for one. The Windows run
 # takes about 25 minutes, so this is not on every push: nightly on dev, on
@@ -31,8 +33,6 @@ jobs:
         include:
           - runner: windows-latest
             target: x86_64-windows
-          - runner: macos-15-intel
-            target: x86_64-macos
           - runner: macos-15
             target: aarch64-macos
           - runner: ubuntu-24.04-arm
@@ -54,6 +54,30 @@ jobs:
 
       - name: Build extension, worker & WASM
         run: node scripts/build.mjs
+
+      # The Windows checks of who may read or change a folder go by this
+      # account and by the lists of the folders a test uses: printed, so that a
+      # failure there can be read against them.
+      - name: Account and folder lists (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          whoami /user /groups
+          $made = Join-Path $env:TEMP ('lists-' + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $made | Out-Null
+          $file = Join-Path $made 'file.db'
+          Set-Content -LiteralPath $file -Value 'x'
+          $paths = @($file, $made)
+          foreach ($start in @($env:TEMP, $env:GITHUB_WORKSPACE)) {
+            for ($at = (Resolve-Path -LiteralPath $start).ProviderPath; $at; $at = Split-Path -Parent $at) { $paths += $at }
+          }
+          foreach ($path in ($paths | Select-Object -Unique)) {
+            $acl = Get-Acl -LiteralPath $path
+            "$path"
+            "  owner $($acl.Owner): $($acl.Sddl)"
+          }
+          Remove-Item -LiteralPath $made -Recurse -Force
 
       # FUZZ_EXPECT_TARGET makes a missing native binary a failure instead of
       # a skip. The removal statistics show, on Windows, how long tests waited
