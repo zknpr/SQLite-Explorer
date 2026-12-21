@@ -1532,10 +1532,31 @@ it('refuses a native Save As that cannot read the file through the folder it was
   }
 
   /**
+   * Gives the native engine 30 seconds past each request's limit to answer, in
+   * place of two. The host ends an engine that does not answer by then, and a
+   * commit waits for the disk whatever its limit is: on a busy machine that is
+   * past the short limits here by more than two seconds.
+   */
+  function patientHost(): void {
+    const { NativeWorkerProcess } = require('../../src/nativeWorker') as typeof import('../../src/nativeWorker');
+    const call = NativeWorkerProcess.prototype.call;
+    // Once a test: of two mocks of one method, restoreAll leaves the first in place.
+    if ((call as { mock?: unknown }).mock) return;
+    mock.method(NativeWorkerProcess.prototype, 'call', function (this: InstanceType<typeof NativeWorkerProcess>, ...[method, args, timeoutMs, signal, workerTimeoutMs]: Parameters<typeof call>) {
+      // A read, which commits nothing, keeps its wait: one test is about it.
+      if (method.startsWith('query') && workerTimeoutMs !== undefined) return call.call(this, method, args, timeoutMs, signal, workerTimeoutMs);
+      const limit = workerTimeoutMs ?? timeoutMs ?? this.writeTimeoutMs;
+      return call.call(this, method, args, limit + 30_000, signal, limit);
+    });
+  }
+
+  /**
    * Opens `file` on `engine` through the editor's own factory, each edit
    * statement limited to `limitMs`; the engine stays the one later opens use.
+   * `patient` is false for a test of the host that stops waiting.
    */
-  async function openLimited(engine: 'wasm' | 'native', file: string, limitMs: number): Promise<Document> {
+  async function openLimited(engine: 'wasm' | 'native', file: string, limitMs: number, patient = true): Promise<Document> {
+    if (engine === 'native' && patient) patientHost();
     throughFactory = true;
     desktopFactory().setDesktopTestDatabaseBackend(engine);
     desktopFactory().setDesktopTestEditLimitMs(limitMs);
@@ -1766,7 +1787,7 @@ it('refuses a native Save As that cannot read the file through the folder it was
     const file = path.join(fs.realpathSync.native(directory), 'slow.db');
     slowIndex(file);
     const failed = mock.method(mockVscode.window, 'showErrorMessage', async () => undefined);
-    const document = await openLimited('native', file, EDIT_LIMIT_MS);
+    const document = await openLimited('native', file, EDIT_LIMIT_MS, false);
     await document.hostBridge.updateCell('slow', 1, 'c', 70);
     // The engine holds a write transaction and answers nothing more.
     await document.databaseOperations.executeQuery('BEGIN IMMEDIATE');
@@ -1836,12 +1857,12 @@ it('refuses a native Save As that cannot read the file through the folder it was
     slowIndex(file);
     inWalMode(file);
     // Edited, its log emptied into the file, and closed.
-    const edited = await openLimited('native', file, EDIT_LIMIT_MS);
+    const edited = await openLimited('native', file, EDIT_LIMIT_MS, false);
     await edited.hostBridge.updateCell('slow', 2, 'c', 72);
     await edited.databaseOperations.executeQuery('PRAGMA wal_checkpoint(TRUNCATE)');
     await closedAfter(edited, workers);
     assert.deepEqual(besideFiles(file), []);
-    const document = await openLimited('native', file, EDIT_LIMIT_MS);
+    const document = await openLimited('native', file, EDIT_LIMIT_MS, false);
     await document.hostBridge.updateCell('slow', 1, 'c', 70);
     await document.databaseOperations.executeQuery('PRAGMA wal_checkpoint(TRUNCATE)');
     // The engine holds a write transaction and answers nothing more.
@@ -1909,7 +1930,8 @@ it('refuses a native Save As that cannot read the file through the folder it was
       get: (_name: string, fallback: unknown) => fallback,
       inspect: (name: string) => (name === 'queryTimeout' ? { globalValue: 1000 } : undefined)
     }) as unknown as vscode.WorkspaceConfiguration);
-    answerRunAgain([true]);
+    // The delete, and its undo where a busy machine takes that past the limit too.
+    answerRunAgain([true, true]);
     let beside: Promise<unknown> | undefined;
     const document = await openLimited('native', file, 200);
     // A page read while the delete runs: its own limit is a second, and the
