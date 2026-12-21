@@ -92,20 +92,20 @@ function vacuumStatement(target: string) {
     return { sql: `${explainPrefix()}${caseVariant('vacuum')}${schema} ${trivia()}${caseVariant('into')} ${trivia()}${file.sql}`, params: file.params };
 }
 
-function controlEffect(sql: string, params: unknown[], outside: string, dir: string): boolean {
+function controlEffect(sql: string, params: unknown[], outside: string, mirror: string): boolean {
     // Would SQLite itself attach or write a file? Relocate the whole outside
-    // directory into a scratch mirror (with the same seeded files) so the
-    // control never touches the fixture the worker is judged on.
-    const scratch = fs.mkdtempSync(path.join(dir, 'control-'));
-    const mirror = path.join(scratch, 'outside');
-    fs.cpSync(outside, mirror, { recursive: true });
+    // directory into a mirror (a copy of it with the same seeded files) so the
+    // control never touches the fixture the worker is judged on. One mirror
+    // serves every statement, and what a statement changed there is put back
+    // after it: a new copy for each took most of the run on Windows.
+    const seeded = fs.readdirSync(outside);
     const before = new Set(fs.readdirSync(mirror));
     // In SQL text a path only appears inside string literals, i.e. with its
     // quotes doubled; matching the raw spelling there would miss a tmpdir
     // containing a quote and run the control against the real fixture.
     const relocateSql = (text: string) => text.split(sqlEscape(outside)).join(sqlEscape(mirror));
     const relocateValue = (text: string) => text.split(outside).join(mirror);
-    const db = new DatabaseSync(path.join(scratch, 'c.sqlite'));
+    const db = new DatabaseSync(':memory:');
     try {
         db.exec('CREATE TABLE t(v)');
         try {
@@ -122,7 +122,13 @@ function controlEffect(sql: string, params: unknown[], outside: string, dir: str
         db.close();
         // Retries: Windows briefly refuses to delete just-closed files
         // (EBUSY/EPERM while a scanner holds them).
-        fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10 });
+        for (const entry of fs.readdirSync(mirror)) {
+            if (!before.has(entry)) fs.rmSync(path.join(mirror, entry), { recursive: true, force: true, maxRetries: 10 });
+        }
+        for (const entry of seeded) {
+            const bytes = fs.readFileSync(path.join(outside, entry));
+            if (!before.has(entry) || !fs.readFileSync(path.join(mirror, entry)).equals(bytes)) fs.writeFileSync(path.join(mirror, entry), bytes);
+        }
     }
 }
 
@@ -152,6 +158,9 @@ it('native worker leaves no trace of any ATTACH/DETACH/VACUUM INTO SQLite would 
         const empty = path.join(outside, 'empty.bin');
         fs.writeFileSync(empty, new Uint8Array(0));
         const secretBytes = fs.readFileSync(secret);
+        // The control's copy of outside (controlEffect).
+        const mirror = path.join(dir, 'control', 'outside');
+        fs.cpSync(outside, mirror, { recursive: true });
 
         await worker.start();
         await worker.call('open', [bound, false]);
@@ -197,7 +206,7 @@ it('native worker leaves no trace of any ATTACH/DETACH/VACUUM INTO SQLite would 
             // Counter digits (new-N, aN, SELECT N) make every statement unique
             // on their own; normalize them so only the generated shape counts.
             shapes.add(`${entry}\0${sql}\0${params.join('\0')}`.replace(/\d+/g, 'N'));
-            if (CONTROL && controlEffect(sql, params, outside, dir)) stats.sqliteWouldExecute++;
+            if (CONTROL && controlEffect(sql, params, outside, mirror)) stats.sqliteWouldExecute++;
             try {
                 if (entry === 'query') await worker.call('query', [sql, params]);
                 else if (entry === 'run') await worker.call('run', [sql, params]);
