@@ -20,7 +20,7 @@
 - [ ] `npm run build` completes without errors
 - [ ] I followed the project's coding standards (parameterized SQL, escaped identifiers, `textContent` rendering, strict CSP)
 - [ ] I added or updated tests for my changes
-- [ ] I updated the documentation (README / CHANGELOG / CLAUDE.md) where relevant
+- [ ] I updated the documentation (README / CHANGELOG / CLAUDE.md / docs/internals) where relevant
 - [ ] My commits follow [Conventional Commits](https://www.conventionalcommits.org/)
 
 ## Screenshots

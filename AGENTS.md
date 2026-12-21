@@ -2,6 +2,7 @@
 
 ## Project structure and module organization
 
+- `CLAUDE.md` holds the rules every change keeps and says which file of `docs/internals/` to read before you touch which source.
 - `src/` contains the VS Code host; `src/core/` holds shared database, SQL, and RPC utilities.
 - `core/ui/` contains viewer templates and JavaScript modules. `website/` contains the Next.js site and demo.
 - `tests/unit/`, `tests/desktop/`, and `tests/performance/` cover logic, host integration, and performance. `scripts/` holds tooling, `l10n/` translations, and `natives/` bundled runtimes.

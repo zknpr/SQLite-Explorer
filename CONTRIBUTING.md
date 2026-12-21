@@ -45,7 +45,7 @@ After changing source files, re-run `npm run build` and reload the host window (
 
 ## Project Structure
 
-The codebase is split across three communication layers — **Webview** (UI), **Extension Host** (VS Code API), and **Worker** (SQLite engine). See [`CLAUDE.md`](CLAUDE.md) for a detailed architecture map and the [Architecture section of the README](README.md#architecture) for a high-level overview.
+The codebase is split across three communication layers — **Webview** (UI), **Extension Host** (VS Code API), and **Worker** (SQLite engine). See [`docs/internals/architecture.md`](docs/internals/architecture.md) for a detailed architecture map, [`CLAUDE.md`](CLAUDE.md) for the rules every change keeps and the [Architecture section of the README](README.md#architecture) for a high-level overview.
 
 ## Testing
 
