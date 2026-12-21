@@ -26,7 +26,7 @@ import { NO_FILE_SYMLINKS } from './helpers/symlinks';
 import { withoutChild } from './helpers/save-child';
 import { renumberedOnRename, seenEverywhere } from './helpers/renumbered-on-rename';
 import { writeDatabase } from './helpers/rollback-journal';
-import { entriesForOther, madeAsBefore, NO_REAL_ENTRIES, nothingReadsEntries, onDiskImage, onMadeBare, OTHER_ACCOUNT, shareWithOther } from './helpers/access-entries';
+import { clearEntries, entriesForOther, madeAsBefore, NO_REAL_ENTRIES, nothingReadsEntries, onDiskImage, onMadeBare, OTHER_ACCOUNT, shareWithOther } from './helpers/access-entries';
 import { othersCanRenameIn } from '../../src/folderAccess';
 import { helperProcess, stagedSnapshotAccess } from '../../src/insideDirectory';
 import { helperAsInTheExtension } from './helpers/helper-process';
@@ -2190,7 +2190,7 @@ describe('paged writable host save', () => {
     for (const [denied, runtime] of [['list', true], ['list,search,readattr,readsecurity', true], ['list', false]] as const) {
       const about = `denied ${denied}, ${runtime ? 'with' : 'without'} the runtime`;
       const folder = fs.realpathSync(fs.mkdtempSync(path.join(fixtureDir, 'own-unlisted-')));
-      t.after(() => { spawnSync('/bin/chmod', ['-R', '-N', folder]); });
+      t.after(() => { clearEntries(folder); });
       const basePath = path.join(folder, 'base.db');
       fs.writeFileSync(basePath, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { mode: 0o600 });
       // An account the folder hands a directory's list to, which adds the entry once the directory is made.
@@ -2219,7 +2219,7 @@ describe('paged writable host save', () => {
       const failure = await writePagedWritableOverlayToFile(files, basePath, basePath, snapshotFor(basePath), undefined, acquireFixtureWriteLock)
         .then(() => undefined, (error: unknown) => error);
       runtimeWriteLock.binary = binary;
-      spawnSync('/bin/chmod', ['-R', '-N', folder]);
+      clearEntries(folder);
 
       if (runtime) {
         assert.strictEqual(failure, undefined, `${about}: ${String(failure)}`);

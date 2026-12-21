@@ -1,4 +1,4 @@
-import childProcess, { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync, spawnSync as run } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -114,9 +114,11 @@ export function nothingReadsEntries(t: TestContext, runtime: 'none' | 'locks and
 export function clearEntries(directory: string): void {
   if (!mac) return;
   try {
-    execFileSync('/bin/chmod', ['-R', '-N', directory]);
+    execFileSync('/bin/chmod', ['-R', '-N', directory], { stdio: 'ignore' });
   } catch {
-    // Entries that stay do not keep a folder from being removed by its owner.
+    // On macOS 27.3 `chmod -R` and `chmod -h` open each name before they clear it, which an entry that refuses this
+    // account reading or listing it stops. Without them a name is cleared unopened, a folder before it is listed.
+    run('/usr/bin/find', [directory, '!', '-type', 'l', '-exec', '/bin/chmod', '-N', '{}', ';'], { stdio: 'ignore' });
   }
 }
 
