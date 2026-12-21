@@ -246,9 +246,11 @@ describe('RPC', () => {
         dispatchedTransfer = transfer;
       };
 
+      // Never answered: a short limit, or the call's timer keeps this file's process for a minute.
       const proxy = buildMethodProxy<{ sendData: (data: any) => Promise<void> }>(
         dispatcher,
-        ['sendData']
+        ['sendData'],
+        1
       );
 
       const buffer = new ArrayBuffer(8);
@@ -565,9 +567,12 @@ describe('RPC', () => {
         on: () => {}
       };
 
+      // The port never answers: a short limit, or the call's timer keeps this file's process for a minute.
       const proxy = connectWorkerPort<{ send: (data: any) => Promise<void> }>(
         port,
-        ['send']
+        ['send'],
+        undefined,
+        1
       );
 
       const buffer = new ArrayBuffer(8);
@@ -605,9 +610,12 @@ describe('RPC', () => {
         on: () => {}
       };
 
+      // The port never answers: a short limit, or the call's timer keeps this file's process for a minute.
       const proxy = connectWorkerPort<{ send: (data: any) => Promise<void> }>(
         port,
-        ['send']
+        ['send'],
+        undefined,
+        1
       );
 
       const buffer = new ArrayBuffer(8);
