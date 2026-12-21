@@ -169,7 +169,8 @@ it('native worker leaves no trace of any ATTACH/DETACH/VACUUM INTO SQLite would 
 
         const seen = new Set(fs.readdirSync(outside));
         let counter = 0;
-        const stats = { generated: 0, distinct: 0, sqliteWouldExecute: 0, workerTraces: 0, workerRefused: 0, workerOther: 0 };
+        const stats = { generated: 0, distinct: 0, sqliteWouldExecute: 0, controlSeconds: 0, workerTraces: 0, workerRefused: 0, workerOther: 0 };
+        let controlMs = 0;
         const shapes = new Set<string>();
         const failures: string[] = [];
 
@@ -206,7 +207,11 @@ it('native worker leaves no trace of any ATTACH/DETACH/VACUUM INTO SQLite would 
             // Counter digits (new-N, aN, SELECT N) make every statement unique
             // on their own; normalize them so only the generated shape counts.
             shapes.add(`${entry}\0${sql}\0${params.join('\0')}`.replace(/\d+/g, 'N'));
-            if (CONTROL && controlEffect(sql, params, outside, mirror)) stats.sqliteWouldExecute++;
+            if (CONTROL) {
+                const started = performance.now();
+                if (controlEffect(sql, params, outside, mirror)) stats.sqliteWouldExecute++;
+                controlMs += performance.now() - started;
+            }
             try {
                 if (entry === 'query') await worker.call('query', [sql, params]);
                 else if (entry === 'run') await worker.call('run', [sql, params]);
@@ -263,6 +268,7 @@ it('native worker leaves no trace of any ATTACH/DETACH/VACUUM INTO SQLite would 
         }
 
         stats.distinct = shapes.size;
+        stats.controlSeconds = Math.round(controlMs / 1000);
         console.log(`[native fuzz] target=${target} ${JSON.stringify(stats)}`);
         if (failures.length > 0) console.log(failures.join('\n'));
         // The security result first, so a sanity floor never masks a trace.
