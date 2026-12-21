@@ -300,7 +300,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/vscode": "=1.110.0",
-    "@vscode/test-electron": "^3.1.0",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "esbuild-plugin-polyfill-node": "^0.3.0",
