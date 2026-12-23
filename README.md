@@ -198,8 +198,8 @@ The packages are not signed with a publisher identity yet, so macOS and Windows 
 
 ```
 ┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│    Webview       │ ←→  │  Extension Host  │ ←→  │     Worker      │
-│  (viewer.html)   │     │   (main.ts)      │     │  (worker.ts)    │
+│    Webview      │ ←→  │  Extension Host │ ←→  │     Worker      │
+│  (viewer.html)  │     │   (main.ts)     │     │  (worker.ts)    │
 └─────────────────┘     └─────────────────┘     └─────────────────┘
         ↑                       ↑                       ↑
     UI Layer              VS Code API         SQLite (WASM or Native)
