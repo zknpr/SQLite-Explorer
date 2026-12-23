@@ -43,7 +43,10 @@ export function defineStatistics(db: AggregateHost): void {
       const sorted = Float64Array.from(values).sort();
       const middle = sorted.length >> 1;
       if (sorted.length === 0) return null;
-      return sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+      if (sorted.length % 2 === 1) return sorted[middle];
+      const sum = sorted[middle - 1] + sorted[middle];
+      // Halved first where the sum is past the largest number; elsewhere that would lose the smallest ones.
+      return Number.isFinite(sum) ? sum / 2 : sorted[middle - 1] / 2 + sorted[middle] / 2;
     }
   });
   db.create_aggregate?.<{ count: number; mean: number; squares: number }>('stdev', {

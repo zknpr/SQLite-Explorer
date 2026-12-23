@@ -835,7 +835,8 @@ async function copyIntoReplaced(
   let failed: { cause: unknown } | undefined;
   try {
     const found = await from.stat({ bigint: true });
-    if (found.dev !== made.dev || found.ino !== made.ino) {
+    // The number alone does not tell: a file system may give a new file that of one just removed.
+    if (!found.isFile() || found.dev !== made.dev || found.ino !== made.ino) {
       throw new Error('Export destination changed during the export; retry');
     }
     // Room for what it grows by, while it still has its old content.

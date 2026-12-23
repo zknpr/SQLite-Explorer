@@ -182,6 +182,9 @@ const STATISTICS: Array<[string, string, string]> = [
     ['(SELECT median(column1) FROM (VALUES (1760000000000), (1760000000002)))', 'real', '1760000000001.0'],
     ["(SELECT median(column1) FROM (VALUES ('12'), ('7 apples'), ('abc')))", 'real', '7.0'],
     ['(SELECT median(column1) FROM (VALUES (NULL)))', 'null', 'NULL'],
+    ['(SELECT median(column1) = 1e308 FROM (VALUES (1e308), (1e308)))', 'integer', '1'],
+    ['(SELECT median(column1) = -1.25e308 FROM (VALUES (-1e308), (-1.5e308)))', 'integer', '1'],
+    ['(SELECT median(column1) = 5e-324 FROM (VALUES (5e-324), (5e-324)))', 'integer', '1'],
     ['(SELECT stdev(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'real', '3.1885210782848317'],
     ['(SELECT stdev(column1) FROM (VALUES (1), (NULL), (3)))', 'real', '1.4142135623730952'],
     ['(SELECT stdev(column1) FROM (VALUES (5)))', 'real', '0.0']

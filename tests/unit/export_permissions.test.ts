@@ -151,7 +151,8 @@ describe('an export over a file with an access list of its own (Windows lists mo
         fs.rmSync(path.dirname(kept), { recursive: true });
     });
 
-    it('does not wait where the finished export was replaced by a pipe', { skip: process.platform === 'win32' && 'POSIX pipes' }, async t => {
+    // Some file systems (ext4) give a new file the number of one just removed.
+    for (const sameNumber of [false, true]) it(`does not wait where the finished export was replaced by a pipe${sameNumber ? ' that got its number' : ''}`, { skip: process.platform === 'win32' && 'POSIX pipes' }, async t => {
         const folder = scratch(t);
         const target = path.join(folder, 'report.csv');
         fs.writeFileSync(target, 'old');
@@ -162,6 +163,7 @@ describe('an export over a file with an access list of its own (Windows lists mo
         t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
             const at = String(args[0]);
             if (at !== written[0]) return open(...args);
+            const { dev, ino } = fs.statSync(at, { bigint: true });
             fs.rmSync(at);
             childProcess.execFileSync('mkfifo', [at]);
             // A writer lets an open that waits go on.
@@ -169,7 +171,12 @@ describe('an export over a file with an access list of its own (Windows lists mo
                 waited = true;
                 fs.closeSync(fs.openSync(at, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
             }, 3000);
-            return open(...args).finally(() => clearTimeout(release));
+            const handle = await open(...args).finally(() => clearTimeout(release));
+            if (sameNumber) {
+                const stat = handle.stat.bind(handle) as (options: { bigint: true }) => Promise<import('node:fs').BigIntStats>;
+                t.mock.method(handle, 'stat', async () => Object.assign(await stat({ bigint: true }), { dev, ino }));
+            }
+            return handle;
         });
         await assert.rejects(exportOver(t, target, 'new'), /changed during the export/);
         assert.equal(waited, false);
