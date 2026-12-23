@@ -164,7 +164,7 @@
             "web"
           ],
           "default": "native",
-          "markdownDescription": "Controls how file operations (save/upload) behave in the blob inspector.\n- `native`: Use VS Code file dialogs (default).\n- `web`: Use browser download/upload (for web demo compatibility)."
+          "markdownDescription": "Controls how file operations (save/upload) behave in the blob inspector.\n- `native`: Use VS Code file dialogs (default).\n- `web`: Use browser download/upload (for web demo compatibility). VS Code on the desktop still saves through its own dialog, which checks the destination."
         },
         "sqliteExplorer.queryTimeout": {
           "type": "number",

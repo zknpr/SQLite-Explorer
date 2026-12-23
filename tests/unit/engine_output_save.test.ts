@@ -127,3 +127,46 @@ for (const answer of ['changed', 'another file'] as const) {
     assert.strictEqual(fs.existsSync(targetPath), false);
   });
 }
+
+it('removes the engine\'s copy after a failure where others can rename in its folder', { skip: noEngineOutput }, async () => {
+  const folder = path.join(scratch, 'shared');
+  fs.mkdirSync(folder);
+  fs.chmodSync(folder, 0o777);
+  const { output, made } = engine();
+  await assert.rejects(writeDatabaseSnapshotAtomically(fs, undefined, path.join(folder, 'new.db'), async (given) => {
+    fs.writeFileSync(given, 'half of it', { flag: 'r+' });
+    throw new Error('the engine failed');
+  }, undefined, undefined, undefined, undefined, true, undefined, undefined, output), /^Error: the engine failed$/);
+  assert.strictEqual(made.length, 1);
+  assert.strictEqual(beside(made[0].file, folder), true);
+  assert.deepStrictEqual(fs.readdirSync(folder), []);
+});
+
+it('removes only from the directory it made when an engine\'s copy fails', { skip: noEngineOutput }, async () => {
+  const folder = path.join(scratch, 'shared');
+  fs.mkdirSync(folder);
+  fs.chmodSync(folder, 0o777);
+  // Another folder of this account's, with a file of the destination's name.
+  const data = path.join(scratch, 'data');
+  fs.mkdirSync(data);
+  const other = path.join(data, 'new.db');
+  fs.writeFileSync(other, 'another database');
+  const { output } = engine();
+  let directory: string | undefined;
+  let exchanged = false;
+  const exchanging = { ...fs, lstatSync: ((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+    const found = fs.lstatSync(file, options);
+    if (directory !== undefined && !exchanged && String(file) === directory) {
+      exchanged = true;
+      fs.renameSync(directory, path.join(folder, 'moved'));
+      fs.symlinkSync(data, directory);
+    }
+    return found;
+  }) as typeof fs.lstatSync } as typeof fs;
+  await assert.rejects(writeDatabaseSnapshotAtomically(exchanging, undefined, path.join(folder, 'new.db'), async (given) => {
+    directory = path.dirname(given);
+    throw new Error('the engine failed');
+  }, undefined, undefined, undefined, undefined, true, undefined, undefined, output), /the engine failed|temporary cleanup also failed/);
+  assert.strictEqual(exchanged, true);
+  assert.strictEqual(fs.readFileSync(other, 'utf8'), 'another database');
+});

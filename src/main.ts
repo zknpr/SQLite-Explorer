@@ -3,7 +3,7 @@ import { registerSqlWorkspace } from './sqlWorkspace';
 import { registerBulkImport } from './bulkImport';
 import * as vsc from 'vscode';
 import type { TelemetryReporter } from '@vscode/extension-telemetry';
-import { exportTableCommand } from './tableExporter';
+import { exportCopies, exportTableCommand } from './tableExporter';
 import { ExtensionId, FullExtensionId, FileNestingPatternsAdded, FirstInstallMs, NestingPattern, SyncedKeys, Title, UriScheme } from './config';
 import type { DbParams, ExportOptions } from './core/types';
 import { registerEditorProvider } from './editorController';
@@ -132,6 +132,8 @@ export async function activateProviders(context: vsc.ExtensionContext, reporter?
     // Where a save's snapshot may be staged when the temporary folder cannot take it.
     if (context.globalStorageUri?.scheme === 'file') stagingFolders.storage = vsc.Uri.joinPath(context.globalStorageUri, 'save-copies').fsPath;
   }
+
+  exportCopies.storage = context.globalStorageUri;
 
   const cellMaterializer = !import.meta.env?.VSCODE_BROWSER_EXT && context.globalStorageUri
     ? new CellMaterializationService(

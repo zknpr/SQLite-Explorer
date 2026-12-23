@@ -1301,8 +1301,7 @@ describe('DatabaseDocument save/saveAs fallback', () => {
             value: {
                 ...originalFs,
                 stat: async (uri: any) => {
-                    assert.strictEqual(uri.toString(), targetUri.toString());
-                    targetStatCalls++;
+                    if (uri.toString() === targetUri.toString()) targetStatCalls++;
                     const error = new Error('target does not exist');
                     (error as any).code = 'FileNotFound';
                     throw error;
@@ -1334,6 +1333,65 @@ describe('DatabaseDocument save/saveAs fallback', () => {
             });
         }
     });
+
+    for (const way of ['saveAs', 'save'] as const) {
+        it(`${way}: writes no database to a workspace name that has none where a journal or a log that holds something is already beside it`, async () => {
+            const target = '/repo/new.db';
+            const journal = new Uint8Array(1024).fill(1);
+            const image = new Uint8Array([4, 5, 6]);
+            const originalFs = mockVscode.workspace.fs;
+            // What was thrown, and whether the image was then under the name; nothing is ever written by a refused save.
+            const outcome = async (beside: Record<string, Uint8Array>, stat?: (at: string) => unknown) => {
+                const files = new Map(Object.entries(beside).map(([suffix, bytes]) => [target + suffix, bytes]));
+                const missing = () => Object.assign(new Error('not there'), { code: 'FileNotFound' });
+                let writes = 0;
+                const doc = createDocBypassingFactory({
+                    engineKind: Promise.resolve('wasm'),
+                    serializeDatabase: async () => image
+                }, createUri('vscode-vfs', way === 'save' ? target : '/repo/source.db'));
+                Object.defineProperty(mockVscode.workspace, 'fs', {
+                    value: {
+                        ...originalFs,
+                        stat: async ({ path: at }: { path: string }) => {
+                            const answer = stat?.(at);
+                            if (answer) return answer;
+                            const found = files.get(at);
+                            if (!found) throw missing();
+                            return { type: 1, ctime: 1, mtime: 1, size: found.length };
+                        },
+                        readFile: async ({ path: at }: { path: string }) => files.get(at) ?? files.get(target)!,
+                        writeFile: async ({ path: at }: { path: string }, bytes: Uint8Array) => { writes++; files.set(at, bytes); },
+                        rename: async (from: { path: string }, to: { path: string }) => { files.set(to.path, files.get(from.path)!); files.delete(from.path); },
+                        delete: async ({ path: at }: { path: string }) => { files.delete(at); }
+                    } as any,
+                    writable: true,
+                    configurable: true
+                });
+                try {
+                    const error = await (way === 'save' ? doc.save(undefined) : doc.saveAs(createUri('vscode-vfs', target), undefined)).then(() => undefined, (reason: Error) => reason);
+                    if (!error) return files.get(target) === image ? 'written' : 'lost';
+                    assert.strictEqual(writes, 0, error.message);
+                    return error.message;
+                } finally {
+                    Object.defineProperty(mockVscode.workspace, 'fs', { value: originalFs, writable: true, configurable: true });
+                }
+            };
+            const refusal = (suffix: string) => `The database was not saved as '/repo/new.db': '/repo/new.db${suffix}' is already there, and SQLite would take it as part of the new file. `
+                + 'Move it away if no other database needs it, or use Save As to another name.';
+            assert.strictEqual(await outcome({ '-journal': journal }), refusal('-journal'));
+            assert.strictEqual(await outcome({ '-wal': new Uint8Array(33) }), refusal('-wal'));
+            assert.strictEqual(await outcome({ '': new Uint8Array(0), '-journal': journal }), refusal('-journal'), 'an empty file has the name');
+            assert.strictEqual(await outcome({ '': new Uint8Array(64), '-journal': journal }), refusal('-journal'), 'a file that is no database has the name');
+            // By SQLite's own rules these hold nothing.
+            assert.strictEqual(await outcome({}), 'written');
+            assert.strictEqual(await outcome({ '-journal': new Uint8Array(1024), '-wal': new Uint8Array(32) }), 'written');
+            // A file system that cannot say what is beside the name, or that finds a file by something other than its path.
+            assert.strictEqual(await outcome({}, at => {
+                if (/-(journal|wal)$/.test(at)) throw Object.assign(new Error('refused'), { code: 'NoPermissions' });
+            }), 'written');
+            assert.strictEqual(await outcome({ '': new Uint8Array(1024) }, () => ({ type: 1, ctime: 1, mtime: 1, size: 1024 })), 'written');
+        });
+    }
 
     it('writes a read-only view whose journal holds a transaction only to another file: not by Save, nor by Save As over its own', async () => {
         const bytes = new Uint8Array([7, 8, 9]);

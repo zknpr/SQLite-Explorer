@@ -66,6 +66,7 @@ import {
 } from '../../../src/core/sql-workspace.ts';
 import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 import { startKeepingByteOrderMarks } from '../../../src/core/sqljs-text-decoder.ts';
+import { SQLJS_SETTINGS, defineStatistics } from '../../../src/core/sqljs-functions.ts';
 import {
   applyMergePatch,
   planJsonPatchHistoryReplay,
@@ -101,6 +102,7 @@ import {
 } from '../../../src/core/delete-history.ts';
 import {
   assertDeleteChangedOnlyItsRows,
+  assertUpdateChangedOneRow,
   assertUpdateChangedOnlyItsRows,
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
@@ -1197,13 +1199,14 @@ async function initializeDatabase(filename, config) {
     importScripts(SQL_JS_GLUE_URL);
 
     // Initialize with WASM binary if provided
-    const sqlConfig = {};
+    const sqlConfig = { ...SQLJS_SETTINGS };
     if (config.wasmBinary) {
       sqlConfig.wasmBinary = config.wasmBinary;
     } else {
       sqlConfig.locateFile = () => SQL_JS_WASM_URL;
     }
-    sqlJsConfig = sqlConfig;
+    // The glue makes its module out of the object it is given: each load takes its own.
+    sqlJsConfig = { ...sqlConfig };
 
     // Names and values read back as SQLite holds them, a leading U+FEFF included.
     SQL = await startKeepingByteOrderMarks(globalThis, () => self.initSqlJs(sqlConfig));
@@ -1231,6 +1234,7 @@ async function initializeDatabase(filename, config) {
     // Create empty database
     db = new SQL.Database();
   }
+  defineStatistics(db);
   if (readOnlyMode) {
     // Defense in depth for every current and future RPC path. Public mutators
     // still fail early with operation-specific errors, while SQLite itself
@@ -4456,6 +4460,8 @@ async function replayCellHistory(table, modification, direction) {
 }
 
 async function undoModification(modification) {
+  if (!db) throw new Error('No database initialized');
+  assertWritableMutation('Undo');
   const {
     modificationType,
     targetTable,
@@ -4520,6 +4526,8 @@ async function undoModification(modification) {
 }
 
 async function redoModification(modification) {
+  if (!db) throw new Error('No database initialized');
+  assertWritableMutation('Redo');
   const {
     modificationType,
     targetTable,
@@ -4914,7 +4922,9 @@ async function updateCellBatch(
         undefined,
         EDIT_STATEMENT_TIMEOUT_MS
       );
-      if (setsChildKeys) updatedDirectly += readChangesCount();
+      const changed = db.getRowsModified();
+      if (changed === 1) updatedDirectly++;
+      else if (!setsChildKeys) assertUpdateChangedOneRow(table, update.column, changed);
     }
     if (setsChildKeys) {
       assertUpdateChangedOnlyItsRows(table, changesBefore, readTotalChanges(), updatedDirectly, updates.length);
@@ -5246,7 +5256,7 @@ async function releaseGrownHeap() {
   // The glue keeps the first module it loads; loading it again starts over.
   const previousInit = self.initSqlJs;
   importScripts(SQL_JS_GLUE_URL);
-  const next = await self.initSqlJs(sqlJsConfig);
+  const next = await startKeepingByteOrderMarks(globalThis, () => self.initSqlJs({ ...sqlJsConfig }));
   if (next === SQL || self.initSqlJs === previousInit) return 'the glue gave the same module';
   const registerRuntime = next._sqlite_explorer_register_query_plan;
   if (typeof registerRuntime === 'function' && registerRuntime() !== 0) return 'the runtime functions did not register';
@@ -5255,6 +5265,7 @@ async function releaseGrownHeap() {
   const pragmas = CONNECTION_PRAGMAS.map(pragma => [pragma, db.exec(`PRAGMA ${pragma}`)[0]?.values[0]?.[0]]);
   const opened = new next.Database(db.export());
   try {
+    defineStatistics(opened);
     for (const [pragma, value] of pragmas) {
       if (!(Number.isSafeInteger(value) || (typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value)))) {
         throw new Error(`SQLite returned an invalid PRAGMA ${pragma} value`);

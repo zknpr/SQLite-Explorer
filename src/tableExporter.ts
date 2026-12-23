@@ -14,15 +14,20 @@ import { escapeIdentifier, cellValueToSql } from './core/sql-utils';
 import { encodeCsvExportText, encodeCsvFirstRecord, quotedCsvField } from './core/export-encoding';
 import { getNodeFs } from './core/sqlite-db';
 import { assertDatabaseFolderUnchanged, assertMadeInFolder, confirmFileReplacement, replacedFileElsewhere } from './fileReplacementConfirmation';
+import { replaceWorkspaceFile } from './atomicWorkspaceWrite';
 import {
   EXPORT_CELL_CHUNK_BYTES,
+  bindCancellationSignal,
   streamTableExport,
   type AsyncExportSink,
   type ExportCancellation
 } from './tableExportStreaming';
 import { crypto as webCrypto } from './platform/cryptoShim';
+import { openForReadingSync } from './core/open-without-waiting';
 import { plainNotificationText } from './notificationText';
-import { dropEntriesQuietly, keepAccessEntriesQuietly } from './posixAccessEntries';
+import { dropEntriesQuietly, entriesUnknown, keepAccessEntriesQuietly, letsInMoreThan, madeBare } from './posixAccessEntries';
+import { ReplacedFileAccessList } from './windowsAccessList';
+import { freeSpaceOf, freeSpaceReserve } from './freeSpace';
 import {
   replacementFileMetadataFromStats,
   restoreTemporaryMetadata,
@@ -49,6 +54,62 @@ const LOCAL_EXPORT_BUFFER_BYTES = 64 * 1024;
 
 interface BinaryExportSink extends AsyncExportSink {
   writeBytes(bytes: Uint8Array): Promise<void>;
+  /** How many bytes it has taken. */
+  readonly byteCount: number;
+}
+
+/** How often an export's notification says how far it is. */
+const PROGRESS_INTERVAL_MS = 500;
+
+/** `sink`, with what it has taken told to `report` while the export runs. */
+function reporting(sink: BinaryExportSink, report?: (message: string) => void): AsyncExportSink {
+  if (!report) return sink;
+  let rows = 0;
+  let last = Date.now();
+  return {
+    rows(count) { rows = count; },
+    async write(chunk) {
+      await sink.write(chunk);
+      const now = Date.now();
+      if (now - last < PROGRESS_INTERVAL_MS) return;
+      last = now;
+      report(vsc.l10n.t(
+        '{0} rows, {1} MiB written',
+        rows.toLocaleString(),
+        (sink.byteCount / (1024 * 1024)).toLocaleString(undefined, { maximumFractionDigits: 1 })
+      ));
+    }
+  };
+}
+
+/** How much an export writes at most before it looks again at what its volume has free. */
+const FREE_SPACE_LOOK_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Asked before each write into `folder`: throws before the volume's reserve
+ * is written to. A volume that does not say what it has free is not judged.
+ */
+function freeSpaceGuard(fs: NodeFs, folder: string): (bytes: number) => Promise<void> {
+  let reserve: number | undefined;
+  // What may be written before the volume is looked at again.
+  let allowed = 0;
+  return async bytes => {
+    if (bytes > allowed) {
+      const free = await freeSpaceOf(fs, folder);
+      if (free === undefined || (reserve === undefined && free <= 0)) allowed = Infinity;
+      else {
+        reserve ??= freeSpaceReserve(free);
+        allowed = Math.min(bytes + FREE_SPACE_LOOK_BYTES, free - reserve);
+        if (allowed < bytes) {
+          throw new Error(vsc.l10n.t(
+            "The export was stopped before it filled the volume that holds '{0}'. The destination was not changed. Free some space or choose another destination.",
+            folder
+          ));
+        }
+      }
+    }
+    allowed -= bytes;
+  };
 }
 
 /**
@@ -139,7 +200,8 @@ export function getFormatHelper(format: string, tableName: string, includeHeader
 type NodeFs = typeof import('node:fs');
 type NodeWriteStream = import('node:fs').WriteStream;
 
-class AwaitedNodeStreamSink implements AsyncExportSink {
+class AwaitedNodeStreamSink implements BinaryExportSink {
+  byteCount = 0;
   /** The file, by device and number, once it has been given the replaced file's access-control entries. */
   entriesGiven: { dev: bigint; ino: bigint } | undefined;
   private ended = false;
@@ -151,7 +213,8 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
     this.streamError ??= error;
   };
 
-  constructor(private readonly stream: NodeWriteStream) {
+  /** `room` is asked before each write (`freeSpaceGuard`). */
+  constructor(private readonly stream: NodeWriteStream, private readonly room: (bytes: number) => Promise<void>) {
     // Keep an error listener installed for the entire lifecycle. In particular,
     // createWriteStream can fail asynchronously while the first database row is
     // still being prepared, before the first write callback exists.
@@ -208,6 +271,8 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
   }
 
   private async writeToStream(bytes: Buffer): Promise<void> {
+    await this.room(bytes.byteLength);
+    this.byteCount += bytes.byteLength;
     if (this.streamError) throw this.streamError;
     let accepted: boolean;
     try {
@@ -371,11 +436,15 @@ class AwaitedNodeStreamSink implements AsyncExportSink {
   }
 }
 
-export class CappedWorkspaceSink implements AsyncExportSink {
+export class CappedWorkspaceSink implements BinaryExportSink {
   private readonly encoder = new TextEncoder();
   private readonly pages: Uint8Array[] = [];
   private tailBytes = 0;
   private totalBytes = 0;
+
+  get byteCount(): number {
+    return this.totalBytes;
+  }
 
   async write(chunk: string): Promise<void> {
     await this.writeBytes(this.encoder.encode(chunk));
@@ -447,15 +516,6 @@ function localSiblingTempPath(finalPath: string): string {
   return path.join(
     path.dirname(finalPath),
     `.${path.basename(finalPath)}.${webCrypto.randomUUID()}.tmp`
-  );
-}
-
-function workspaceSiblingTempUri(finalUri: vsc.Uri): vsc.Uri {
-  const basename = finalUri.path.split('/').filter(Boolean).pop() || 'export';
-  return vsc.Uri.joinPath(
-    finalUri,
-    '..',
-    `.${basename}.${webCrypto.randomUUID()}.tmp`
   );
 }
 
@@ -627,6 +687,185 @@ async function removeLocalTemp(
   throw primaryError;
 }
 
+/** The file an export replaces: its resolved path, device and number. */
+interface ReplacedExport {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+/**
+ * The file an export is written to first. It is renamed onto the destination,
+ * or, where `into` is the replaced file, copied into it: that file then
+ * stays the same file, with who may use it, as a database does
+ * (`writeInto` in atomicDatabaseWrite.ts).
+ */
+interface ExportStage {
+  path: string;
+  /** A directory of its own in this account's temporary folder that holds it. */
+  directory?: string;
+  /** Made already, empty: its device and number. */
+  made?: { dev: bigint; ino: bigint };
+  into?: import('node:fs/promises').FileHandle;
+}
+
+/** The replaced file, open for the export to be copied into. */
+async function openReplaced(fs: NodeFs, replaced: ReplacedExport): Promise<import('node:fs/promises').FileHandle> {
+  const into = await fs.promises.open(replaced.path, 'r+');
+  const opened = await into.stat({ bigint: true });
+  if (opened.dev === replaced.dev && opened.ino === replaced.ino) return into;
+  await into.close();
+  throw new Error('Export destination changed during the export; retry');
+}
+
+/**
+ * macOS: makes the empty file `beside` for an export over `replaced`, with
+ * nothing its folder hands down (`madeBare`), or as any new file where no
+ * program makes it so. Undefined, and no file, where it then has an entry
+ * that lets an account in and that `replaced` does not have.
+ */
+function emptyBeside(fs: NodeFs, replaced: ReplacedExport, beside: string): ExportStage['made'] {
+  const { basename, dirname } = require('node:path') as typeof import('node:path');
+  let made: ReturnType<typeof madeBare>;
+  try {
+    const folder = fs.openSync(dirname(beside), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+    try {
+      made = madeBare(folder, basename(beside), 'file');
+    } finally {
+      fs.closeSync(folder);
+    }
+  } catch {
+    // A folder this account may not read.
+  }
+  if (typeof made === 'object' && made.bare) return made;
+  let file: { dev: bigint; ino: bigint };
+  let closed: boolean;
+  const fd = typeof made === 'object' ? openForReadingSync(fs, beside, undefined, true) : fs.openSync(beside, 'wx', 0o600);
+  try {
+    const { dev, ino } = fs.fstatSync(fd, { bigint: true });
+    if (typeof made === 'object' && (BigInt.asUintN(64, dev) !== BigInt.asUintN(64, made.dev) || ino !== made.ino)) {
+      throw new Error('Export destination changed during the export; retry');
+    }
+    file = { dev, ino };
+    closed = letsInMoreThan(fs, replaced, { fd, path: beside }) !== true;
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (closed) return file;
+  dropEntriesQuietly(fs, beside, file);
+  fs.rmSync(beside, { force: true });
+  return undefined;
+}
+
+/**
+ * Where an export over `replaced` is written first. `beside` is a name in
+ * its folder, for a file that is renamed onto it.
+ * - Windows: a file whose access list is not the one a new file beside it
+ *   gets is written into (`ReplacedFileAccessList`). A file beside it would
+ *   have the folder's list, so the export is made in this account's
+ *   temporary folder.
+ * - Linux: so is a file that has, or may have, access-control entries that
+ *   nothing here reads (`entriesUnknown`), where this account may write it.
+ *   The file beside it is its owner's alone until it is removed.
+ * - macOS: so is a file in a folder that gives every new file an entry that
+ *   lets in an account it does not let in (`emptyBeside`), from the
+ *   temporary folder.
+ */
+async function stageOver(
+  fs: NodeFs,
+  destination: ResolvedLocalExportDestination,
+  replaced: ReplacedExport,
+  beside: string
+): Promise<ExportStage> {
+  const path = require('node:path') as typeof import('node:path');
+  const list = ReplacedFileAccessList.read(
+    replaced.path,
+    fs,
+    path.join(path.dirname(beside), `.${path.basename(replaced.path)}.sqlite-explorer-${webCrypto.randomUUID()}.new`),
+    () => assertLocalExportDestinationUnchanged(fs, destination)
+  );
+  if (list.unknown !== undefined) {
+    console.warn('[SQLite Explorer] Could not compare the permissions of the file an export replaces with a new file\'s, so it is written where it is:', list.unknown);
+  }
+  if (!list.keepsOwnList) {
+    if (process.platform !== 'darwin') {
+      if (!entriesUnknown(fs, replaced, true)) return { path: beside };
+      // One this account may not write is replaced; where `ls` says that it has entries, by a file only its owner may use.
+      return { path: beside, into: await openReplaced(fs, replaced).catch(() => undefined) };
+    }
+    const made = emptyBeside(fs, replaced, beside);
+    if (made) return { path: beside, made };
+  }
+  const into = await openReplaced(fs, replaced);
+  try {
+    const temporary = fs.realpathSync.native((require('node:os') as typeof import('node:os')).tmpdir());
+    const directory = fs.mkdtempSync(path.join(temporary, `sqlite-explorer-save-${process.pid}-`));
+    return { path: path.join(directory, 'export'), directory, into };
+  } catch (error) {
+    await into.close();
+    throw error;
+  }
+}
+
+/**
+ * Where a finished export stays. Its directory in the temporary folder gets
+ * another name: a later save removes old ones under the one it was made with.
+ */
+function keptExport(fs: NodeFs, stage: ExportStage): string {
+  if (stage.directory === undefined) return stage.path;
+  const { basename, dirname, join } = require('node:path') as typeof import('node:path');
+  const directory = join(dirname(stage.directory), basename(stage.directory).replace('sqlite-explorer-save-', 'sqlite-explorer-export-'));
+  try {
+    fs.renameSync(stage.directory, directory);
+    return join(directory, basename(stage.path));
+  } catch {
+    return stage.path;
+  }
+}
+
+/** Copies the finished export, the file `made`, into the file it replaces. */
+async function copyIntoReplaced(
+  fs: NodeFs,
+  stage: ExportStage & Required<Pick<ExportStage, 'into'>>,
+  made: { dev: bigint; ino: bigint },
+  destinationPath: string
+): Promise<void> {
+  const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+  const from = await fs.promises.open(stage.path, O_RDONLY | (O_NONBLOCK ?? 0) | (O_NOFOLLOW ?? 0));
+  let failed: { cause: unknown } | undefined;
+  try {
+    const found = await from.stat({ bigint: true });
+    if (found.dev !== made.dev || found.ino !== made.ino) {
+      throw new Error('Export destination changed during the export; retry');
+    }
+    // Room for what it grows by, while it still has its old content.
+    const grows = Number(found.size - (await stage.into.stat({ bigint: true })).size);
+    if (grows > 0) {
+      await freeSpaceGuard(fs, (require('node:path') as typeof import('node:path')).dirname(destinationPath))(grows);
+    }
+    // From here on the destination is written: a cancel no longer stops it.
+    try {
+      await stage.into.truncate(0);
+      await stage.into.writeFile(from.createReadStream({ autoClose: false, highWaterMark: 1024 * 1024 }));
+      await stage.into.close();
+    } catch (cause) {
+      failed = { cause };
+    }
+  } finally {
+    await from.close();
+  }
+  // Closed first: Windows does not rename the directory of an open file.
+  if (failed) {
+    throw new ExportCopyKept(vsc.l10n.t(
+      "The export could not be written to '{0}', which may now be incomplete. A complete copy was kept as '{1}'.",
+      destinationPath, keptExport(fs, stage)
+    ), failed);
+  }
+}
+
+/** A destination written in part: the finished export stays where it was made. */
+class ExportCopyKept extends Error {}
+
 async function exportLocalAtomic(
   fs: NodeFs,
   uri: vsc.Uri,
@@ -635,10 +874,11 @@ async function exportLocalAtomic(
   columns: string[],
   options: ExportOptions,
   cancellation?: ExportCancellation,
-  confirmReplacement = false
+  confirmReplacement = false,
+  report?: (message: string) => void
 ): Promise<number> {
   return writeLocalAtomic(fs, uri, sink => streamTableExport(
-    document.databaseOperations, tableName, columns, options, sink, cancellation
+    document.databaseOperations, tableName, columns, options, reporting(sink, report), cancellation
   ), cancellation, exportDestinationValidator(uri, fs), confirmReplacement);
 }
 
@@ -667,42 +907,64 @@ async function writeLocalAtomic(
     throw new vsc.CancellationError();
   }
   const destinationPath = destination.replacementPath;
-  const tempPath = localSiblingTempPath(destinationPath);
+  const { generation } = destination;
+  const replaced = generation.exists
+    ? { path: destinationPath, dev: generation.fingerprint.dev, ino: generation.fingerprint.ino }
+    : undefined;
+  const beside = localSiblingTempPath(destinationPath);
+  const stage: ExportStage = replaced ? await stageOver(fs, destination, replaced, beside) : { path: beside };
+  const tempPath = stage.path;
   let sink: AwaitedNodeStreamSink | undefined;
   let ownershipPreservationFailure: OwnershipPreservationFailure | undefined;
+  let kept = false;
   try {
-    if (folder !== undefined) assertMadeInFolder(tempPath, folder);
+    const madeIn = stage.directory === undefined ? folder : undefined;
+    if (madeIn !== undefined) assertMadeInFolder(tempPath, madeIn);
     const stream = fs.createWriteStream(tempPath, {
       encoding: 'utf8',
-      flags: 'wx',
+      flags: stage.made ? 'r+' : 'wx',
       // Existing content stays private until its original ordinary mode is
       // restored. New files use Node's normal 0666-and-process-umask policy.
       mode: destination.metadata ? 0o600 : 0o666
     });
-    sink = new AwaitedNodeStreamSink(stream);
+    sink = new AwaitedNodeStreamSink(stream, freeSpaceGuard(fs, dirname(tempPath)));
     await sink.ready();
+    if (stage.made) {
+      const { dev, ino } = fs.fstatSync(sink.descriptor, { bigint: true });
+      if (BigInt.asUintN(64, dev) !== BigInt.asUintN(64, stage.made.dev) || ino !== stage.made.ino) {
+        throw new Error('Export destination changed during the export; retry');
+      }
+    }
     // The open file must be the one found under its name in that folder.
-    if (folder !== undefined) assertMadeInFolder(tempPath, folder, sink.descriptor);
+    if (madeIn !== undefined) assertMadeInFolder(tempPath, madeIn, sink.descriptor);
     const rowCount = await write(sink);
     assertExportNotCancelled(cancellation);
-    if (destination.metadata) {
-      const { generation } = destination;
-      ownershipPreservationFailure = await sink.restoreMetadata(
-        fs,
-        destination.metadata,
-        generation.exists ? { path: destinationPath, dev: generation.fingerprint.dev, ino: generation.fingerprint.ino } : undefined
-      );
+    const { into } = stage;
+    const made = into && fs.fstatSync(sink.descriptor, { bigint: true });
+    if (destination.metadata && !into) {
+      ownershipPreservationFailure = await sink.restoreMetadata(fs, destination.metadata, replaced);
     }
     await sink.close();
     assertExportNotCancelled(cancellation);
     assertLocalExportDestinationUnchanged(fs, destination);
     validateDestination?.(destinationPath);
+    if (into) {
+      await copyIntoReplaced(fs, { ...stage, into }, made!, destinationPath);
+      await fs.promises.rm(tempPath, { force: true }).catch(error => {
+        console.warn(`[SQLite Explorer] The file an export was made in remains: ${tempPath}`, error);
+      });
+      return rowCount;
+    }
     await fs.promises.rename(tempPath, destinationPath);
     if (ownershipPreservationFailure) {
       warnAfterSuccessfulLocalExportRename(ownershipPreservationFailure);
     }
     return rowCount;
   } catch (error) {
+    if (error instanceof ExportCopyKept) {
+      kept = true;
+      throw error;
+    }
     let primaryError = error;
     try {
       await sink?.abort();
@@ -712,7 +974,12 @@ async function writeLocalAtomic(
         `Export failed and the temporary stream could not be closed: ${tempPath}`
       );
     }
-    return removeLocalTemp(fs, tempPath, primaryError, sink?.entriesGiven);
+    return await removeLocalTemp(fs, tempPath, primaryError, sink?.entriesGiven);
+  } finally {
+    // Closed already, or not written to.
+    await stage.into?.close().catch(() => undefined);
+    // Left where the export made in it could not be removed.
+    if (stage.directory !== undefined && !kept) await fs.promises.rmdir(stage.directory).catch(() => undefined);
   }
 }
 
@@ -742,23 +1009,6 @@ function isMissingWorkspaceFile(error: unknown): boolean {
   return code === 'FileNotFound' || code === 'ENOENT';
 }
 
-async function removeWorkspaceTemp(
-  tempUri: vsc.Uri,
-  primaryError: unknown
-): Promise<never> {
-  try {
-    await vsc.workspace.fs.delete(tempUri, { recursive: false, useTrash: false });
-  } catch (cleanupError) {
-    if (!isMissingWorkspaceFile(cleanupError)) {
-      throw new AggregateError(
-        [primaryError, cleanupError],
-        `Export failed and temporary URI cleanup also failed: ${tempUri.toString()}`
-      );
-    }
-  }
-  throw primaryError;
-}
-
 interface WorkspaceExportFingerprint {
   type: number;
   ctime: number;
@@ -771,14 +1021,6 @@ interface WorkspaceExportFingerprint {
 type WorkspaceExportGeneration =
   | { exists: true; fingerprint: WorkspaceExportFingerprint }
   | { exists: false };
-
-function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  for (let index = 0; index < left.byteLength; index++) {
-    if (left[index] !== right[index]) return false;
-  }
-  return true;
-}
 
 function sameWorkspaceStat(
   left: Omit<WorkspaceExportFingerprint, 'digest'>,
@@ -843,21 +1085,23 @@ async function captureWorkspaceExportGeneration(
   return { exists: true, fingerprint: { ...statFingerprint, digest } };
 }
 
-async function assertWorkspaceExportDestinationUnchanged(
-  uri: vsc.Uri,
-  initial: WorkspaceExportGeneration
-): Promise<void> {
-  const current = await captureWorkspaceExportGeneration(uri);
-  if (!initial.exists) {
-    if (!current.exists) return;
-    throw new Error('Export destination appeared during the export; retry');
-  }
-  if (!current.exists
-    || !sameWorkspaceStat(initial.fingerprint, current.fingerprint)
-    || !sameBytes(initial.fingerprint.digest, current.fingerprint.digest)) {
-    throw new Error('Export destination changed during the export; retry');
-  }
-}
+/**
+ * The extension's storage (globalStorageUri), set on activation: where
+ * `replaceWorkspaceFile` keeps a whole export while it writes over a file.
+ */
+export const exportCopies: { storage?: vsc.Uri } = {};
+
+/** What `replaceWorkspaceFile` says of a database, said of an export. */
+const saidOfAnExport = (message: string): string => message
+  .replace(/^The destination (appeared|changed) while the database was being saved/, 'Export destination $1 during the export')
+  .replace(/^The database could/, 'The export could')
+  .replace('while the database was written to it', 'while the export was written to it')
+  .replace(/^Database save failed/, 'Export failed')
+  .replace(/^Database saved/, 'Exported')
+  .replace('copy of the database', 'copy of the export')
+  .replace("the database's copy", "the export's copy")
+  .replace('database destination', 'export destination')
+  .replace(/; the database was not changed\.$/, '; the destination was not changed.');
 
 async function exportWorkspaceAtomic(
   uri: vsc.Uri,
@@ -866,10 +1110,11 @@ async function exportWorkspaceAtomic(
   columns: string[],
   options: ExportOptions,
   cancellation?: ExportCancellation,
-  confirmReplacement = false
+  confirmReplacement = false,
+  report?: (message: string) => void
 ): Promise<number> {
   return writeWorkspaceAtomic(uri, sink => streamTableExport(
-    document.databaseOperations, tableName, columns, options, sink, cancellation
+    document.databaseOperations, tableName, columns, options, reporting(sink, report), cancellation
   ), cancellation, exportDestinationValidator(uri, undefined), confirmReplacement);
 }
 
@@ -888,18 +1133,23 @@ async function writeWorkspaceAtomic(
   const sink = new CappedWorkspaceSink();
   const rowCount = await write(sink);
   assertExportNotCancelled(cancellation);
-  const bytes = sink.finish();
-  const tempUri = workspaceSiblingTempUri(uri);
+  validateDestination?.();
+  // An existing file is written where it is and keeps its permissions.
+  const { signal, dispose } = bindCancellationSignal(cancellation);
   try {
-    await vsc.workspace.fs.writeFile(tempUri, bytes);
-    assertExportNotCancelled(cancellation);
-    await assertWorkspaceExportDestinationUnchanged(uri, destinationGeneration);
-    validateDestination?.();
-    await vsc.workspace.fs.rename(tempUri, uri, { overwrite: true });
-    return rowCount;
+    await replaceWorkspaceFile(
+      uri, sink.finish(), destinationGeneration, signal,
+      (message, error) => console.warn(`[SQLite Explorer] ${saidOfAnExport(message)}`, error),
+      exportCopies.storage,
+      'default'
+    );
   } catch (error) {
-    return removeWorkspaceTemp(tempUri, error);
+    if (error instanceof Error && !signal?.aborted) error.message = saidOfAnExport(error.message);
+    throw error;
+  } finally {
+    dispose();
   }
+  return rowCount;
 }
 
 function exportDestinationValidator(uri: vsc.Uri, fs: NodeFs | undefined): (resolvedPath?: string) => void {
@@ -1110,7 +1360,8 @@ export async function exportTableCommand(
         title: plainNotificationText(`Exporting "${tableName}"`),
         cancellable: true
       },
-      async (_progress, cancellation) => {
+      async (progress, cancellation) => {
+        const report = (message: string): void => progress.report({ message: plainNotificationText(message) });
         if (fs) {
           return exportLocalAtomic(
             fs,
@@ -1120,7 +1371,8 @@ export async function exportTableCommand(
             columns,
             options,
             cancellation,
-            true
+            true,
+            report
           );
         }
         return exportWorkspaceAtomic(
@@ -1130,7 +1382,8 @@ export async function exportTableCommand(
           columns,
           options,
           cancellation,
-          true
+          true,
+          report
         );
       }
     );

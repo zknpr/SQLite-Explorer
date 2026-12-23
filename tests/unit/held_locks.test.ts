@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { copyHere, writeDatabaseSnapshotAtomically, writeInto } from '../../src/atomicDatabaseWrite';
 import { createDatabaseEngine } from '../../src/core/sqlite-db';
-import { lockHere, recoveryPending, settledCopy, writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
+import { assertSidecarsUsable, lockHere, recoveryPending, settledCopy, writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
 import { accessEntryTools, keepAccessEntries, letsInMoreThan, type AccessEntryTools } from '../../src/posixAccessEntries';
 import { takeRecoveredView } from '../../src/recoveredView';
 import { childrenOfWorker } from '../../src/saveChildHost';
@@ -115,7 +115,7 @@ const sameThread: Route[] = [
     async run(database, directory) {
       fs.renameSync(path.join(directory, 'journal'), `${database}-journal`);
       try {
-        const view = await takeRecoveredView(fs, database);
+        const view = await takeRecoveredView(fs, database, assertSidecarsUsable, 0);
         (view as { dispose?(): void }).dispose?.();
       } finally {
         fs.rmSync(`${database}-journal`, { force: true });

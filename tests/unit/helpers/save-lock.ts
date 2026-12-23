@@ -281,7 +281,7 @@ export function tablesOf(file: string): string {
  * Windows as a save sees it, where \`target\` keeps an access list of its own
  * (see windows_access_list.test.ts): the save writes into it.
  */
-function keepsOwnList(target: string): AccessListHost {
+export function keepsOwnList(target: string): AccessListHost {
     let saved = '';
     return {
         platform: 'win32',

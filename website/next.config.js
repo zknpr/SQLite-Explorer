@@ -20,6 +20,9 @@ const nextConfig = {
   // Enable React strict mode for better development experience
   reactStrictMode: true,
 
+  // Do not name the framework in an X-Powered-By header on every page.
+  poweredByHeader: false,
+
   env: {
     NEXT_PUBLIC_SQLITE_VIEWER_BASE_PATH: demoAssetBasePath,
   },
@@ -33,9 +36,12 @@ const nextConfig = {
     }));
   },
 
-  // Optimize images from external sources if needed
+  // The header and the footer show /icon.png, the only image the site renders
+  // through next/image. Add the path here before next/image is used for another
+  // file (statically imported images need no entry: Next.js allows those itself).
   images: {
     formats: ['image/avif', 'image/webp'],
+    localPatterns: [{ pathname: '/icon.png', search: '' }],
   },
 
   // Headers for security and caching

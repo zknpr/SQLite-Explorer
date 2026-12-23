@@ -3527,6 +3527,9 @@ static int freed, moved_aside_count;
 /* A file at this name, opened for removal, is renamed aside first and another put at its name. */
 static WCHAR swap_name[1024];
 static int swapped_count;
+/* The first byte of a file at this name is set to 0 right before the first open of it that asks to write. */
+static WCHAR cleared_name[1024];
+static int cleared;
 
 static HANDLE WINAPI driver_create_file(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
     DWORD disposition, DWORD how, HANDLE template_file){
@@ -3535,6 +3538,15 @@ static HANDLE WINAPI driver_create_file(LPCWSTR path, DWORD access, DWORD share,
    && _wcsicmp(path, freed_name)==0 ){
     freed_name[0] = 0;
     if( DeleteFileW(path) ) freed++;
+  }
+  if( cleared_name[0] && path && disposition==OPEN_EXISTING && (access & GENERIC_WRITE) && _wcsicmp(path, cleared_name)==0 ){
+    HANDLE first = system_create_file(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+    DWORD wrote = 0;
+    cleared_name[0] = 0;
+    if( first!=INVALID_HANDLE_VALUE ){
+      if( WriteFile(first, "", 1, &wrote, 0) && wrote==1 ) cleared++;
+      CloseHandle(first);
+    }
   }
   if( swap_name[0] && path && disposition==OPEN_EXISTING && (access & DELETE) && _wcsicmp(path, swap_name)==0 ){
     WCHAR aside[1100];
@@ -3561,11 +3573,36 @@ static HANDLE WINAPI driver_create_file(LPCWSTR path, DWORD access, DWORD share,
   return made;
 }
 
+/*
+** The win32 VFS's "GetFileAttributesExW", by which it looks a name up, as the
+** library finds it: the system's, except that the names holding watched_part
+** are counted, and one on another host is answered as not found unasked.
+*/
+typedef BOOL (WINAPI *attributes_call)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+static attributes_call system_attributes;
+static WCHAR watched_part[64];
+static int looked_up;
+
+static BOOL WINAPI driver_attributes(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID data){
+  if( watched_part[0] && path && wcsstr(path, watched_part) ){
+    looked_up++;
+    if( path[0]==L'\\' && path[1]==L'\\' && path[2]!=L'?' ){
+      SetLastError(ERROR_FILE_NOT_FOUND);
+      return FALSE;
+    }
+  }
+  return system_attributes(path, level, data);
+}
+
 static void hook_create_file(void){
   sqlite3_vfs *win = sqlite3_vfs_find("win32");
   if( !win || !win->xGetSystemCall || !(system_create_file = (create_call) win->xGetSystemCall(win, "CreateFileW"))
    || win->xSetSystemCall(win, "CreateFileW", (sqlite3_syscall_ptr) driver_create_file)!=SQLITE_OK ){
     fail("put the driver's CreateFileW before the library's", 0);
+  }
+  if( !win || !(system_attributes = (attributes_call) win->xGetSystemCall(win, "GetFileAttributesExW"))
+   || win->xSetSystemCall(win, "GetFileAttributesExW", (sqlite3_syscall_ptr) driver_attributes)!=SQLITE_OK ){
+    fail("put the driver's GetFileAttributesExW before the library is registered", 0);
   }
 }
 
@@ -3574,6 +3611,11 @@ static void hook_create_file(void){
 static void move_at_make(const char *path){
   moved_aside_count = 0;
   if( !MultiByteToWideChar(CP_UTF8, 0, path, -1, moved_name, 1024) ) fail("name a file to move", path);
+}
+
+static void clear_at_open(const char *path){
+  cleared = 0;
+  if( !MultiByteToWideChar(CP_UTF8, 0, path, -1, cleared_name, 1024) ) fail("name a file to clear", path);
 }
 
 static void free_at_open(const char *path){
@@ -4439,6 +4481,53 @@ static void kind_table_checks(sqlite3 *copier, const char *directory, const char
     }
     /* The column for the group, for the rows of fixed SIDs: none of them is in it. */
     for( size_t r=0; r<sizeof rows/sizeof rows[0]; r++ ) kind_table_cell(copier, database, journal, rows[r].sid, group, 0);
+  }
+}
+
+/*
+** One user of this machine (looked up by Windows) beside a database whose
+** list names a way of signing in: one any user has counts; signing in as a
+** batch job, as a service or through Remote Desktop, which takes a right not
+** every user has, counts where the list refuses it and not where it lets it
+** (by_a_right), also where Authz is asked.
+*/
+static void service_cell(sqlite3 *copier, const char *database, const char *journal, const char *row,
+                         const char *list, const char *what, int used);
+
+static void sign_in_checks(sqlite3 *copier, const char *directory){
+  static const struct { const char *sid; int lets; } ways[] = {
+    { "NU", 1 }, { "IU", 1 }, { "S-1-2-0", 1 }, { "S-1-2-1", 1 }, { "S-1-5-3", 0 }, { "SU", 0 }, { "S-1-5-14", 0 }
+  };
+  char folder[1024], database[1024], journal[1100], list[640], what[300], guest[96];
+  int users;
+  snprintf(folder, sizeof folder, "%s\\signin", directory);
+  if( !CreateDirectoryA(folder, 0) ){ fail("make a folder", folder); return; }
+  set_security(folder, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+  snprintf(database, sizeof database, "%s\\s.db", folder);
+  snprintf(journal, sizeof journal, "%s-journal", database);
+  make_database(database, "PRAGMA journal_mode = DELETE; CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+  snprintf(guest, sizeof guest, "S-1-5-21-1000-1000-1000-501");
+  users = users_has_authenticated_users();
+  for( size_t w=0; w<sizeof ways/sizeof ways[0]; w++ ){
+    for( int g=0; g<2; g++ ){
+      snprintf(what, sizeof what, "%s journal beside a database %s may change is %s", g ? "a guest's" : "a user's", ways[w].sid, ways[w].lets ? "used" : "refused");
+      snprintf(list, sizeof list, "O:%sD:P(A;;FA;;;SY)(A;;FA;;;%s)(A;;0x1301bf;;;%s)", me, me, ways[w].sid);
+      service_cell(copier, database, journal, g ? guest : a_user, list, what, ways[w].lets);
+    }
+    snprintf(what, sizeof what, "a user's journal beside a database that refuses %s and lets every signed-in account in is refused", ways[w].sid);
+    snprintf(list, sizeof list, "O:%sD:P(D;;FW;;;%s)(A;;FA;;;SY)(A;;FA;;;%s)(A;;0x1301bf;;;AU)", me, ways[w].sid, me);
+    service_cell(copier, database, journal, a_user, list, what, 0);
+    /* Users, which this account is in by what Authz finds. */
+    if( users!=1 ) continue;
+    snprintf(what, sizeof what, "a user's journal beside a database that refuses %s and lets Users in is refused", ways[w].sid);
+    snprintf(list, sizeof list, "O:%sD:P(D;;FW;;;%s)(A;;FA;;;SY)(A;;FA;;;%s)(A;;0x1301bf;;;BU)", me, ways[w].sid, me);
+    service_cell(copier, database, journal, a_user, list, what, 0);
+  }
+  if( users==1 ){
+    snprintf(list, sizeof list, "O:%sD:P(A;;FA;;;SY)(A;;FA;;;%s)(A;;0x1301bf;;;BU)", me, me);
+    service_cell(copier, database, journal, a_user, list, "a user's journal beside a database Users may change is used", 1);
+  }else{
+    printf("not run: the ways of signing in where Authz is asked about Users, which Authenticated Users is not in here\n");
   }
 }
 
@@ -5556,9 +5645,218 @@ static void recovery_checks(sqlite3 *copier, const char *directory){
   if( exists(journal) ) remove_file(journal);
   tables_are(database, "fresh");
   remove_file(database);
+
+  /* A journal whose first byte is cleared after SQLite looked at it and before it opens it to recover from it is
+  ** judged by its record all the same: refused with one that names a super-journal that is there, which stays.
+  ** Control: used with no record. */
+  snprintf(present, sizeof present, "%s\\t.db-mj0123459AB", folder);
+  for( int record=0; record<2; record++ ){
+    FILE *list = fopen(present, "wb");
+    if( !list ) fail("make a super-journal", present);
+    else{ fwrite(journal, 1, strlen(journal) + 1, list); fclose(list); }
+    make_database(database, "PRAGMA journal_mode = DELETE; CREATE TABLE old (v)");
+    journal_naming(journal, 1, present, strlen(present), record);
+    clear_at_open(journal);
+    forget_refusal(copier);
+    call(copier, "sqlite_explorer_copy_open", database, text, sizeof text);
+    rc = call(copier, "sqlite_explorer_copy_from", source, text, sizeof text);
+    if( cleared!=1 ) fail("the journal's first byte is cleared before SQLite opens it to recover from it", journal);
+    if( record ){
+      if( (rc & 0xff)!=SQLITE_CANTOPEN ) fail("a journal cleared before it is recovered from is judged by its record", text);
+      refused_is(copier, '7', "\\t.db-journal", "a journal cleared before it is recovered from is refused for its record");
+    }else{
+      if( rc!=SQLITE_OK ) fail("a journal with no record cleared before it is recovered from is used", text);
+      refused_is(copier, 0, 0, "a journal with no record cleared before it is recovered from is not refused");
+    }
+    if( !exists(present) ) fail("the super-journal beside a journal cleared before it is recovered from is left", present);
+    cleared_name[0] = 0;
+    if( exists(journal) ) remove_file(journal);
+    if( exists(present) ) remove_file(present);
+    tables_are(database, record ? "old" : "fresh");
+    remove_file(database);
+  }
   remove_file(source);
   RemoveDirectoryA(elsewhere);
   RemoveDirectoryA(folder);
+}
+
+/* Makes the super-journal at path, listing the journals given, each by its whole name. */
+static void super_journal(const char *path, const char *first, const char *second){
+  FILE *file = fopen(path, "wb");
+  if( !file ){ fail("make a super-journal", path); return; }
+  fwrite(first, 1, strlen(first) + 1, file);
+  if( second ) fwrite(second, 1, strlen(second) + 1, file);
+  fclose(file);
+}
+
+/* A read on db, open since before the journal beside it was there, whose record names name (none where 0):
+** refused (9) with name and the journal left, and the read after it, with the journal cleared, made; or made. */
+static void lookup_case(sqlite3 *copier, sqlite3 *db, const char *journal, const char *name, int refused, const char *what){
+  int rc;
+  long long size;
+  journal_naming(journal, 1, name ? name : "", name ? strlen(name) : 0, name!=0);
+  size = size_of(journal);
+  forget_refusal(copier);
+  looked_up = 0;
+  rc = sqlite3_exec(db, "SELECT v FROM t", 0, 0, 0);
+  if( rc!=SQLITE_OK ) rc = sqlite3_extended_errcode(db);
+  if( looked_up ) fail(what, "a name in another folder is looked up");
+  if( refused ){
+    if( rc!=SQLITE_IOERR_ACCESS ) fail(what, sqlite3_errstr(rc));
+    refused_is(copier, '9', name, what);
+    if( size_of(journal)!=size ) fail(what, "the journal is left as it was");
+    if( exists(journal) ) journal_naming(journal, 0, "", 0, 0);
+    rc = sqlite3_exec(db, "SELECT v FROM t", 0, 0, 0);
+    if( rc!=SQLITE_OK ) fail(what, "the next read, with the journal cleared");
+  }else{
+    if( rc!=SQLITE_OK ) fail(what, sqlite3_errstr(rc));
+    refused_is(copier, 0, 0, what);
+  }
+}
+
+/* While late_link names a file: once SQLite has removed the journal it recovered from, that file is made a link to
+** late_target. SQLite looked it up before, and opens it after. */
+static const char *late_link, *late_target;
+static BOOL (WINAPI *late_real_delete)(LPCWSTR);
+
+static BOOL WINAPI late_delete(LPCWSTR path){
+  BOOL done = late_real_delete(path);
+  DWORD error = GetLastError();
+  if( done && late_link ){
+    if( !DeleteFileA(late_link) || !CreateSymbolicLinkA(late_link, late_target, 0x2) ) fail("make a super-journal a link", late_link);
+    late_link = 0;
+  }
+  SetLastError(error);
+  return done;
+}
+
+/*
+** What SQLite looks up to recover a database: names in the folder of a
+** database that is open, under which there is no link. A record that names
+** another fails the read, and that name is not looked up; one in the folder,
+** however its path is spelled, is as SQLite takes it.
+*/
+static void lookup_checks(sqlite3 *copier, const char *directory){
+  static const char *const modes[] = { "DELETE", "PERSIST", "TRUNCATE" };
+  char folder[1024], elsewhere[1024], database[1024], journal[1100], name[1200], target[1200], prefixed[1100], sql[200], what[300];
+  sqlite3 *db = 0;
+  int rc;
+  /* Two folders whose paths are as long as each other. */
+  snprintf(folder, sizeof folder, "%s\\watcher", directory);
+  snprintf(elsewhere, sizeof elsewhere, "%s\\watched", directory);
+  if( !CreateDirectoryA(folder, 0) || !CreateDirectoryA(elsewhere, 0) ){ fail("make a folder", folder); return; }
+  snprintf(database, sizeof database, "%s\\t.db", folder);
+  snprintf(journal, sizeof journal, "%s-journal", database);
+  wcscpy(watched_part, L"\\watched\\");
+  for( int m=0; m<3; m++ ){
+    make_database(database, "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+    if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+    /* PERSIST and TRUNCATE: the journal stays open between transactions. */
+    snprintf(sql, sizeof sql, "PRAGMA journal_mode = %s; UPDATE t SET v = 2", modes[m]);
+    exec_or_fail(db, sql);
+
+    snprintf(what, sizeof what, "in mode %s a journal naming a super-journal on another host", modes[m]);
+    lookup_case(copier, db, journal, "\\\\sqlite-explorer.invalid\\watched\\t.db-mj0123459AB", 1, what);
+    snprintf(what, sizeof what, "in mode %s a journal naming a super-journal in another folder", modes[m]);
+    snprintf(name, sizeof name, "%s\\t.db-mj0123459AB", elsewhere);
+    super_journal(name, journal, 0);
+    lookup_case(copier, db, journal, name, 1, what);
+    if( !exists(name) ) fail(what, "that super-journal is left");
+    else remove_file(name);
+
+    /* Controls: as SQLite recovers from each. */
+    snprintf(what, sizeof what, "in mode %s a journal with no record", modes[m]);
+    lookup_case(copier, db, journal, 0, 0, what);
+    snprintf(what, sizeof what, "in mode %s a journal naming a super-journal of its folder that is gone", modes[m]);
+    snprintf(name, sizeof name, "%s-mj0123459AB", database);
+    lookup_case(copier, db, journal, name, 0, what);
+    for( int spelled=0; spelled<3; spelled++ ){
+      static const char *const how[] = { "", ", in another case", ", with a prefix" };
+      snprintf(what, sizeof what, "in mode %s a journal naming a super-journal of its folder%s", modes[m], how[spelled]);
+      snprintf(target, sizeof target, "%s-mj0123459AB", database);
+      super_journal(target, journal, 0);
+      snprintf(name, sizeof name, "%s%s", spelled==2 ? "\\\\?\\" : "", target);
+      if( spelled==1 ) for( char *at=name; at<name+strlen(folder); at++ ) if( *at>='a' && *at<='z' ) *at = (char) (*at - 'a' + 'A');
+      lookup_case(copier, db, journal, name, 0, what);
+      if( exists(target) ){ fail(what, "the super-journal is done with"); remove_file(target); }
+    }
+    if( sqlite3_exec(db, "UPDATE t SET v = 3", 0, 0, 0)!=SQLITE_OK ) fail("an edit after the journals recovered from", sqlite3_errmsg(db));
+    sqlite3_close(db);
+    db = 0;
+    if( value_of(database)!=3 ) fail("the edit after the journals recovered from", database);
+    if( exists(journal) ) remove_file(journal);
+    remove_file(database);
+  }
+
+  /* A super-journal of the folder that lists a journal of another folder too: that one is not looked up,
+  ** and the super-journal stays for it. The read after it is made. */
+  make_database(database, "PRAGMA journal_mode = DELETE; CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+  snprintf(target, sizeof target, "%s-mj0123459AB", database);
+  snprintf(name, sizeof name, "%s\\u.db-journal", elsewhere);
+  make_file(name, 5);
+  super_journal(target, name, journal);
+  journal_naming(journal, 1, target, strlen(target), 1);
+  forget_refusal(copier);
+  looked_up = 0;
+  if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+  sqlite3_exec(db, "SELECT v FROM t", 0, 0, 0);
+  if( looked_up ) fail("a journal of another folder that a super-journal lists", "it is looked up");
+  refused_is(copier, '9', "\\watched\\u.db-journal", "a journal of another folder that a super-journal lists");
+  if( !exists(target) ) fail("a super-journal that lists a journal of another folder is left", target);
+  rc = sqlite3_exec(db, "UPDATE t SET v = 2", 0, 0, 0);
+  if( rc!=SQLITE_OK ) fail("an edit after a super-journal that lists a journal of another folder", sqlite3_errstr(rc));
+  if( exists(target) ) remove_file(target);
+
+  /* A link at the super-journal's name: refused, and what it leads to is left alone. */
+  snprintf(name, sizeof name, "%s\\linked", elsewhere);
+  super_journal(name, journal, 0);
+  if( !CreateSymbolicLinkA(target, name, 0x2) ){
+    fail("make a symbolic link (needs the right to make one)", target);
+  }else{
+    lookup_case(copier, db, journal, target, 1, "a journal naming a super-journal of its folder that is a link");
+    if( GetFileAttributesA(target)==INVALID_FILE_ATTRIBUTES ) fail("a link at a super-journal's name is left", target);
+    else DeleteFileA(target);
+  }
+
+  /* One made a link after it was looked up: what the link leads to, here a pipe, is not opened. */
+  {
+    static const char late[] = "a super-journal made a link after it was looked up";
+    sqlite3_vfs *win = sqlite3_vfs_find("win32");
+    char pipe[128];
+    HANDLE server;
+    snprintf(pipe, sizeof pipe, "\\\\.\\pipe\\sqlite-explorer-%lu", (unsigned long) GetCurrentProcessId());
+    server = CreateNamedPipeA(pipe, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_NOWAIT, 1, 16, 16, 0, 0);
+    if( server==INVALID_HANDLE_VALUE ) fail("make a pipe", pipe);
+    super_journal(target, journal, 0);
+    journal_naming(journal, 1, target, strlen(target), 1);
+    forget_refusal(copier);
+    late_real_delete = (BOOL (WINAPI *)(LPCWSTR)) win->xGetSystemCall(win, "DeleteFileW");
+    win->xSetSystemCall(win, "DeleteFileW", (sqlite3_syscall_ptr) late_delete);
+    late_target = pipe;
+    late_link = target;
+    rc = sqlite3_exec(db, "SELECT v FROM t", 0, 0, 0);
+    win->xSetSystemCall(win, "DeleteFileW", 0);
+    if( late_link ) fail(late, "SQLite removed no journal");
+    late_link = 0;
+    if( (rc & 0xff)!=SQLITE_CANTOPEN ) fail(late, sqlite3_errstr(rc));
+    refused_is(copier, '4', "-mj0123459AB", late);
+    if( !ConnectNamedPipe(server, 0) && GetLastError()!=ERROR_PIPE_LISTENING ) fail(late, "what the link leads to is opened");
+    CloseHandle(server);
+    DeleteFileA(target);
+  }
+  sqlite3_close(db);
+  db = 0;
+  if( exists(journal) ) remove_file(journal);
+
+  /* The database opened by its name with a prefix, the record without it, and the other way round (above). */
+  snprintf(prefixed, sizeof prefixed, "\\\\?\\%s", database);
+  if( sqlite3_open_v2(prefixed, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database by its name with a prefix", prefixed);
+  exec_or_fail(db, "UPDATE t SET v = 4");
+  lookup_case(copier, db, journal, target, 0, "beside a database opened by its name with a prefix, a journal naming a super-journal of its folder that is gone");
+  snprintf(name, sizeof name, "%s\\t.db-mj0123459AB", elsewhere);
+  lookup_case(copier, db, journal, name, 1, "beside a database opened by its name with a prefix, a journal naming a super-journal in another folder");
+  sqlite3_close(db);
+  watched_part[0] = 0;
 }
 #endif
 
@@ -7495,6 +7793,68 @@ static void writers_checks(sqlite3 *copier, const char *directory){
   real_stats(unix_vfs);
 }
 
+/* stat as the unix VFS looks it up, with `name_swapped_for` renamed to
+** `name_swapped` while one look at that name is made, after `swap_after` others. */
+static int (*swap_real_stat)(const char *, struct stat *);
+static char name_swapped[1100], name_swapped_for[1100];
+static int swap_after = -1, swaps_made;
+static int swapping_stat(const char *path, struct stat *stats){
+  char aside[1200];
+  int rc;
+  if( swap_after<0 || strcmp(path, name_swapped)!=0 || swap_after-->0 ) return swap_real_stat(path, stats);
+  snprintf(aside, sizeof aside, "%s.aside", name_swapped);
+  if( rename(name_swapped, aside)!=0 || rename(name_swapped_for, name_swapped)!=0 ) fail("swap two files", name_swapped);
+  rc = swap_real_stat(path, stats);
+  if( rename(name_swapped, name_swapped_for)!=0 || rename(aside, name_swapped)!=0 ) fail("swap two files back", name_swapped);
+  swaps_made++;
+  return rc;
+}
+
+/* The journal and the log SQLite makes beside an open database have that
+** database's mode, whatever file has its name as SQLite looks the mode up. */
+static void made_mode_checks(const char *directory){
+  static const mode_t modes[][2] = { { 0600, 0644 }, { 0644, 0600 }, { 0600, 0600 }, { 0640, 0640 } };
+  sqlite3_vfs *unix_vfs = sqlite3_vfs_find("unix");
+  char folder[1024], made[1200];
+  snprintf(folder, sizeof folder, "%s/made-mode", directory);
+  snprintf(name_swapped, sizeof name_swapped, "%s/m.db", folder);
+  snprintf(name_swapped_for, sizeof name_swapped_for, "%s/other", folder);
+  if( mkdir(folder, 0700)!=0 || !unix_vfs ){ fail("make a folder", folder); return; }
+  swap_real_stat = (int (*)(const char *, struct stat *)) unix_vfs->xGetSystemCall(unix_vfs, "stat");
+  unix_vfs->xSetSystemCall(unix_vfs, "stat", (sqlite3_syscall_ptr) swapping_stat);
+  for( int wal=0; wal<2; wal++ ) for( size_t i=0; i<sizeof modes/sizeof modes[0]; i++ ){
+    int swapped = modes[i][0]!=modes[i][1];
+    char what[128];
+    struct stat stats;
+    sqlite3 *db = 0;
+    make_database(name_swapped, wal ? "PRAGMA journal_mode = WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1)" : "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+    make_file(name_swapped_for, 1);
+    if( chmod(name_swapped, modes[i][0])!=0 || chmod(name_swapped_for, modes[i][1])!=0 ) fail("set a file's mode", folder);
+    snprintf(made, sizeof made, "%s-%s", name_swapped, wal ? "wal" : "journal");
+    snprintf(what, sizeof what, "the %s beside a database of mode %03o has that mode%s", wal ? "log" : "journal", (unsigned) modes[i][0],
+      swapped ? " where another file has its name as it is made" : "");
+    if( sqlite3_open_v2(name_swapped, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", name_swapped);
+    if( !wal ) exec_or_fail(db, "SELECT count(*) FROM t");
+    swaps_made = 0;
+    /* Before it makes a journal SQLite looks whether the database is still at its name. */
+    swap_after = swapped ? (wal ? 0 : 1) : -1;
+    exec_or_fail(db, "BEGIN; UPDATE t SET v = v + 1");
+    swap_after = -1;
+    if( swaps_made!=swapped ) fail(what, "the names were not changed as it was made");
+    if( stat(made, &stats)!=0 ) fail(what, strerror(errno));
+    else if( (stats.st_mode & 0777)!=modes[i][0] ){
+      snprintf(made, sizeof made, "mode %03o", (unsigned) stats.st_mode & 0777);
+      fail(what, made);
+    }
+    exec_or_fail(db, "COMMIT");
+    sqlite3_close(db);
+    unlink(name_swapped_for);
+  }
+  unix_vfs->xSetSystemCall(unix_vfs, "stat", (sqlite3_syscall_ptr) swap_real_stat);
+  unlink(name_swapped);
+  rmdir(folder);
+}
+
 static void beside_list_checks(sqlite3 *copier, const char *directory){
   char database[1024], source[1024], text[256];
   sqlite3_vfs *unix_vfs = sqlite3_vfs_find("unix");
@@ -7681,6 +8041,219 @@ static void peek_checks(sqlite3 *copier, const char *directory){
 #endif
 
 #if !defined(_WIN32)
+/* The journal of an unfinished transaction of a database whose t holds `value`, written to `path`:
+** a database SQLite recovers from it holds that. With `named`, it ends in a record naming that super-journal. */
+static void make_unfinished_journal(const char *directory, const char *path, int value, const char *named){
+  static const unsigned char magic[8] = { 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 };
+  char database[1024], journal[1100], sql[128];
+  sqlite3 *db = 0;
+  FILE *from, *to;
+  int c;
+  snprintf(database, sizeof database, "%s/unfinished.db", directory);
+  snprintf(journal, sizeof journal, "%s-journal", database);
+  snprintf(sql, sizeof sql, "CREATE TABLE t (v); INSERT INTO t VALUES (%d)", value);
+  make_database(database, sql);
+  if( sqlite3_open(database, &db)!=SQLITE_OK ) fail("open a database", database);
+  exec_or_fail(db, "PRAGMA synchronous = OFF; BEGIN; UPDATE t SET v = 100; CREATE TABLE pad (a)");
+  from = fopen(journal, "rb");
+  to = fopen(path, "wb");
+  if( !from || !to ) fail("copy a journal", path);
+  else{
+    while( (c = fgetc(from))!=EOF ) fputc(c, to);
+    if( named ){
+      unsigned length = (unsigned) strlen(named), sum = 0, words[3];
+      for( unsigned i=0; i<length; i++ ) sum += (unsigned) named[i];
+      words[0] = 0x40000000/4096 + 1; words[1] = length; words[2] = sum;
+      for( int at=3; at>=0; at-- ) fputc((int) (words[0]>>(8*at)) & 0xff, to);
+      fwrite(named, 1, length, to);
+      for( int w=1; w<3; w++ ) for( int at=3; at>=0; at-- ) fputc((int) (words[w]>>(8*at)) & 0xff, to);
+      fwrite(magic, 1, sizeof magic, to);
+    }
+  }
+  if( from ) fclose(from);
+  if( to ) fclose(to);
+  exec_or_fail(db, "ROLLBACK");
+  sqlite3_close(db);
+  unlink(database);
+}
+
+/* Says the file at `path` (NULL: none) is the journal judged, with its last bytes and `missing`. */
+static void judge_journal(sqlite3 *copier, const char *path, int ending, const char *missing){
+  sqlite3_stmt *statement = 0;
+  unsigned char bytes[2048];
+  struct stat stats;
+  char number[3][32];
+  if( sqlite3_prepare_v2(copier, "SELECT sqlite_explorer_journal_judged(?, ?, ?, ?, ?)", -1, &statement, 0)!=SQLITE_OK ){
+    fail("prepare", sqlite3_errmsg(copier));
+    return;
+  }
+  if( path ){
+    int fd = open(path, O_RDONLY);
+    if( fd<0 || fstat(fd, &stats)!=0 || pread(fd, bytes, (size_t) ending, stats.st_size - ending)!=ending ) fail("read a journal", path);
+    if( fd>=0 ) close(fd);
+    snprintf(number[0], sizeof number[0], "%llu", (unsigned long long) stats.st_dev);
+    snprintf(number[1], sizeof number[1], "%llu", (unsigned long long) stats.st_ino);
+    snprintf(number[2], sizeof number[2], "%llu", (unsigned long long) stats.st_size);
+    for( int i=0; i<3; i++ ) sqlite3_bind_text(statement, i + 1, number[i], -1, SQLITE_STATIC);
+    sqlite3_bind_blob(statement, 4, bytes, ending, SQLITE_STATIC);
+  }
+  if( missing ) sqlite3_bind_text(statement, 5, missing, -1, SQLITE_STATIC);
+  if( sqlite3_step(statement)!=SQLITE_ROW ) fail("say which journal was judged", sqlite3_errmsg(copier));
+  sqlite3_finalize(statement);
+}
+
+/* The value a read on `db` finds, after which the journal is gone; or 0 where it is refused (7) and the journal left. */
+static int value_recovered(sqlite3 *copier, sqlite3 *db, const char *journal, const char *what){
+  sqlite3_stmt *statement = 0;
+  struct stat stats;
+  int value = 0, rc = sqlite3_prepare_v2(db, "SELECT v FROM t", -1, &statement, 0);
+  if( rc==SQLITE_OK && sqlite3_step(statement)==SQLITE_ROW ) value = sqlite3_column_int(statement, 0);
+  sqlite3_finalize(statement);
+  if( value ){
+    refused_is(copier, 0, 0, what);
+    if( lstat(journal, &stats)==0 ) fail(what, "the journal is still there");
+  }else{
+    if( (sqlite3_errcode(db) & 0xff)!=SQLITE_CANTOPEN ) fail(what, sqlite3_errmsg(db));
+    refused_is(copier, '7', "/j.db-journal", what);
+    if( lstat(journal, &stats)!=0 ) fail(what, "the journal is left");
+  }
+  return value;
+}
+
+/*
+** SQLite recovers a database for which a journal was judged
+** (sqlite_explorer_journal_judged) from that journal only, and takes the
+** super-journal it names, missing then, for missing; a database opened later
+** is recovered as any is.
+*/
+/* Set once SQLite reads the last bytes of the journal at this path: its last byte is then written, which completes
+** the record there. The library reads a journal otherwise, so what it checked is the journal as it was before. */
+static const char *completed_late;
+static ssize_t (*late_real_read)(int, void *, size_t);
+static ssize_t (*late_real_pread)(int, void *, size_t, off_t);
+
+static void complete_late(int fd, off_t at){
+  struct stat stats, its;
+  int journal;
+  if( !completed_late || fstat(fd, &stats)!=0 || at!=stats.st_size - 16 ) return;
+  journal = open(completed_late, O_RDWR);
+  if( journal<0 ) return;
+  if( fstat(journal, &its)==0 && its.st_ino==stats.st_ino && pwrite(journal, "\xd7", 1, stats.st_size - 1)==1 ) completed_late = 0;
+  close(journal);
+}
+
+static ssize_t late_read(int fd, void *into, size_t bytes){
+  complete_late(fd, lseek(fd, 0, SEEK_CUR));
+  return late_real_read(fd, into, bytes);
+}
+
+static ssize_t late_pread(int fd, void *into, size_t bytes, off_t at){
+  complete_late(fd, at);
+  return late_real_pread(fd, into, bytes, at);
+}
+
+static void judged_journal_checks(sqlite3 *copier, const char *directory){
+  static const struct { const char *what; int judged, changed, ending, named, missing, there, value; } cases[] = {
+    { "the journal judged is recovered from", 1, 0, 16, 0, 0, 0, 5 },
+    { "a journal where none was judged is not recovered from", 0, 0, 0, 0, 0, 0, 0 },
+    { "another file than the journal judged is not recovered from", 1, 1, 16, 0, 0, 0, 0 },
+    { "the journal judged with another ending since is not recovered from", 1, 2, 16, 0, 0, 0, 0 },
+    { "a journal whose ending was not judged is not recovered from", 1, 0, 0, 0, 0, 0, 0 },
+    { "a journal naming a super-journal not judged missing is not recovered from", 1, 0, 16, 1, 0, 1, 0 },
+    { "a journal naming a super-journal judged missing is taken for committed", 1, 0, 16, 1, 1, 0, 1 },
+    { "a super-journal judged missing stays missing", 1, 0, 16, 1, 1, 1, 1 },
+  };
+  char folder[1024], database[1100], journal[1200], super[1200], aside[1200];
+  sqlite3 *db = 0;
+  snprintf(folder, sizeof folder, "%s/judged", directory);
+  snprintf(database, sizeof database, "%s/j.db", folder);
+  snprintf(journal, sizeof journal, "%s-journal", database);
+  snprintf(super, sizeof super, "%s-mj0123459AB", database);
+  snprintf(aside, sizeof aside, "%s/aside", folder);
+  if( mkdir(folder, 0700)!=0 ){ fail("make a folder", folder); return; }
+  /* What a check before this one was refused is not this one's. */
+  exec_or_fail(copier, "SELECT sqlite_explorer_refused_file()");
+  for( size_t i=0; i<sizeof cases/sizeof cases[0]; i++ ){
+    int value;
+    make_database(database, "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+    make_unfinished_journal(folder, journal, 5, cases[i].named ? super : 0);
+    if( cases[i].there ){
+      FILE *file = fopen(super, "wb");
+      if( file ){ fwrite(journal, 1, strlen(journal) + 1, file); fclose(file); }
+    }
+    if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+    /* The journal of the case before is the one judged until this says otherwise. */
+    judge_journal(copier, journal, 16, 0);
+    judge_journal(copier, cases[i].judged ? journal : 0, cases[i].ending, cases[i].missing ? "j.db-mj0123459AB" : 0);
+    if( cases[i].changed==1 ){
+      /* The same bytes in another file. */
+      FILE *from = fopen(journal, "rb"), *to = fopen(aside, "wb");
+      if( !from || !to ) fail("copy a journal", aside);
+      else for( int c; (c = fgetc(from))!=EOF; ) fputc(c, to);
+      if( from ) fclose(from);
+      if( to ) fclose(to);
+      if( rename(aside, journal)!=0 ) fail("rename a file", journal);
+    }else if( cases[i].changed==2 ){
+      struct stat stats;
+      int fd = open(journal, O_RDWR);
+      if( fd<0 || fstat(fd, &stats)!=0 || pwrite(fd, "other", 5, stats.st_size - 5)!=5 ) fail("write a journal", journal);
+      if( fd>=0 ) close(fd);
+    }
+    value = value_recovered(copier, db, journal, cases[i].what);
+    if( value!=cases[i].value ) fail(cases[i].what, value ? "it was read" : "it was refused");
+    if( cases[i].there && access(super, F_OK)!=0 ) fail(cases[i].what, "the super-journal is left");
+    sqlite3_close(db);
+    unlink(journal);
+    unlink(super);
+  }
+  /* A record naming a super-journal that is there, completed in the same file after the library looked at it. */
+  {
+    static const char what[] = "a super-journal named after the journal was judged is not looked for";
+    sqlite3_vfs *unix_vfs = sqlite3_vfs_find("unix");
+    struct stat stats;
+    FILE *file;
+    int fd, rc;
+    make_database(database, "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+    make_unfinished_journal(folder, journal, 5, super);
+    fd = open(journal, O_RDWR);
+    if( fd<0 || fstat(fd, &stats)!=0 || pwrite(fd, "", 1, stats.st_size - 1)!=1 ) fail("write a journal", journal);
+    if( fd>=0 ) close(fd);
+    file = fopen(super, "wb");
+    if( file ){ fwrite(journal, 1, strlen(journal) + 1, file); fclose(file); }
+    if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+    judge_journal(copier, journal, 16, 0);
+    late_real_read = (ssize_t (*)(int, void *, size_t)) unix_vfs->xGetSystemCall(unix_vfs, "read");
+    late_real_pread = (ssize_t (*)(int, void *, size_t, off_t)) unix_vfs->xGetSystemCall(unix_vfs, "pread");
+    unix_vfs->xSetSystemCall(unix_vfs, "read", (sqlite3_syscall_ptr) late_read);
+    if( late_real_pread ) unix_vfs->xSetSystemCall(unix_vfs, "pread", (sqlite3_syscall_ptr) late_pread);
+    completed_late = journal;
+    rc = sqlite3_exec(db, "SELECT v FROM t", 0, 0, 0);
+    unix_vfs->xSetSystemCall(unix_vfs, "read", 0);
+    if( late_real_pread ) unix_vfs->xSetSystemCall(unix_vfs, "pread", 0);
+    if( completed_late ) fail(what, "the record was not completed");
+    completed_late = 0;
+    if( (rc & 0xff)!=SQLITE_CANTOPEN ) fail(what, sqlite3_errstr(rc));
+    refused_is(copier, '7', "/j.db-mj0123459AB", what);
+    if( access(super, F_OK)!=0 ) fail(what, "the super-journal is left");
+    if( access(journal, F_OK)!=0 ) fail(what, "the journal is left");
+    sqlite3_close(db);
+    unlink(journal);
+    unlink(super);
+  }
+  /* Opened after what was judged for another. */
+  make_database(database, "CREATE TABLE t (v); INSERT INTO t VALUES (1)");
+  if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+  judge_journal(copier, 0, 0, 0);
+  sqlite3_close(db);
+  make_unfinished_journal(folder, journal, 5, 0);
+  if( sqlite3_open_v2(database, &db, SQLITE_OPEN_READWRITE, 0)!=SQLITE_OK ) fail("open a database", database);
+  if( value_recovered(copier, db, journal, "a database opened later is recovered as any is")!=5 ) fail("a database opened later is recovered as any is", 0);
+  sqlite3_close(db);
+  unlink(journal);
+  unlink(database);
+  rmdir(folder);
+}
+
 /*
 ** A pipe at the name of a database's journal, met when SQLite opens the journal
 ** read-only to learn whether it is hot: refused at once, not waited on. Run in a
@@ -8057,6 +8630,7 @@ int main(int argc, char **argv){
   replace_checks(copier, argv[1]);
   writers_checks(copier, argv[1]);
   recovery_checks(copier, argv[1]);
+  lookup_checks(copier, argv[1]);
   path_checks(copier, argv[1]);
   where_checks(argv[1]);
   if( argc>=3 && strcmp(argv[2], "-")!=0 ) unlisted_checks(argv[2]);
@@ -8065,6 +8639,7 @@ int main(int argc, char **argv){
   if( argc==5 ) account_checks(copier, argv[1], argv[4]);
   else printf("not run: the checks of accounts a database's list names through a group (no MEMBER,GROUP,OUTSIDER given)\n");
   kind_table_checks(copier, argv[1], argc==5 ? argv[4] : 0);
+  sign_in_checks(copier, argv[1]);
   service_checks(copier, argv[1]);
   if( argc>=4 && strcmp(argv[3], "-")!=0 ) service_remote_checks(copier, argv[3]);
   unmodelled_refusal_checks(copier, argv[1]);
@@ -8073,6 +8648,7 @@ int main(int argc, char **argv){
   beside_checks(copier, argv[1]);
   replace_checks(copier, argv[1]);
   peek_checks(copier, argv[1]);
+  judged_journal_checks(copier, argv[1]);
   pipe_beside_checks(argv[1]);
   open_flags_checks(argv[1]);
 #if defined(__linux__)
@@ -8083,6 +8659,7 @@ int main(int argc, char **argv){
 #endif
 #if defined(__APPLE__) || defined(__linux__)
   empty_checks(copier, argv[1]);
+  made_mode_checks(argv[1]);
   beside_list_checks(copier, argv[1]);
 #endif
 #if defined(__APPLE__)

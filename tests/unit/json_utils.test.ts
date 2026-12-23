@@ -380,6 +380,22 @@ describe('literal prototype-member JSON keys ("__proto__", "constructor")', () =
     });
 });
 
+describe('planJsonPatchHistoryReplay over an object that names a key twice', () => {
+    it('restores the recorded text, and refuses a value that is another', () => {
+        const prior = '{"a":1,"a":2,"b":1}';
+        const post = '{"a":1,"a":2,"b":5}';
+        assert.deepStrictEqual(
+            planJsonPatchHistoryReplay(post, '{"b":5}', prior, post, 'undo'),
+            { kind: 'write', value: prior }
+        );
+        // Written from the parsed value, the first member would be lost.
+        assert.deepStrictEqual(
+            planJsonPatchHistoryReplay('{"a":1,"a":2,"b":5,"c":3}', '{"b":5}', prior, post, 'undo'),
+            { kind: 'conflict' }
+        );
+    });
+});
+
 describe('prepareCellUpdateForStorage', () => {
     it('emits a merge patch for a plain object edit that round-trips through apply', () => {
         const prior = '{"a":1,"b":2}';
@@ -448,6 +464,26 @@ describe('prepareCellUpdateForStorage', () => {
         assert.deepStrictEqual(
             prepareCellUpdateForStorage(next, '{"a":1,"n":9007199254740993}'),
             { value: next, operation: 'set' }
+        );
+    });
+
+    it('stores the typed text when an object of either text names a key twice', () => {
+        for (const [next, prior] of [
+            ['{"role":"user","note":"reviewed"}', '{"role":"admin","role":"user","note":"x"}'],
+            ['{"role":"admin","role":"user","note":"y"}', '{"role":"user","note":"x"}'],
+            ['{"list":[{"a":1}],"note":"y"}', '{"list":[{"a":0,"\\u0061":1}],"note":"x"}'],
+            ['{"a":2,"b":{"":1,"":1}}', '{"a":1,"b":{"":1,"":1}}']
+        ]) {
+            assert.deepStrictEqual(prepareCellUpdateForStorage(next, prior), { value: next, operation: 'set' });
+        }
+    });
+
+    it('still patches when a key repeats only in another object, an array or a string', () => {
+        const rest = '"b":{"a":[{"a":1},{"a":1}]},"c":"\\"a\\":1,\\"a\\":2"';
+        assert.deepStrictEqual(
+            prepareCellUpdateForStorage(`{"a":2,${rest}}`, `{"a":1,${rest}}`),
+            // A patch carries every array whole.
+            { value: '{"a":2,"b":{"a":[{"a":1},{"a":1}]}}', operation: 'json_patch' }
         );
     });
 

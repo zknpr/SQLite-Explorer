@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { it, type TestContext } from 'node:test';
 import * as vscode from 'vscode';
 import { createNativeDatabaseConnection, NativeWorkerProcess } from '../../src/nativeWorker';
+import { onDiskImage } from './helpers/access-entries';
 
 // A native save's copy beside its destination: the directory made for it
 // replaced by another at its path, with the real runtime and library
@@ -94,3 +95,32 @@ it('saves a native copy beside its destination with the mode SQLite gives a new 
     // Nothing left beside it.
     assert.deepEqual(fs.readdirSync(f.out), ['saved.sqlite']);
 });
+
+// These volumes give a file another number once something is written to it.
+for (const kind of ['ExFAT', 'MS-DOS FAT32']) {
+    it(`saves a native copy to a new file and over a file on ${kind}`, { skip: process.platform !== 'darwin' && 'macOS volumes' }, async t => {
+        const f = await fixture(t); if (!f) return;
+        // Beside what the system itself keeps there for a file's attributes.
+        const names = (folder: string): string[] => fs.readdirSync(folder).filter(name => !name.startsWith('._'));
+        const made = await onDiskImage(kind, undefined, async root => {
+            const out = path.join(root, 'out');
+            fs.mkdirSync(out);
+            const target = path.join(out, 'saved.sqlite');
+            await f.operations.writeToFile(target);
+            assert.deepEqual(holdingMarker(out), [target]);
+            await f.operations.writeToFile(target);
+            assert.deepEqual(holdingMarker(out), [target]);
+            assert.deepEqual(names(out), ['saved.sqlite']);
+
+            // Another file under the copy's name is still told from it.
+            const other = path.join(out, 'other.sqlite');
+            beforeSnapshot(t, snapshotPath => {
+                fs.renameSync(snapshotPath, path.join(root, 'moved.sqlite'));
+                fs.writeFileSync(snapshotPath, 'another file');
+            });
+            await assert.rejects(f.operations.writeToFile(other), /was replaced while it was in use/);
+            assert.equal(fs.existsSync(other), false);
+        });
+        if (!made) t.skip('hdiutil could not make or attach a disk image');
+    });
+}

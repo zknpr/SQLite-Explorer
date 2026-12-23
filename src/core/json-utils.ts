@@ -48,6 +48,11 @@ export function prepareCellUpdateForStorage(
         ) {
             return { value, operation: 'set' };
         }
+        // A patch describes each key once, so a text that repeats one is
+        // stored as typed.
+        if (hasRepeatedKey(value, newObject) || hasRepeatedKey(priorValue, originalObject)) {
+            return { value, operation: 'set' };
+        }
         const patch = generateMergePatch(originalObject, newObject);
         // Applying a patch that carries null would delete keys instead of
         // storing the user's explicit null (RFC 7396) — store the full value.
@@ -242,7 +247,10 @@ export function computeJsonPatchUndo(
     const current = parseJsonObject(currentRaw);
     const forwardPatch = parseJsonObject(forwardPatchRaw);
     const prior = parseJsonObject(priorRaw);
-    if (!current || !forwardPatch || !prior) {
+    if (
+        !current || !forwardPatch || !prior
+        || hasRepeatedKey(currentRaw as string, current) || hasRepeatedKey(priorRaw as string, prior)
+    ) {
         return { kind: 'replace' };
     }
     return { kind: 'restore', value: JSON.stringify(restoreInto(current, forwardPatch, prior, 0)) };
@@ -284,7 +292,11 @@ export function planJsonPatchHistoryReplay(
     const forwardPatch = parseJsonObject(forwardPatchRaw);
     const prior = parseJsonObject(priorRaw);
     const post = parseJsonObject(postRaw);
-    if (!current || !forwardPatch || !prior || !post) {
+    if (
+        !current || !forwardPatch || !prior || !post
+        || hasRepeatedKey(currentRaw as string, current) || hasRepeatedKey(forwardPatchRaw as string, forwardPatch)
+        || hasRepeatedKey(priorRaw as string, prior) || hasRepeatedKey(postRaw as string, post)
+    ) {
         return exactPlan();
     }
 
@@ -448,10 +460,34 @@ function restoreInto(
     return result;
 }
 
+/** A JSON text with its string literals emptied: only its structure and other tokens are left. */
+function withoutStringText(raw: string): string {
+    return raw.replace(/"(?:\\.|[^"\\])*"/g, '""');
+}
+
+/**
+ * True when an object at any depth of a JSON text names a key more than once.
+ * `parsed` is what JSON.parse made of the text, which holds each key once; the
+ * text has a colon for each member.
+ */
+function hasRepeatedKey(raw: string, parsed: unknown): boolean {
+    let members = withoutStringText(raw).replace(/[^:]+/g, '').length;
+    const pending = [parsed];
+    while (pending.length > 0) {
+        const value = pending.pop();
+        if (value === null || typeof value !== 'object') continue;
+        const children: unknown[] = Array.isArray(value) ? value : Object.values(value);
+        if (!Array.isArray(value)) members -= children.length;
+        for (const child of children) {
+            if (child !== null && typeof child === 'object') pending.push(child);
+        }
+    }
+    return members !== 0;
+}
+
 function hasPrecisionRiskyNumber(raw: unknown): boolean {
     if (typeof raw !== 'string') return false;
-    // Neutralize string literals so only structural JSON number tokens are inspected.
-    const structural = raw.replace(/"(?:\\.|[^"\\])*"/g, '""');
+    const structural = withoutStringText(raw);
     const tokens = structural.match(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g);
     if (!tokens) return false;
     return tokens.some(tok => {

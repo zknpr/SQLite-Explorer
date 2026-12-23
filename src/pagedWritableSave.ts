@@ -1392,25 +1392,60 @@ export const UNREAD_OWNER_REASON = 'its owner, or the database\'s permissions, c
 export const WRITERS_REASON = 'it can be changed by accounts that cannot change the database. Give it the same permissions as the database and none inherited from its folder (or ask its owner to), then open the database again.';
 
 /**
- * Whether the file at `name` starts with a byte other than zero. Only a
- * regular file there is opened, never through a link (O_NOFOLLOW), and
- * without waiting.
+ * The first byte of the file at `name`; undefined where it has none or cannot
+ * be read. Only a regular file there is opened, never through a link
+ * (O_NOFOLLOW), and without waiting.
  */
-function startsWithHeader(name: string): boolean {
+function firstByteOf(name: string): number | undefined {
   const fs = require('fs') as typeof import('fs');
   let fd: number | undefined;
   try {
     // Never the database or its log index under a second name, nor on Windows a file other than the one looked at (`openJournalName`).
     fd = openJournalName(fs, name, () => fs.openSync(name, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0))).fd;
-    if (fd === undefined) return false;
-    if (!fs.fstatSync(fd).isFile()) return false;
+    if (fd === undefined) return undefined;
+    if (!fs.fstatSync(fd).isFile()) return undefined;
     const first = Buffer.alloc(1);
-    return fs.readSync(fd, first, 0, 1, 0) === 1 && first[0] !== 0;
+    return fs.readSync(fd, first, 0, 1, 0) === 1 ? first[0] : undefined;
   } catch {
-    return false;
+    return undefined;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+/** Whether the file at `name` starts with a byte other than zero (`firstByteOf`). */
+const startsWithHeader = (name: string): boolean => (firstByteOf(name) ?? 0) !== 0;
+
+/**
+ * Before a save's copy is renamed to a name that has no database under it:
+ * SQLite takes a journal or a log beside that name as part of whatever
+ * database has the name, so one that holds something refuses the save. By
+ * SQLite's own rules an empty file, a journal that starts with a zero byte
+ * and a log no longer than its header hold nothing, and stay. What is not a
+ * regular file, or cannot be looked at, refuses as well. Nothing is removed.
+ */
+export function assertNothingBesideNewName(fs: Pick<NodeFs, 'lstatSync'>, databasePath: string): void {
+  for (const [suffix, nothing] of [['-journal', 0], ['-wal', WAL_HEADER_SIZE_BYTES]] as const) {
+    const name = databasePath + suffix;
+    let cause: unknown;
+    try {
+      const found = fs.lstatSync(name);
+      if (found.isFile() && (found.size <= nothing || (suffix === '-journal' && firstByteOf(name) === 0))) continue;
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') continue;
+      cause = error;
+    }
+    throw besideNewName(databasePath, name, cause);
+  }
+}
+
+/** The refusal of a save to the new name `databasePath` for the file `name` beside it, here and through a workspace's file system. */
+export function besideNewName(databasePath: string, name: string, cause: unknown): Error {
+  return new Error(
+    `The database was not saved as '${databasePath}': '${name}' is already there, and SQLite would take it as part of the new file. `
+    + 'Move it away if no other database needs it, or use Save As to another name.',
+    { cause }
+  );
 }
 
 /**
@@ -2841,7 +2876,7 @@ async function writeOverlayInHeldFolder(
     throw replacedDirectory!(directory.path);
   };
   try {
-    source = await fs.promises.open(basePath, 'r');
+    source = await openForReadingWithoutWaiting(fs, basePath, signal);
     signal?.throwIfAborted();
     const activeBasePath = await fs.promises.realpath(basePath);
     signal?.throwIfAborted();
@@ -2885,7 +2920,7 @@ async function writeOverlayInHeldFolder(
       // that becomes a post-rename durability warning, not a false save failure.
       replacementDirectory = await fs.promises.open(
         path.dirname(target.replacementPath),
-        'r'
+        fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)
       );
     } catch (error) {
       replacementDirectoryOpenError = error;
@@ -3497,16 +3532,19 @@ async function writeOverlayInHeldFolder(
       const replacementPath = target.replacementPath;
       // Both ends of the rename are in the folder held, where the copy is reached through its descriptor.
       const renamedOnto = heldDestination ?? replacementPath;
-      const assertReady = (): void => assertReplacementReadySync(
-        fs,
-        activeBasePath,
-        snapshot.baseIdentity,
-        copyPath,
-        copyFingerprint,
-        target,
-        heldDestination,
-        writeLock && { path: target.requiresReopen ? activeBasePath : target.replacementPath, beside: writeLock.beside?.() }
-      );
+      const assertReady = (): void => {
+        assertReplacementReadySync(
+          fs,
+          activeBasePath,
+          snapshot.baseIdentity,
+          copyPath,
+          copyFingerprint,
+          target,
+          heldDestination,
+          writeLock && { path: target.requiresReopen ? activeBasePath : target.replacementPath, beside: writeLock.beside?.() }
+        );
+        if (!target.requiresReopen && !target.requiresTargetWriteLock) assertNothingBesideNewName(fs, target.replacementPath);
+      };
 
       if (writeLock?.releaseBeforeRename) {
         // Windows cannot rename over SQLite's open main-database handle. Close

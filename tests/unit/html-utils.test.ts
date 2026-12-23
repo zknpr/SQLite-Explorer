@@ -21,6 +21,13 @@ describe('toDatasetAttrs', () => {
     assert.strictEqual(toDatasetAttrs({ foo: 'bar', baz: undefined }), 'data-foo="bar"');
   });
 
+  it('should keep a value inside its attribute whatever characters it holds', () => {
+    assert.strictEqual(
+      toDatasetAttrs({ foo: 'a"b<c>&amp;d$`' }),
+      'data-foo="a&#34;b&#60;c&#62;&#38;amp;d$`"'
+    );
+  });
+
   it('should convert camelCase keys to dash-case', () => {
     assert.strictEqual(toDatasetAttrs({ fooBar: 'baz' }), 'data-foo-bar="baz"');
     assert.strictEqual(toDatasetAttrs({ myLongVariableName: 'value' }), 'data-my-long-variable-name="value"');

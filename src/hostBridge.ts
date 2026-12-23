@@ -1255,7 +1255,11 @@ export class HostBridge implements ToastService {
     intent: ViewDefinitionIntent = 'edit'
   ) {
     assertUsableSqlIdentifier(view, 'View name');
-    return this.ensureDatabaseInitialized().validateViewDefinition(view, selectSql, intent);
+    const dbOps = this.ensureDatabaseInitialized();
+    if (this.isReadOnly) {
+      throw new Error('Document is read-only');
+    }
+    return dbOps.validateViewDefinition(view, selectSql, intent);
   }
 
   /** Return a bounded preview for a proposed view definition. */
@@ -1266,11 +1270,15 @@ export class HostBridge implements ToastService {
     intent: ViewDefinitionIntent = 'edit'
   ) {
     assertUsableSqlIdentifier(view, 'View name');
+    const dbOps = this.ensureDatabaseInitialized();
+    if (this.isReadOnly) {
+      throw new Error('Document is read-only');
+    }
     this.activePreviewController?.abort();
     const controller = new AbortController();
     this.activePreviewController = controller;
     try {
-      return toWebviewQueryResultSet(await this.ensureDatabaseInitialized().previewViewDefinition(
+      return toWebviewQueryResultSet(await dbOps.previewViewDefinition(
         view,
         selectSql,
         limit,
@@ -1769,9 +1777,11 @@ export class HostBridge implements ToastService {
    * @param side - Which sidebar ('left' or 'right')
    * @param position - Sidebar width in pixels
    */
-  saveSidebarState(side: 'left' | 'right', position: number) {
+  async saveSidebarState(side: 'left' | 'right', position: number) {
+    // The width is stored for every database's viewer.
+    if (!Number.isFinite(position)) throw new TypeError('Sidebar width must be a finite number');
     const key = side === 'left' ? SidebarLeft : SidebarRight;
-    return Promise.resolve(this.context.globalState.update(key, position));
+    await this.context.globalState.update(key, position);
   }
 
   /**
@@ -2310,6 +2320,9 @@ export class HostBridge implements ToastService {
       );
       this.document.autoCommitEnabled = value;
     } else if (key === 'doubleClickBehavior') {
+        if (value !== 'inline' && value !== 'modal' && value !== 'vscode') {
+          throw new TypeError('doubleClickBehavior must be inline, modal or vscode');
+        }
         // Update persistent configuration
         await vsc.workspace.getConfiguration(ConfigurationSection).update('doubleClickBehavior', value, vsc.ConfigurationTarget.Global);
     }

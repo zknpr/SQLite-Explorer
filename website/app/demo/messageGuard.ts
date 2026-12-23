@@ -19,3 +19,19 @@ export function isTrustedViewerMessage(
   if (viewerWindow == null || event.source !== viewerWindow) return false;
   return event.origin === viewerOrigin;
 }
+
+/**
+ * What the viewer asks of the database worker (web-api.js). The page answers
+ * its other requests, and opens, queries and downloads the database itself.
+ */
+const VIEWER_WORKER_METHODS: ReadonlySet<unknown> = new Set([
+  'addColumn', 'closeCellReadSession', 'createTable', 'createView', 'deleteColumns', 'deleteRows',
+  'dropView', 'editView', 'fetchSchema', 'fetchTableCount', 'fetchTableData', 'findDependentIndexes',
+  'getCellMetadata', 'getPragmas', 'getTableInfo', 'getViewDefinition', 'insertRow', 'openCellReadSession',
+  'ping', 'previewViewDefinition', 'probeExportStop', 'readCellChunk', 'replaceOversizedCell', 'setPragma',
+  'updateCell', 'updateCellBatch', 'validateViewDefinition'
+]);
+
+export function isViewerWorkerMethod(method: unknown): method is string {
+  return VIEWER_WORKER_METHODS.has(method);
+}

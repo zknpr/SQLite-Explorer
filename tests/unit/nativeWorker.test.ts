@@ -1052,6 +1052,27 @@ describe('createNativeDatabaseConnection', () => {
         }
     });
 
+    it('says which volume an export spool filled where SQLite finds it full', async t => {
+        // These tests run as on Linux, whose own folders for temporary files Windows has not.
+        const before = process.env.TMPDIR;
+        process.env.TMPDIR = tempDir;
+        t.after(() => { if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before; });
+        const connection = await createRecordingConnection(call => (
+            call.method === 'queryExportSpool'
+                ? { error: '[queryExportSpool] database or disk is full' }
+                : { result: { columns: [], values: [] } }
+        ));
+        try {
+            const spool = '__sqlite_explorer_export_0123456789abcdef0123456789abcdef';
+            await assert.rejects(
+                connection.databaseOps.executeQuery(`CREATE TEMP TABLE "${spool}" AS SELECT 'one' AS value`),
+                /^Error: The export was stopped before its temporary copy filled the volume that holds /
+            );
+        } finally {
+            connection.dispose();
+        }
+    });
+
     it('loads native table identities in one schema queryBatch, including virtual and shadow tables', async () => {
         const identityMetadata = {
             columns: [
@@ -3097,14 +3118,22 @@ describe('createNativeDatabaseConnection', () => {
         }
     });
 
-    it('rejects native view operations before reaching a read-only connection', async () => {
+    for (const cannotBeWritten of [false, true]) it(`rejects native view operations before reaching a connection opened read-only ${cannotBeWritten ? 'because its file cannot be written' : 'on request'}`, async () => {
+        if (cannotBeWritten) {
+            const access = fs.promises.access;
+            mock.method(fs.promises, 'access', async (file: string, mode?: number) => {
+                if (path.basename(file) !== 'path.sqlite') return access(file, mode);
+                throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+            });
+        }
         const connection = await createRecordingConnection(
             undefined,
             undefined,
             30000,
-            true
+            !cannotBeWritten
         );
         try {
+            assert.strictEqual(connection.calls.find(call => call.method === 'open')?.args[1], true);
             const callsBefore = connection.calls.length;
             await assert.rejects(
                 connection.databaseOps.validateViewDefinition(

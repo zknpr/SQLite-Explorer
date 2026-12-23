@@ -512,6 +512,56 @@ describe('workerFactory browser journal check', () => {
     });
   }
 
+  it('opens for edits a database that its file system serves under any path, with no log or journal taken to be beside it', async () => {
+    const lines: string[] = [];
+    Object.defineProperty(mockVscode.workspace, 'fs', {
+      value: {
+        stat: async () => ({ type: 1, ctime: 0, mtime: 0, size: 3 * 2 ** 20 }),
+        readFile: async () => new Uint8Array(3 * 2 ** 20)
+      },
+      writable: true,
+      configurable: true
+    });
+    let readOnlyMode: boolean | undefined;
+    const workerFactory = loadBrowserWorkerFactory({
+      initializeDatabase: async (_name, config) => { readOnlyMode = config.readOnlyMode; return { isReadOnly: config.readOnlyMode === true }; }
+    } as FakeEndpoint, { outputChannel: { appendLine: line => lines.push(line) }, maximumFileSizeBytes: 2 ** 22 });
+    const uriOf = (at: string): any => ({ scheme: 'vscode-local-history', fsPath: at, path: at, query: '{"location":"file:///history/entry.db"}', with: ({ path: next }: { path: string }) => uriOf(next) });
+    const bundle = await workerFactory.createDatabaseConnection({ scheme: 'vscode-vfs', fsPath: '/ext', path: '/ext' } as any, null as any);
+    const connection = await bundle.establishConnection(uriOf('/workspace/test.db'), 'test.db');
+    assert.strictEqual(readOnlyMode, false);
+    assert.strictEqual(connection.recoveredView, undefined);
+    assert.strictEqual(connection.walFramesUnread, undefined);
+    assert.deepStrictEqual(lines, ['[SQLite Explorer] Using WebAssembly SQLite backend']);
+  });
+
+  it('opens read-only, with its engine open for edits, a database only where VS Code says its file system takes no writes', async () => {
+    const outcomes: unknown[] = [];
+    for (const writable of [false, true, undefined]) {
+      Object.defineProperty(mockVscode.workspace, 'fs', {
+        value: {
+          stat: async (uri: { path: string }) => {
+            if (/-(wal|journal)$/.test(uri.path)) throw Object.assign(new Error('none'), { code: 'FileNotFound' });
+            return { type: 1, ctime: 0, mtime: 0, size: 3 };
+          },
+          readFile: async () => new Uint8Array([1, 2, 3]),
+          isWritableFileSystem: () => writable
+        },
+        writable: true,
+        configurable: true
+      });
+      let readOnlyMode: boolean | undefined;
+      const workerFactory = loadBrowserWorkerFactory({
+        initializeDatabase: async (_name, config) => { readOnlyMode = config.readOnlyMode; return { isReadOnly: config.readOnlyMode === true }; }
+      } as FakeEndpoint);
+      const uriOf = (at: string): any => ({ scheme: 'github', fsPath: at, path: at, with: ({ path: next }: { path: string }) => uriOf(next) });
+      const bundle = await workerFactory.createDatabaseConnection({ scheme: 'vscode-vfs', fsPath: '/ext', path: '/ext' } as any, null as any);
+      const connection = await bundle.establishConnection(uriOf('/workspace/test.db'), 'test.db');
+      outcomes.push([writable, readOnlyMode, connection.isReadOnly, connection.fileSystemReadOnly]);
+    }
+    assert.deepStrictEqual(outcomes, [[false, false, true, true], [true, false, false, undefined], [undefined, false, false, undefined]]);
+  });
+
   it('opens a new untitled database for edits, as before, with no journal looked for', async () => {
     const looked: string[] = [];
     Object.defineProperty(mockVscode.workspace, 'fs', {
@@ -538,15 +588,15 @@ describe('workerFactory browser journal check', () => {
     assert.deepStrictEqual(looked.filter(at => at.endsWith('-journal')), []);
   });
 
-  it('opens for edits, as before, a database whose journal is read and has a cleared header', async () => {
+  for (const size of [4096, 3 * 2 ** 20]) it(`opens for edits, as before, a database whose journal of ${size} bytes is read and has a cleared header`, async () => {
     const read: string[] = [];
     Object.defineProperty(mockVscode.workspace, 'fs', {
       value: {
         stat: async (uri: { path: string }) => {
           if (uri.path.endsWith('-wal')) throw Object.assign(new Error('none'), { code: 'FileNotFound' });
-          return { type: 1, ctime: 0, mtime: 0, size: uri.path.endsWith('-journal') ? 4096 : 3 };
+          return { type: 1, ctime: 0, mtime: 0, size: uri.path.endsWith('-journal') ? size : 3 };
         },
-        readFile: async (uri: { path: string }) => { read.push(uri.path); return uri.path.endsWith('-journal') ? new Uint8Array(4096) : new Uint8Array([1, 2, 3]); }
+        readFile: async (uri: { path: string }) => { read.push(uri.path); return uri.path.endsWith('-journal') ? new Uint8Array(size) : new Uint8Array([1, 2, 3]); }
       },
       writable: true,
       configurable: true

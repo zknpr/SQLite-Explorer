@@ -49,23 +49,37 @@ function binaryReplacer(_key: string, value: unknown): unknown {
       : btoa(String.fromCharCode(...value));
     return { __type: 'Uint8Array', data: base64 };
   }
+  // A row's keys are column names, so a row can have the shape of a marker.
+  // One with a __type column is written as the list of its columns, which no
+  // row is: a row holds no arrays.
+  if (value !== null && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, '__type')) {
+    return { __type: 'Object', entries: Object.entries(value).filter(([, member]) => member !== undefined) };
+  }
   return value;
 }
 
+/** A SQLite integer as BigInt.toString() writes it. */
+const INTEGER_TEXT = /^(?:0|-?[1-9]\d{0,18})$/;
+
 /**
- * JSON reviver function that restores Uint8Array from serialized format.
- * Converts the special object format back to Uint8Array.
+ * JSON reviver function that restores the values binaryReplacer marked.
+ * Backups of versions up to 1.9.2 hold every row as it is, so an object that
+ * is no marker those versions wrote is left as a row.
  */
 function binaryReviver(_key: string, value: unknown): unknown {
   // Before unescaping: '~~sqlite-explorer-negative-zero' is a user string.
   if (value === NEGATIVE_ZERO_SENTINEL) return -0;
   if (typeof value === 'string') return decodeJsonSafeNumberString(value);
   if (value && typeof value === 'object' && '__type' in value) {
-    const typed = value as { __type: string; data?: unknown; text?: unknown };
+    const typed = value as { __type: string; data?: unknown; text?: unknown; entries?: unknown };
     const keys = Object.keys(value);
+    if (typed.__type === 'Object' && Array.isArray(typed.entries) && keys.length === 2) {
+      return Object.fromEntries(typed.entries as Array<[string, unknown]>);
+    }
     if (
       typed.__type === 'BigInt' &&
       typeof typed.text === 'string' &&
+      INTEGER_TEXT.test(typed.text) &&
       keys.length === 2 &&
       keys.includes('__type') &&
       keys.includes('text')
@@ -378,6 +392,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   private backupForeignKeysValue: 0 | 1 | undefined;
   /** Where the backup this tracker was deserialized from found its file, away from the document's own path. */
   private backupFoundAt: BackupLocation | undefined;
+  /** The bytes of a backup deserialize() could not read (holdingUnreadBackup). */
+  private unreadBackup: Uint8Array | undefined;
   /** Monotonic counter advanced whenever the undo/redo history changes. */
   private mutationRevision: number = 0;
   /** Monotonic counter advanced when older checkpoint positions may no longer name the same saved state. */
@@ -645,7 +661,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * @returns True if timeline differs from checkpoint
    */
   hasUncommittedChanges(): boolean {
-    return this.timeline.length !== this.checkpointIndex || this.revertOnRestore.length > 0;
+    return this.unreadBackup !== undefined || this.timeline.length !== this.checkpointIndex || this.revertOnRestore.length > 0;
   }
 
   /**
@@ -681,6 +697,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.currentSize = 0;
     this.historyRecordingBlockedByBarrierLimit = false;
     this.uncommittedEntriesEvicted = false;
+    this.unreadBackup = undefined;
     this.invalidateCapturedCheckpointPositions();
   }
 
@@ -838,6 +855,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * @returns Binary representation of state
    */
   serialize(engineKind?: 'native' | 'wasm', location?: BackupLocation, foreignKeys?: 0 | 1): Uint8Array {
+    if (this.unreadBackup) return this.unreadBackup;
     const table = new StorageClassListTable();
     const indexed = (entries: readonly T[]) => entries.map(entry => indexRowStorageClasses(entry, table));
     const payload = {
@@ -914,6 +932,20 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
         || tracker.currentSize >= tracker.maxMemory
       );
 
+    return tracker;
+  }
+
+  /**
+   * A tracker for a backup deserialize() could not read. It has no entries, but
+   * counts as unsaved changes, and serialize() gives the backup back as it was.
+   */
+  static holdingUnreadBackup<T extends LabeledModification>(
+    data: Uint8Array,
+    maxEntries: number = 100,
+    maxMemory?: number
+  ): ModificationTracker<T> {
+    const tracker = new ModificationTracker<T>(maxEntries, maxMemory);
+    tracker.unreadBackup = data;
     return tracker;
   }
 

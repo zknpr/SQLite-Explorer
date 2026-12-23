@@ -176,6 +176,7 @@ describe('grid keyboard focus after an inline edit', {
                                 // VS Code posts the document change to every panel before
                                 // the mutation reply.
                                 queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+                                    origin: window.origin,
                                     data: {
                                         kind: 'invoke',
                                         correlationId: `host_${++correlation}`,
@@ -187,6 +188,7 @@ describe('grid keyboard focus after an inline edit', {
                         } else if (targetMethod === 'saveSidebarState') data = undefined;
                         else throw new Error(`Unexpected viewer RPC: ${targetMethod}`);
                         queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+                            origin: window.origin,
                             data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } }
                         })));
                     }

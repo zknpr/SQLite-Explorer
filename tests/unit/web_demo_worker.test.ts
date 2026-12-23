@@ -24,6 +24,7 @@ import {
 } from '../../src/core/webview-transport';
 import { MAX_TABLE_PAGE_ROWS } from '../../src/core/query-builder';
 import { parseImport } from '../../src/core/bulk-import';
+import { ROWID_TABLE_AUTHORITY_SQL } from '../../src/core/integer-utils';
 import { createDatabaseEngine } from '../../src/core/sqlite-db';
 import {
     encodePrimaryKeyRecordId,
@@ -233,30 +234,78 @@ async function workerScalar(worker: WorkerHarness, sql: string): Promise<unknown
     return result[0]?.rows?.[0]?.[0];
 }
 
+/**
+ * A glue started in the worker's realm, as importScripts runs it, and not one
+ * this process started before.
+ */
+function startOwnGlue(config: any, realm: any): Promise<any> {
+    const gluePath = require.resolve('../../vendor/sql.js/sql-wasm.js');
+    delete require.cache[gluePath];
+    const glue = require(gluePath);
+    const own = globalThis.TextDecoder;
+    globalThis.TextDecoder = realm.TextDecoder;
+    try {
+        return (glue.default ?? glue)(config);
+    } finally {
+        globalThis.TextDecoder = own;
+        delete require.cache[gluePath];
+    }
+}
+
 describe('web demo names and values that start with U+FEFF', () => {
-    it('reads them as SQLite holds them', async () => {
-        const gluePath = require.resolve('../../vendor/sql.js/sql-wasm.js');
+    it('reads them after the connection moved to a new module as before', async () => {
+        const modules: any[] = [];
+        let workerRealm: any;
+        const start = async (config: any, realm: any) => {
+            workerRealm = realm;
+            const module = await startOwnGlue(config, realm);
+            modules.push(module);
+            return module;
+        };
         const worker = await createWorkerHarness({
-            // A glue started in the worker's realm, as importScripts runs it,
-            // and not one this process started before.
-            initSqlJs: (config, realm) => {
-                delete require.cache[gluePath];
-                const glue = require(gluePath);
-                const own = globalThis.TextDecoder;
-                globalThis.TextDecoder = realm.TextDecoder;
-                try {
-                    return (glue.default ?? glue)(config);
-                } finally {
-                    globalThis.TextDecoder = own;
-                    delete require.cache[gluePath];
-                }
-            }
+            initSqlJs: start,
+            // The glue's script defines initSqlJs anew each time it runs.
+            onImportScripts: () => { if (workerRealm) workerRealm.self.initSqlJs = (config: any) => start(config, workerRealm); }
         });
+        await worker.invoke('runQuery', "CREATE TABLE \"\uFEFFnames\" (\"\uFEFFn\" TEXT); INSERT INTO \"\uFEFFnames\" VALUES ('\uFEFFx'), ('y\uFEFF')");
+        const read = async () => {
+            const [result] = await worker.invoke('runQuery', 'SELECT * FROM "\uFEFFnames"');
+            return [result.headers, result.rows, await workerScalar(worker, "SELECT name FROM sqlite_schema WHERE type = 'table'")];
+        };
+        const before = await read();
+        assert.deepStrictEqual(before, [['\uFEFFn'], [['\uFEFFx'], ['y\uFEFF']], '\uFEFFnames']);
+        assert.strictEqual(modules.length, 1);
+
+        // The size of a heap past the bound (HEAP_RELEASE_BYTES).
+        Object.defineProperty(modules[0].HEAPU8, 'length', { value: 513 * 1024 * 1024 });
+        await worker.invoke('runQuery', 'SELECT 1');
+        const after = await read();
+        assert.strictEqual(modules.length, 2, 'the connection did not move');
+        assert.deepStrictEqual(after, before);
+        assert.strictEqual(await workerScalar(worker, 'SELECT median(column1) FROM (VALUES (1), (2))'), 1.5);
+    });
+
+    it('reads them as SQLite holds them', async () => {
+        const worker = await createWorkerHarness({ initSqlJs: startOwnGlue });
         const [result] = await worker.invoke('runQuery', 'SELECT char(65279) || \'x\' AS "\uFEFFn", length(char(65279) || \'x\') AS n');
         assert.deepStrictEqual(result.headers, ['\uFEFFn', 'n']);
         assert.deepStrictEqual(result.rows, [['\uFEFFx', 2]]);
         // Control: other text reads as before.
         assert.deepStrictEqual((await worker.invoke('runQuery', "SELECT 'x' || char(65279) AS v"))[0].rows, [['x\uFEFF']]);
+    });
+});
+
+describe('web demo SQL functions', () => {
+    it('has SQLite\'s own functions, with median and stdev', async () => {
+        const worker = await createWorkerHarness();
+        const sorted = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000) SELECT';
+        const [result] = await worker.invoke('runQuery', `${sorted} median(i), round(stdev(i), 3) FROM n`);
+        assert.deepStrictEqual(result.rows, [[30000.5, 17320.652]]);
+        assert.strictEqual(await workerScalar(worker, "SELECT group_concat(DISTINCT name) FROM pragma_function_list "
+            + "WHERE name IN ('atn2', 'charindex', 'cot', 'coth', 'difference', 'leftstr', 'lower_quartile', 'mode', 'padc', 'padl', "
+            + "'padr', 'proper', 'replicate', 'reverse', 'rightstr', 'square', 'strfilter', 'upper_quartile', 'variance')"), null);
+        await assert.rejects(worker.invoke('runQuery', "SELECT reverse('abc')"), /no such function: reverse/);
+        assert.strictEqual(await workerScalar(worker, "SELECT upper('abc') || log(100)"), 'ABC2.0');
     });
 });
 
@@ -4711,6 +4760,40 @@ describe('web demo view worker', () => {
         );
     });
 
+    it('treats a generated demo column named rowid as data, and an edit changes one row', async () => {
+        let answerAuthority = false;
+        const worker = await createWorkerHarness({
+            // Answers as for a table that no declared rowid column shadows.
+            onSqlResult: (kind, sql, result) => {
+                if (answerAuthority && kind === 'exec' && sql === ROWID_TABLE_AUTHORITY_SQL) {
+                    (result as unknown[]).push({ columns: ['type'], values: [['table']] });
+                }
+            }
+        });
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_generated_rowid (id INTEGER PRIMARY KEY, value TEXT, "rowid" INTEGER GENERATED ALWAYS AS (1) VIRTUAL); ' +
+            "INSERT INTO demo_generated_rowid(id, value) VALUES (1, 'a'), (2, 'b'), (3, 'c'); " +
+            'CREATE TABLE demo_generated_other (id INTEGER PRIMARY KEY, value TEXT, twice INTEGER GENERATED ALWAYS AS (id * 2) VIRTUAL); ' +
+            "INSERT INTO demo_generated_other(id, value) VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+        );
+        const edit = (table: string, rowId: number) => worker.invoke(
+            'updateCellBatch', table, [{ rowId, column: 'value', value: 'edited' }]
+        );
+        const values = async (table: string) => (await worker.invoke('runQuery', `SELECT value FROM ${table} ORDER BY id`))[0].rows;
+
+        const page = await worker.invoke('fetchTableData', 'demo_generated_rowid', { columns: ['rowid', 'id', 'value'], limit: 10, offset: 0 });
+        assert.ok(page.rows.every((row: unknown[]) => isReadOnlyPrimaryKeyRecordId(row[0] as RecordId)));
+        await assert.rejects(edit('demo_generated_rowid', 1), /read-only.*declared.*rowid.*identity/i);
+        answerAuthority = true;
+        await assert.rejects(edit('demo_generated_rowid', 1), /changed 3 rows, not one/);
+        answerAuthority = false;
+        assert.deepStrictEqual(await values('demo_generated_rowid'), [['a'], ['b'], ['c']]);
+
+        await edit('demo_generated_other', 2);
+        assert.deepStrictEqual(await values('demo_generated_other'), [['a'], ['edited'], ['c']]);
+    });
+
     it('fails clearly when a demo UPDATE trigger rewrites the primary key', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(
@@ -5681,10 +5764,25 @@ describe('web demo view worker', () => {
         await writable.invoke(
             'runQuery',
             "CREATE TABLE read_only_rows (value TEXT, spare TEXT); " +
-            "INSERT INTO read_only_rows VALUES ('original', 'keep')"
+            "INSERT INTO read_only_rows VALUES ('original', 'before')"
         );
         await writable.invoke('createView', 'read_only_existing', 'SELECT 1 AS value');
+        // One edit that can be undone and one that can be redone in the exported file.
+        const editRow = async (column: string, value: string) => ({
+            modificationType: 'cell_update', targetTable: 'read_only_rows', description: 'Edit',
+            affectedCells: await writable.invoke('updateCellBatch', 'read_only_rows', [{ rowId: 1, column, value }])
+        });
+        const applied = await editRow('spare', 'keep');
+        const undone = await editRow('value', 'redone');
+        await writable.invoke('undoModification', undone);
         const content = await writable.invoke('exportDatabase', 'test.db');
+        const stillWritable = await createWorkerHarness({ content: Uint8Array.from(content) });
+        await stillWritable.invoke('undoModification', applied);
+        await stillWritable.invoke('redoModification', undone);
+        assert.deepStrictEqual(
+            Array.from((await stillWritable.invoke('runQuery', 'SELECT value, spare FROM read_only_rows'))[0].rows[0]),
+            ['redone', 'before']
+        );
         const worker = await createWorkerHarness({
             content: Uint8Array.from(content),
             readOnlyMode: true
@@ -5702,7 +5800,9 @@ describe('web demo view worker', () => {
             ['addColumn', 'read_only_rows', 'added', 'TEXT'],
             ['createView', 'read_only_new', 'SELECT 2 AS value'],
             ['editView', 'read_only_existing', 'SELECT 2 AS value'],
-            ['dropView', 'read_only_existing']
+            ['dropView', 'read_only_existing'],
+            ['undoModification', applied],
+            ['redoModification', undone]
         ];
         for (const [method, ...args] of mutations) {
             await assert.rejects(
@@ -5739,6 +5839,21 @@ describe('web demo view worker', () => {
             schema.views.some((view: { identifier: string }) => view.identifier === 'read_only_existing'),
             true
         );
+    });
+
+    it('refuses demo undo and redo while no database is open, as it refuses edits', async () => {
+        const worker = await createWorkerHarness();
+        // Opening a file the worker cannot read leaves none open.
+        await assert.rejects(worker.invoke('initializeDatabase', 'broken.db', {
+            file: { name: 'broken.db', size: 1, slice() { throw new Error('unreadable file'); } }
+        }));
+        for (const [method, ...args] of [
+            ['addColumn', 'items', 'added', 'TEXT'],
+            ['undoModification', { modificationType: 'cell_update', targetTable: 'items', affectedCells: [] }],
+            ['redoModification', { modificationType: 'cell_update', targetTable: 'items', affectedCells: [] }]
+        ] as Array<[string, ...unknown[]]>) {
+            await assert.rejects(worker.invoke(method, ...args), /No database initialized/, method);
+        }
     });
 
     it('rejects unsafe demo PRAGMA assignments before execution', async () => {

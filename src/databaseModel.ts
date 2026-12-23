@@ -36,6 +36,7 @@ import { plainErrors, plainNotificationText } from './notificationText';
 import { databaseReadLocation, folderBeforeRead, identityOf, looksOf, lookUp, type DatabaseReadLocation, type FolderLooks } from './fileReplacementConfirmation';
 import { SAVE_AS_CHANGED, TARGET_CHANGED } from './fileReplacementMetadata';
 import {
+  assertNothingBesideNewDestination,
   captureWorkspaceFileGeneration,
   DESTINATION_READ_CAP_BYTES,
   replaceWorkspaceFile
@@ -257,6 +258,7 @@ type DisconnectedDocumentConnection = {
   recoveredView?: undefined;
   besideRefused?: undefined;
   throughLink?: undefined;
+  fileSystemReadOnly?: undefined;
   walFramesUnread?: undefined;
 };
 
@@ -366,21 +368,34 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     const autoCommit = isAutoCommitEnabled();
     let tracker: ModificationTracker<DocumentModification> | null = null;
     let backupEngine: 'native' | 'wasm' | undefined;
+    let unreadBackupReason: string | undefined;
     // Instant commit does not make a backup redundant: the setting may have
     // been switched on since, or the commit failed, and on WebAssembly the
     // backup is the only copy of the edits.
     if (typeof openContext.backupId === 'string') {
       const backupUri = vsc.Uri.parse(openContext.backupId);
       const backupData = await vsc.workspace.fs.readFile(backupUri);
-      tracker = ModificationTracker.deserialize<DocumentModification>(
-        backupData,
-        MODIFICATION_LIMIT,
-        getMaxUndoMemoryBytes()
-      );
-      // The restore reopens the engine the backup was made on. A backup that
-      // names none predates per-file engine choice, when every file this
-      // could open natively did.
-      backupEngine = tracker.backupEngineKind ?? 'native';
+      try {
+        tracker = ModificationTracker.deserialize<DocumentModification>(
+          backupData,
+          MODIFICATION_LIMIT,
+          getMaxUndoMemoryBytes()
+        );
+        // The restore reopens the engine the backup was made on. A backup that
+        // names none predates per-file engine choice, when every file this
+        // could open natively did.
+        backupEngine = tracker.backupEngineKind ?? 'native';
+      } catch (error) {
+        // The backup may be the only copy of the edits: it stays as it is, and
+        // the saved database opens read-only beside it.
+        tracker = ModificationTracker.holdingUnreadBackup<DocumentModification>(
+          backupData,
+          MODIFICATION_LIMIT,
+          getMaxUndoMemoryBytes()
+        );
+        unreadBackupReason = error instanceof Error ? error.message : String(error);
+        forceReadOnlyOnReconnect = true;
+      }
     }
     const openUri = DatabaseDocument.#restoredAt(fileUri, tracker?.backupLocation);
     const followed = openUri === fileUri ? undefined : tracker?.backupLocation?.folder;
@@ -391,7 +406,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     let result = await Promise.resolve(connectionBundle.establishConnection(
       openUri,
       filename,
-      configuredForceReadOnly,
+      forceReadOnlyOnReconnect,
       autoCommit,
       backupEngine,
       followed
@@ -399,7 +414,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     let openedFrom = databaseReadLocation(openUri, result.file, held, result.folder);
     held = DatabaseDocument.#keptHold(held, openedFrom);
     databaseOps = result.databaseOps;
-    let isReadOnly = result.isReadOnly ?? configuredForceReadOnly;
+    let isReadOnly = unreadBackupReason !== undefined || (result.isReadOnly ?? configuredForceReadOnly);
     const engineKind = await Promise.resolve(databaseOps.engineKind).catch(error => { held?.close(); throw error; });
 
     if (engineKind === 'native' && !autoCommit) {
@@ -412,7 +427,21 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     databaseOps = withSqlLogging(databaseOps, filename, viewerProvider.outputChannel);
 
     // Restore modification history from backup
-    if (tracker) {
+    if (unreadBackupReason !== undefined) {
+      await vsc.window.showErrorMessage(
+        plainNotificationText(vsc.l10n.t(
+          'The unsaved changes could not be read from their backup: {0}',
+          unreadBackupReason
+        )),
+        {
+          modal: true,
+          detail: plainNotificationText(vsc.l10n.t(
+            'The saved database was opened in read-only mode. '
+            + 'The backup is kept until you close the database without saving.'
+          ))
+        }
+      );
+    } else if (tracker) {
       try {
         // Reconcile the opened database to the live timeline state. WASM opens
         // checkpoint bytes and may need forward replay or saved-edit reverts;
@@ -490,7 +519,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       openedAt: openUri.fsPath,
       tracker,
       autoCommit,
-      connectionState: { databaseOps, isReadOnly, storage: result.storage, recoveredView: result.recoveredView, besideRefused: result.besideRefused, throughLink: result.throughLink, walFramesUnread: result.walFramesUnread, onDidInvalidate: result.onDidInvalidate, onFolderReplaced: result.onFolderReplaced, onFolderMoved: result.onFolderMoved },
+      connectionState: { databaseOps, isReadOnly, storage: result.storage, recoveredView: result.recoveredView, besideRefused: result.besideRefused, throughLink: result.throughLink, fileSystemReadOnly: result.fileSystemReadOnly, walFramesUnread: result.walFramesUnread, onDidInvalidate: result.onDidInvalidate, onFolderReplaced: result.onFolderReplaced, onFolderMoved: result.onFolderMoved },
       workerMethods: connectionBundle.workerMethods,
       forceReadOnlyOnReconnect,
       engineKind,
@@ -1411,6 +1440,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // failed direct snapshot is never retried by truncating the destination.
     // Whole-image transfer remains only for non-file workspace providers.
     const destinationGeneration = await captureWorkspaceFileGeneration(this.uri, this.#destinationReadLimit(), tellWorkspaceSave);
+    await assertNothingBesideNewDestination(this.uri, destinationGeneration, logWorkspaceSaveWarning);
     saveSignal?.throwIfAborted();
     // Pair history with snapshot admission; later edits must remain dirty.
     await this.#historyMutationTail;
@@ -1788,13 +1818,13 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       throw new vsc.CancellationError();
     }
     const saveSignal = cancelTokenToAbortSignal(cancellation);
-    if (this.connectionState.recoveredView || this.connectionState.besideRefused || this.connectionState.throughLink) {
+    if (this.connectionState.recoveredView || this.connectionState.besideRefused || this.connectionState.throughLink || this.connectionState.fileSystemReadOnly) {
       // A read-only view taken from a copy (recoveredView.ts) is written to
       // another file: over its own, whose journal still holds the transaction,
       // the save would finish that transaction there first. So is a database
       // beside which a file is not used, which a save over it would meet, and
       // one reached through a link its file system does not resolve, which a
-      // save does not write through.
+      // save does not write through, and one on a file system that takes no writes.
       if (this.#initialOpenError) throw this.#initialOpenError;
       if (this.#connectionInvalidatedError) throw this.#connectionInvalidatedError;
       if (targetUri.toString() === this.uri.toString()
@@ -1803,7 +1833,9 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
           ? vsc.l10n.t("'{0}' is shown read-only from a copy, because its rollback journal holds a transaction. Save it with Save As to another file.", this.fileParts.filename)
           : this.connectionState.throughLink
             ? vsc.l10n.t("'{0}' is shown read-only, because it is reached through a link whose target this file system does not show. Save it with Save As to another file.", this.fileParts.filename)
-            : vsc.l10n.t("'{0}' is shown read-only, because SQLite Explorer does not use a file beside it that SQLite would take as part of the database. Save it with Save As to another file.", this.fileParts.filename));
+            : this.connectionState.fileSystemReadOnly
+              ? vsc.l10n.t("'{0}' is shown read-only, because its file system takes no writes. Save it with Save As to another file.", this.fileParts.filename)
+              : vsc.l10n.t("'{0}' is shown read-only, because SQLite Explorer does not use a file beside it that SQLite would take as part of the database. Save it with Save As to another file.", this.fileParts.filename));
       }
     } else {
       await this.ensureWritable();
@@ -1888,6 +1920,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
     // The paged and local-file cases cannot reach this whole-image path. It is
     // reserved for non-file workspace providers.
     const destinationGeneration = await captureWorkspaceFileGeneration(targetUri, this.#destinationReadLimit(), tellWorkspaceSave);
+    await assertNothingBesideNewDestination(targetUri, destinationGeneration, logWorkspaceSaveWarning);
     saveSignal?.throwIfAborted();
     const binaryContent = await this.databaseOperations.serializeDatabase(saveSignal);
     saveSignal?.throwIfAborted();
@@ -2388,6 +2421,7 @@ export class DatabaseDocument extends Disposable implements vsc.CustomDocument {
       recoveredView: result.recoveredView,
       besideRefused: result.besideRefused,
       throughLink: result.throughLink,
+      fileSystemReadOnly: result.fileSystemReadOnly,
       walFramesUnread: result.walFramesUnread,
       onDidInvalidate: result.onDidInvalidate,
       onFolderReplaced: result.onFolderReplaced,

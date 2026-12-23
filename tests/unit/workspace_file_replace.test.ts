@@ -283,6 +283,79 @@ describe('replacing a database through a workspace file system provider', () => 
         assert.equal(warnings[0].error, busy);
         assert.ok(warnings[0].message.includes(`vscode-vfs://${store.siblings()[0]}`), warnings[0].message);
     });
+
+    // What the destination's name leads to once the provider has written.
+    const AFTER_THE_WRITE: Record<string, (store: ReturnType<typeof provider>) => void> = {
+        'is a link': store => {
+            const { stat } = store.fs;
+            store.fs.stat = async target => ({ ...await stat(target), type: target.path === TARGET.path ? 1 | 64 : 1 });
+        },
+        'leads to nothing': store => { store.files.delete(TARGET.path); }
+    };
+    // Has `then` run once the destination was written, before the write answers.
+    const afterTheWrite = (store: ReturnType<typeof provider>, then: () => void) => {
+        const { writeFile } = store.fs;
+        store.fs.writeFile = async (target, bytes) => {
+            await writeFile(target, bytes);
+            if (target.path === TARGET.path) then();
+        };
+    };
+
+    for (const [what, happens] of Object.entries(AFTER_THE_WRITE)) {
+        it(`fails and keeps the complete copy when the destination's name ${what} after the write`, async () => {
+            const store = provider();
+            store.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+            afterTheWrite(store, () => happens(store));
+            install(store.fs);
+            const generation = await captureWorkspaceFileGeneration(TARGET as never);
+
+            const error = await replaceWorkspaceFile(TARGET as never, NEW, generation)
+                .then(() => undefined, (reason: unknown) => reason as Error);
+
+            assert.ok(error, 'the save must fail');
+            assert.match(error.message, /destination changed while the database was written to it/);
+            const [sibling] = store.siblings();
+            assert.ok(sibling, 'the sibling copy must remain');
+            assert.ok(error.message.includes(`vscode-vfs://${sibling}`), error.message);
+            assert.deepEqual(store.files.get(sibling)?.bytes, NEW);
+        });
+    }
+
+    it('reports a save as done when the provider stops answering after the write', async () => {
+        const store = provider();
+        store.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+        const lost = new Error('Unavailable: connection lost');
+        afterTheWrite(store, () => { store.fs.stat = async () => { throw lost; }; });
+        install(store.fs);
+        const generation = await captureWorkspaceFileGeneration(TARGET as never);
+        const warnings: unknown[] = [];
+
+        await replaceWorkspaceFile(TARGET as never, NEW, generation, undefined, (_message, error) => warnings.push(error));
+
+        assert.deepEqual(store.files.get(TARGET.path)?.bytes, NEW);
+        assert.deepEqual(warnings, [lost]);
+        assert.deepEqual(store.siblings(), []);
+    });
+
+    it('looks at the destination once more after it has compared its contents, right before the write', async t => {
+        const store = provider();
+        store.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+        install(store.fs);
+        const generation = await captureWorkspaceFileGeneration(TARGET as never);
+        const { subtle } = require('node:crypto').webcrypto as typeof globalThis.crypto;
+        const digest = subtle.digest.bind(subtle);
+        t.mock.method(subtle, 'digest', async (...args: Parameters<typeof digest>) => {
+            const result = await digest(...args);
+            AFTER_THE_WRITE['is a link'](store);
+            return result;
+        });
+
+        await assert.rejects(replaceWorkspaceFile(TARGET as never, NEW, generation), /Cannot inspect the database destination/);
+
+        assert.equal(store.operations.includes('write destination'), false);
+        assert.deepEqual(store.files.get(TARGET.path)?.bytes, OLD);
+        assert.deepEqual(store.siblings(), []);
+    });
 });
 
 // The extension's own storage is a folder on this machine. On the desktop VS Code
@@ -470,6 +543,32 @@ describe('keeping the copy of an existing destination in the extension storage',
         assert.equal(copies().length, 2, 'another database keeps a copy of its own');
         assert.deepEqual([...store.files.keys()].sort(), [OTHER.path, TARGET.path].sort());
         assert.deepEqual(besideWrites, [NEW, NEWER, NEW].map(zerosOf));
+    });
+
+    it("keeps the complete copy there when the destination's name is a link after the write", async () => {
+        const store = provider();
+        store.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+        const { writeFile } = store.fs;
+        store.fs.writeFile = async (target, bytes) => {
+            await writeFile(target, bytes);
+            // The link leads to a file that holds what the destination held.
+            if (target.path !== TARGET.path) return;
+            store.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+            const { stat } = store.fs;
+            store.fs.stat = async given => ({ ...await stat(given), type: given.path === TARGET.path ? 1 | 64 : 1 });
+        };
+        install(store.fs);
+        const generation = await captureWorkspaceFileGeneration(TARGET as never);
+
+        const error = await replaceWorkspaceFile(TARGET as never, NEW, generation, undefined, undefined, storage() as never)
+            .then(() => undefined, (reason: unknown) => reason as Error);
+
+        assert.ok(error, 'the save must fail');
+        const kept = copies();
+        assert.equal(kept.length, 1);
+        assert.ok(error.message.includes(path.basename(kept[0])), error.message);
+        assert.deepEqual(new Uint8Array(fs.readFileSync(kept[0])), NEW);
+        assert.deepEqual(store.siblings(), []);
     });
 
     it('leaves in the copy that two overlapping failed saves name the image of the one that fails last', async () => {
@@ -1355,10 +1454,10 @@ describe('keeping the copy of an existing destination in the extension storage',
     });
 });
 
-// The module as VS Code for the Web runs it: built with the browser's constant,
-// so the copy cannot go through Node's fs.
-function loadForTheWeb(): typeof import('../../src/atomicWorkspaceWrite') {
-    const modulePath = path.resolve(__dirname, '../../src/atomicWorkspaceWrite.ts');
+// A module as VS Code for the Web runs it: built with the browser's constant,
+// so the copy cannot go through Node's fs. `given` answers some of its imports.
+function loadForTheWeb<T = typeof import('../../src/atomicWorkspaceWrite')>(name = 'atomicWorkspaceWrite', given: Record<string, unknown> = {}): T {
+    const modulePath = path.resolve(__dirname, `../../src/${name}.ts`);
     const code = esbuild.transformSync(fs.readFileSync(modulePath, 'utf8'), {
         loader: 'ts',
         format: 'cjs',
@@ -1371,6 +1470,7 @@ function loadForTheWeb(): typeof import('../../src/atomicWorkspaceWrite') {
     const originalRequire = Module.prototype.require;
     Module.prototype.require = function (this: Module, request: string) {
         if (request === 'vscode') return mockVscode;
+        if (this === loaded && request in given) return given[request];
         return originalRequire.call(this, request);
     } as typeof Module.prototype.require;
     try {
@@ -1378,7 +1478,7 @@ function loadForTheWeb(): typeof import('../../src/atomicWorkspaceWrite') {
     } finally {
         Module.prototype.require = originalRequire;
     }
-    return loaded.exports as typeof import('../../src/atomicWorkspaceWrite');
+    return loaded.exports as T;
 }
 
 describe('keeping the copy of an existing destination in VS Code for the Web', () => {
@@ -1519,6 +1619,28 @@ describe('keeping the copy of an existing destination in VS Code for the Web', (
         assert.equal(commands[0][0], 'vscode.openWith');
         assert.equal(String(commands[0][1]), `vscode-userdata://${kept[0]}`);
         assert.equal(commands[0][2], 'sqlite-explorer.option');
+    });
+
+    it('opens the kept copy of an export as text', async t => {
+        const { commands } = recordNotifications(t);
+        // Every question and offer is answered with its button.
+        t.mock.method(mockVscode.window, 'showWarningMessage', async (...args: unknown[]) => args.at(-1));
+        const browser = provider();
+        const remote = provider({
+            beforeWrite: written => {
+                if (written !== TARGET.path) return;
+                remote.files.set(TARGET.path, { bytes: new Uint8Array(0), mtime: 50 });
+                throw new Error('connection lost while writing');
+            }
+        });
+        remote.files.set(TARGET.path, { bytes: OLD, mtime: 1 });
+        installBoth(remote, browser);
+        const exporter = loadForTheWeb<typeof import('../../src/tableExporter')>('tableExporter', { './atomicWorkspaceWrite': web });
+        exporter.exportCopies.storage = BROWSER_STORAGE as never;
+        await assert.rejects(exporter.writeQueryResultFile(TARGET as never, 'id,name'), /^Error: The export could not be written to its destination/);
+        await settled();
+        const [kept] = inBrowser(browser);
+        assert.deepEqual(commands.map(([name, copy, editor]) => [name, String(copy), editor]), [['vscode.openWith', `vscode-userdata://${kept}`, 'default']]);
     });
 
     it('names the destination in that notification as plain text', async t => {

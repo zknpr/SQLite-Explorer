@@ -519,6 +519,13 @@ function changesIn(mask: number): number {
 const LOGON_KINDS = ['S-1-5-11', 'S-1-5-2', 'S-1-5-4', 'S-1-5-3', 'S-1-5-6', 'S-1-5-14', 'S-1-2-0', 'S-1-2-1'];
 const REMOTE_LOGON_KINDS = 2;
 
+/**
+ * The ways of signing in that take a right not every user has (`by_a_right`):
+ * BATCH, SERVICE, REMOTE INTERACTIVE. For a user or a guest a refusal of one
+ * counts, and what it is let do does not.
+ */
+const BY_A_RIGHT = ['S-1-5-3', 'S-1-5-6', 'S-1-5-14'];
+
 /** LOCAL SERVICE and NETWORK SERVICE (`KIND_SERVICE`). */
 const SERVICE_ACCOUNTS = ['S-1-5-19', 'S-1-5-20'];
 /**
@@ -596,14 +603,17 @@ function carried(sid: string, account: string, kind: AccountKind, remote: boolea
  * carries as a member; `no` where that group's members are all read and are
  * accounts other than it; `unknown` otherwise (a group of a domain, one whose
  * members could not be read, one with a group among them, any account that
- * is not one user or computer).
+ * is not one user or computer). Where an entry `lets` the group in, a user
+ * or a guest is not in one of `BY_A_RIGHT`.
  */
-function inGroup(sid: string, account: string, kind: AccountKind, judge: Judge): 'yes' | 'no' | 'unknown' {
-  if (carried(sid, account, kind, judge.remote)) return 'yes';
+function inGroup(sid: string, account: string, kind: AccountKind, judge: Judge, lets: boolean): 'yes' | 'no' | 'unknown' {
+  const carries = (each: string): boolean => carried(each, account, kind, judge.remote)
+    && !(lets && (kind === 'user' || kind === 'guest') && BY_A_RIGHT.includes(each));
+  if (carries(sid)) return 'yes';
   if (kind !== 'user' && kind !== 'computer') return 'unknown';
   const members = judge.members?.get(sid);
   if (!members) return 'unknown';
-  if (members.some(member => carried(member.sid, account, kind, judge.remote))) return 'yes';
+  if (members.some(member => carries(member.sid))) return 'yes';
   return members.some(member => member.group) ? 'unknown' : 'no';
 }
 
@@ -633,10 +643,10 @@ function mayChangeDatabase(account: string, judge: Judge): boolean {
     if (entry.inheritOnly || rights === 0) continue;
     if (entry.allows) {
       // An entry with a condition or an object type, or rights not all read, gives nothing here.
-      if (entry.plain && entry.known && inGroup(entry.account, account, kind, judge) === 'yes') granted |= rights & ~refused;
+      if (entry.plain && entry.known && inGroup(entry.account, account, kind, judge, true) === 'yes') granted |= rights & ~refused;
       continue;
     }
-    const applies = entry.plain ? inGroup(entry.account, account, kind, judge) : 'unknown';
+    const applies = entry.plain ? inGroup(entry.account, account, kind, judge, false) : 'unknown';
     if (applies === 'yes') refused |= rights & ~granted;
     else if (applies === 'unknown' && (rights & ~granted) !== 0) return false;
   }

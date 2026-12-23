@@ -27,6 +27,7 @@ function fakeInstance(
     iterateStatements: () => [],
     progress_handler: () => {},
     interrupt: () => {},
+    getRowsModified: () => 0,
     export: () => new Uint8Array(),
     ...(exportOverlay ? { exportPagedWritableOverlay: exportOverlay } : {}),
     close: () => {}
