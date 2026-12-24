@@ -159,6 +159,7 @@ import {
 } from '../../paged-count';
 import {
   assertDeleteChangedOnlyItsRows,
+  assertUpdateChangedOneRow,
   assertUpdateChangedOnlyItsRows,
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
@@ -280,6 +281,7 @@ import {
   type PagedWritableOverlaySnapshot,
   type RawPagedWritableOverlay
 } from '../../paged-writable-overlay';
+import { defineStatistics, type AggregateHost } from '../../sqljs-functions';
 
 // ============================================================================
 // Internal sql.js Types
@@ -315,6 +317,9 @@ export interface WasmDatabaseInstance {
   iterateStatements(sql: string): Iterable<WasmPreparedStatement>;
   progress_handler(nOps?: number | null, callback?: (() => unknown) | null): void;
   interrupt(): void;
+  /** sqlite3_changes() of the statement last run. */
+  getRowsModified(): number;
+  create_aggregate?: AggregateHost['create_aggregate'];
   export(): Uint8Array;
   exportPagedWritableOverlay?: () => RawPagedWritableOverlay;
   close(): void;
@@ -758,6 +763,8 @@ export class WasmDatabaseEngine implements DatabaseOperations {
         DEFAULT_CELL_READ_SESSION_ABSOLUTE_TIMEOUT_MS
       )
     );
+
+    defineStatistics(instance);
 
     if (this.readOnlyMode) {
       // Public mutation methods fail early with operation-specific messages,
@@ -1601,6 +1608,7 @@ export class WasmDatabaseEngine implements DatabaseOperations {
     }));
     const next = openImage(this.exportDatabaseImage());
     try {
+      defineStatistics(next);
       for (const { pragma, value } of pragmas) {
         if (!(typeof value === 'number' && Number.isSafeInteger(value))
           && !(typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value))) {
@@ -5254,7 +5262,9 @@ export class WasmDatabaseEngine implements DatabaseOperations {
                       // Standard update
                       stmt.run(normalizeWasmBindParams([update.value, rowIdNum]));
                   }
-                  if (setsChildKeys) updatedDirectly += this.readChangesCount();
+                  const changed = this.instance.getRowsModified();
+                  if (changed === 1) updatedDirectly++;
+                  else if (!setsChildKeys) assertUpdateChangedOneRow(table, column, changed);
               }, this.editStatementTimeoutMs);
           } finally {
               stmt.free();

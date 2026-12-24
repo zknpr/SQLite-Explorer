@@ -2822,6 +2822,13 @@ describe('exportTableCommand atomic streaming', () => {
                 let made = given.made ?? ['user::rw-', 'group::---', 'other::---'];
                 accessEntryTools.use = given.listing === undefined ? null : {
                     readsByDescriptor: true,
+                    // macOS: the new file is made with nothing its folder hands down.
+                    bare: (_folder, name) => {
+                        const file = path.join(scratch, name);
+                        fsSync.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+                        const { dev, ino, uid } = fsSync.statSync(file, { bigint: true });
+                        return { dev, ino, uid, bare: true };
+                    },
                     // The destination by its name, and the new file.
                     read: (files) => {
                         reads++;
@@ -3226,6 +3233,7 @@ describe('exportTableCommand atomic streaming', () => {
             toString: () => 'vscode-remote:///remote/export.json'
         };
         const originalShowSaveDialog = mockVscode.window.showSaveDialog;
+        const originalStat = mockVscode.workspace.fs.stat;
         const originalWriteFile = mockVscode.workspace.fs.writeFile;
         const originalRename = mockVscode.workspace.fs.rename;
         const originalDelete = mockVscode.workspace.fs.delete;
@@ -3239,6 +3247,10 @@ describe('exportTableCommand atomic streaming', () => {
 
         try {
             mockVscode.window.showSaveDialog = async (): Promise<any> => destination;
+            // Nothing is there yet.
+            mockVscode.workspace.fs.stat = async () => {
+                throw Object.assign(new Error('FileNotFound'), { code: 'FileNotFound' });
+            };
             mockVscode.workspace.fs.writeFile = async (uri: any, bytes: Uint8Array) => {
                 tempUri = uri;
                 written = bytes;
@@ -3268,6 +3280,7 @@ describe('exportTableCommand atomic streaming', () => {
             assert.strictEqual(renamed.to, destination);
         } finally {
             mockVscode.window.showSaveDialog = originalShowSaveDialog;
+            mockVscode.workspace.fs.stat = originalStat;
             mockVscode.workspace.fs.writeFile = originalWriteFile;
             mockVscode.workspace.fs.rename = originalRename;
             mockVscode.workspace.fs.delete = originalDelete;

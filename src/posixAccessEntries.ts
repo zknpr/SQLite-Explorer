@@ -801,7 +801,7 @@ export const volumeKinds: {
  */
 export const accessEntryTools: { use: AccessEntryTools | null | undefined; storedLists?: boolean } = { use: undefined };
 
-/** The programs that list a folder's entries: by name, since a folder is not opened for this. */
+/** The programs that list a folder's entries by its name. */
 function folderTools(): AccessEntryTools | null {
   if (accessEntryTools.use !== undefined) return accessEntryTools.use;
   return process.platform === 'linux' ? linuxTools : process.platform === 'darwin' ? macTools : null;
@@ -829,6 +829,94 @@ const same = (left: readonly string[] | undefined, right: readonly string[]): bo
 // folder, or give itself any of that.
 const CHANGES_A_FOLDER = new Set(['add_file', 'add_subdirectory', 'delete_child', 'delete', 'write', 'append', 'writesecurity', 'chown']);
 
+// The same as stored: those rights, and the generic ones for every right and
+// for writing (LIST_CHANGES_A_FOLDER in src/runtime/query-plan.c).
+const STORED_CHANGES_A_FOLDER = 0x4 | 0x10 | 0x20 | 0x40 | 0x1000 | 0x2000 | (1 << 21) | (1 << 23);
+
+/** A folder, or a file that is not a link, and where given the device and number it must have. */
+interface Listed { path: string; folder: boolean; dev?: bigint; ino?: bigint }
+
+/**
+ * macOS: the stored entries of each of `items` that was opened, is the one
+ * its device and number give, and whose list a program here read.
+ */
+function storedEntriesOf(items: readonly Listed[]): Map<Listed, string[]> {
+  const read = new Map<Listed, string[]>();
+  const tools = items.length > 0 ? storedTools() : undefined;
+  if (!tools) return read;
+  const fs = require('fs') as typeof import('fs');
+  const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  // The runtime's script takes nine descriptors at most.
+  for (let at = 0; at < items.length; at += 9) {
+    const opened: Array<AccessEntryFile & { item: Listed }> = [];
+    try {
+      for (const item of items.slice(at, at + 9)) {
+        const { path } = item;
+        try {
+          opened.push({ fd: fs.openSync(path, O_RDONLY | O_NOFOLLOW | (item.folder ? O_DIRECTORY : O_NONBLOCK)), path, item });
+        } catch {
+          try {
+            // O_SEARCH: also a folder this account may not read.
+            if (item.folder) opened.push({ fd: fs.openSync(path, 0x40100000 | O_NOFOLLOW), path, item });
+          } catch {
+            // No answer about this one.
+          }
+        }
+      }
+      const lists = opened.length > 0 ? tools.read(opened) : undefined;
+      lists?.forEach((list, index) => {
+        const { fd, item } = opened[index];
+        const { dev, ino } = fs.fstatSync(fd, { bigint: true });
+        if ((item.dev ?? dev) === dev && (item.ino ?? ino) === ino) read.set(item, list.filter(entry => /^[0-9a-f]{48}$/.test(entry)));
+      });
+    } finally {
+      for (const each of opened) closeHere(fs, each.fd);
+    }
+  }
+  return read;
+}
+
+/**
+ * macOS: those of `folders` whose stored list has an entry that allows a
+ * right that changes a folder (`foldersOthersMayChange`).
+ */
+function storedAsChangeable(folders: readonly string[], appliesToItself: boolean): string[] {
+  return [...storedEntriesOf(folders.map(path => ({ path, folder: true })))].filter(([, list]) => list.some(entry => (storedWord(entry, 32) & 0x0f) === 1
+    && !(appliesToItself && (storedWord(entry, 32) & ONLY_INHERIT) !== 0)
+    && (storedWord(entry, 40) & STORED_CHANGES_A_FOLDER) !== 0)).map(([{ path }]) => path);
+}
+
+// The stored generic rights, for every right and for writing, and what both
+// stand for besides reading and running (KAUTH_VNODE_GENERIC_WRITE_BITS in
+// sys/kauth.h), in the words `ls` has for a file's rights.
+const GENERIC_CHANGES = (1 << 21) | (1 << 23);
+const GENERIC_CHANGES_WORDS = 'write,append,delete,delete_child,writeattr,writeextattr,writesecurity';
+
+/**
+ * macOS: `lists`, what `ls` printed for each of `items`, with the generic
+ * rights in it, which `ls` has no word for, given as the rights they stand
+ * for. The stored list is read of an item with an entry `ls` printed rights
+ * for (on a folder one that allows: one that refuses plays no part there); it
+ * has the same entries in the same order. Where nothing reads it, what `ls`
+ * printed stays, and so does an entry without a printed right
+ * (`rightsUnread`). Undefined for an item whose two lists do not match: it
+ * was changed in between, or what an entry names cannot be told.
+ */
+function withGenericRights(items: readonly Listed[], lists: ReadonlyArray<string[] | undefined>): Array<string[] | undefined> {
+  const stored = storedEntriesOf(items.filter(({ folder }, index) => lists[index]?.some(entry => {
+    const read = kindAndWords(entry);
+    return read && !rightsUnread(entry) && !read.words.includes('only_inherit') && (!folder || read.kind === 'allow');
+  })));
+  return items.map((item, index) => {
+    const list = lists[index];
+    const own = stored.get(item);
+    const changes = own?.map(entry => (storedWord(entry, 40) & GENERIC_CHANGES) !== 0);
+    if (!list || !own || !changes!.includes(true)) return list;
+    if (own.length !== list.length || own.some((entry, at) => kindAndWords(list[at])?.kind !== ({ 1: 'allow', 2: 'deny' } as Record<number, string>)[storedWord(entry, 32) & 0x0f])) return undefined;
+    return list.map((entry, at) => (changes![at] && !rightsUnread(entry) ? `${entry},${GENERIC_CHANGES_WORDS}` : entry));
+  });
+}
+
 /**
  * macOS: the folders among these that an entry lets an account change, or
  * `undefined` when that cannot be told. An entry leaves a folder's mode as
@@ -839,21 +927,30 @@ const CHANGES_A_FOLDER = new Set(['add_file', 'add_subdirectory', 'delete_child'
  * (`only_inherit`) counts too, since the folders and files a save makes in
  * the folder get it; with `appliesToItself` it does not, as the runtime
  * library reads a list for what the folder lets others do to it
- * (list_allows in src/runtime/query-plan.c).
+ * (list_allows in src/runtime/query-plan.c). `ls` has no word for a generic
+ * right, so a folder with an entry it prints as allowing only other rights
+ * is judged by its stored list as well.
  */
 export function foldersOthersMayChange(folders: readonly string[], appliesToItself = false): string[] | undefined {
   const tools = folderTools();
   if (!tools || folders.length === 0) return [];
-  // Folders are listed by their names: they are not opened for this.
+  // One start of `ls` lists all of them, by their names.
   const read = tools.readsByDescriptor ? undefined : tools.read(folders.map(folder => ({ fd: -1, path: folder })));
-  return read?.flatMap((entries, index) => (entries.some(entry => {
-    const rights = kindAndWords(entry);
+  if (!read) return undefined;
+  const allowsOther: string[] = [];
+  const changeable = new Set(folders.filter((folder, index) => {
+    const allowing = read[index].filter(entry => {
+      const rights = kindAndWords(entry);
+      return !rights || (rights.kind === 'allow' && !(appliesToItself && rights.words.includes('only_inherit')));
+    });
     // An entry this does not read counts, and so does one that allows
     // rights `ls` does not print.
-    if (!rights) return true;
-    return rights.kind === 'allow' && !(appliesToItself && rights.words.includes('only_inherit'))
-      && (rightsUnread(entry) || rights.words.some(right => CHANGES_A_FOLDER.has(right)));
-  }) ? [folders[index]] : []));
+    if (allowing.some(entry => rightsUnread(entry) || kindAndWords(entry)!.words.some(right => CHANGES_A_FOLDER.has(right)))) return true;
+    if (allowing.length > 0) allowsOther.push(folder);
+    return false;
+  }));
+  for (const folder of storedAsChangeable(allowsOther, appliesToItself)) changeable.add(folder);
+  return folders.filter(folder => changeable.has(folder));
 }
 
 // What lets an account change what a file holds, or give itself that.
@@ -862,18 +959,20 @@ const CHANGES_A_FILE = new Set(['write', 'append', 'writesecurity', 'chown']);
 /**
  * macOS: whether an entry lets an account change `file`, as
  * foldersOthersMayChange reads a folder's (any account, an entry this does
- * not read counting); false where that cannot be told. Elsewhere false: on
- * Linux an entry that lets another account write shows in the group bits.
+ * not read counting, and a generic right as what it stands for); false where
+ * that cannot be told. Elsewhere false: on Linux an entry that lets another
+ * account write shows in the group bits.
  */
 export function othersMayWriteFile(file: string): boolean {
   const tools = folderTools();
   if (!tools || tools.readsByDescriptor || process.platform !== 'darwin') return false;
-  const entries = tools.read([{ fd: -1, path: file }])?.[0];
-  return entries?.some(entry => {
+  const lets = (entries: readonly string[] | undefined): boolean => entries?.some(entry => {
     const rights = kindAndWords(entry);
     if (!rights) return true;
     return rights.kind === 'allow' && (rightsUnread(entry) || rights.words.some(right => CHANGES_A_FILE.has(right)));
   }) ?? false;
+  const printed = tools.read([{ fd: -1, path: file }])?.[0];
+  return lets(printed) || lets(withGenericRights([{ path: file, folder: false }], [printed])[0]);
 }
 
 /** Said once: on Linux, no program here could read a database's access list. */
@@ -900,10 +999,11 @@ export const listNotRead = { said: false };
  * is allowed. For each right that changes a file, the first entry that names
  * the account or a group it is in, and that right, decides it. An entry
  * whose name this cannot place counts where it refuses and not where it
- * allows. Where no entry allows a change, the mode decides, unless an entry
- * refused writing or appending. A list that gives no answer, asked three
- * times, allows nothing, and the mode does not decide either: the list may
- * refuse the account.
+ * allows. A generic right, which `ls` does not print, counts as the rights it
+ * stands for (`withGenericRights`). Where no entry allows a change, the mode
+ * decides, unless an entry refused writing or appending. A list that gives no
+ * answer, asked three times, allows nothing, and the mode does not decide
+ * either: the list may refuse the account.
  *
  * Whether the account is in a group gets no answer where a program fails
  * three times (`groupMembership`); then the account may be in either class,
@@ -1028,6 +1128,7 @@ export function mayChangeFile(databasePath: string, database: import('fs').Stats
       if (!entries && !isDatabase()) return false;
       if (entries && !entries.some(unnamed)) break;
     }
+    [entries] = withGenericRights([{ path: at, folder: false, dev: BigInt(database.dev), ino: BigInt(database.ino) }], [entries && [...entries]]);
     // A list that gave no answer may refuse the account: nothing is allowed.
     if (!entries) return false;
     const settled = new Map<string, 'allow' | 'deny'>();
@@ -1275,9 +1376,10 @@ export function keepAccessEntries(
  * them more: such a save writes into the file, which keeps them. False where
  * the programs are turned off (`accessEntryTools.use` null), off Linux, and
  * where the file cannot be opened or is not that file (the save's own checks
- * go by those).
+ * go by those). With `orShown`, for an export, also where `ls` says that it
+ * has some that nothing here reads.
  */
-export function entriesUnknown(fs: EntryFs, target: { path: string; dev: bigint; ino: bigint }): boolean {
+export function entriesUnknown(fs: EntryFs, target: { path: string; dev: bigint; ino: bigint }, orShown = false): boolean {
   if (process.platform !== 'linux' || !linuxTools || fileTools()[0] !== linuxTools) return false;
   let fd = -1;
   try {
@@ -1296,7 +1398,8 @@ export function entriesUnknown(fs: EntryFs, target: { path: string; dev: bigint;
       }
     }
   }
-  return entriesShownByLs(fs, target) === undefined;
+  const shown = entriesShownByLs(fs, target);
+  return shown === undefined || (orShown && shown);
 }
 
 /**
@@ -1680,8 +1783,10 @@ function oldOwnerAndGroupByIds(fs: EntryFs, target: { path: string; dev: bigint;
  * are kept. Where the entries cannot be read or set, the new file is left
  * as it would be without this; where no program could read them, the log
  * says so once. On an NFSv4 mount, where the list of the file it replaces
- * was not given, its mode gives no account but its owner access, and the
- * log says so for each such export. Answers as `keepAccessEntries`.
+ * was not given, and on Linux, where `ls` says that the file has entries
+ * that no program could read, its mode gives no account but its owner
+ * access, and the log says so for each such export. Answers as
+ * `keepAccessEntries`.
  */
 export const keepAccessEntriesQuietly: (
   fs: EntryFs,
@@ -1730,6 +1835,11 @@ export const keepAccessEntriesQuietly: (
         // and no more for other accounts than entries that refused them gave.
         return left.other === undefined ? left.group : left;
       }
+    }
+    // Linux, as for a save (`keepAccessEntries`): the mode's group bits can be the mask of entries that refuse more.
+    if (all[0] === linuxTools && entriesShownByLs(fs, target)) {
+      console.warn("[SQLite Explorer] The file an export replaced has access-control entries that could not be read, so the export's file gives no account but its owner access.");
+      return { group: 0, other: 0 };
     }
     if (all.length > 0 && !exportEntriesUnseen.said) {
       exportEntriesUnseen.said = true;
@@ -2549,12 +2659,13 @@ function linuxEntries(lines: readonly string[]): LinuxEntry[] | undefined {
  * The list of each of `items` (folders, or files that are not links), read
  * through descriptors by programs that read that way, each checked to be
  * the one its device and number give; undefined for each where nothing read
- * it. On macOS `ls` reads by name (`listedByLs`).
+ * it. On macOS `ls` reads by name (`listedByLs`), and the generic rights it
+ * does not print come from the stored list (`withGenericRights`).
  */
 function entryListsOf(items: ReadonlyArray<{ path: string; dev: bigint; ino: bigint; folder: boolean }>): Array<string[] | undefined> {
   const tools = folderTools();
   // macOS: `ls`, told what each path must lead to, whatever reads lists for a
-  // save: what it prints is what this reads (a stored list's bytes are not).
+  // save: it names the accounts, which a stored list does not.
   if (tools && process.platform === 'darwin') {
     if (items.length === 0) return [];
     // Asked up to three times, a moment apart, as `mayChangeFile` asks.
@@ -2563,7 +2674,7 @@ function entryListsOf(items: ReadonlyArray<{ path: string; dev: bigint; ino: big
       if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ANSWER_RETRY_MS[attempt - 1]);
       read = listedByLs(items.map(item => item.path), items);
     }
-    return items.map((_, index) => read?.[index]);
+    return withGenericRights(items, items.map((_, index) => read?.[index]));
   }
   return linuxListsOf(items);
 }

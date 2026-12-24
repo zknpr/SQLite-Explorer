@@ -328,6 +328,14 @@ describe('demo frame-ancestors policy', () => {
         );
     });
 
+    it('next.config.js leaves the framework unnamed in the headers of every page', async () => {
+        const nextConfig = requireConfig('../../website/next.config.js');
+        assert.strictEqual(nextConfig.poweredByHeader, false);
+        // Control: the headers the site sets itself are still set for every page.
+        const everyPage = (await nextConfig.headers()).find((rule: { source: string }) => rule.source === '/:path*');
+        assert.ok(everyPage.headers.some((header: { key: string }) => header.key === 'X-Content-Type-Options'));
+    });
+
     it('vercel.json stays in lockstep with next.config.js', () => {
         const vercelConfig = JSON.parse(
             readFileSync(new URL('../../website/vercel.json', import.meta.url), 'utf8')

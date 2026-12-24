@@ -62,6 +62,7 @@ import {
 } from './engine/wasm/WasmDatabaseEngine';
 import { createChunkedReadCache } from './chunked-read-cache';
 import { startKeepingByteOrderMarks } from './sqljs-text-decoder';
+import { SQLJS_SETTINGS } from './sqljs-functions';
 import { resolvePagedExactCountMaxFileBytes } from './paged-count';
 import { Transfer } from './rpc';
 import { EDIT_METHODS_WITHOUT_LIMIT } from './edit-limit';
@@ -125,7 +126,7 @@ async function loadWasmModule(
   const loadEngine = (await import('../../vendor/sql.js/sql-wasm.js')).default;
 
   // Configure WASM loading
-  const engineConfig: Record<string, unknown> = {};
+  const engineConfig: Record<string, unknown> = { ...SQLJS_SETTINGS };
   if (config.wasmBinary && config.wasmBinary.byteLength > 0) {
     engineConfig.wasmBinary = config.wasmBinary;
   } else if (config.resourceMap?.['sqlite3.wasm']) {

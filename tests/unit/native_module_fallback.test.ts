@@ -499,9 +499,9 @@ describe('engine choice for virtual-table modules the native build lacks', { ski
   });
 
   it('keeps an FTS4 file on native when the WebAssembly engine cannot load its schema', async () => {
-    // reverse() is a function only sql.js has, and there it is not
-    // deterministic, so the WebAssembly build refuses a schema that indexes
-    // it. The native build does not know the function and loads the schema.
+    // median() is a function only the WebAssembly engine has, and there it is
+    // an aggregate, so that engine refuses a schema that indexes it. The
+    // native build does not know the function and loads the schema.
     // Such a schema fails on the first statement that reads it, not when the
     // file is opened, and then every statement fails. Native lists the tables
     // and reads the ordinary ones.
@@ -511,8 +511,8 @@ describe('engine choice for virtual-table modules the native build lacks', { ski
     `);
     const writer = new DatabaseSync(file);
     try {
-      writer.function('reverse', { deterministic: true }, (value: unknown) => [...String(value)].reverse().join(''));
-      writer.exec('CREATE INDEX measures_rev ON measures(reverse(x));');
+      writer.function('median', { deterministic: true }, (value: unknown) => Number(value));
+      writer.exec('CREATE INDEX measures_median ON measures(median(x));');
     } finally {
       writer.close();
     }
@@ -521,7 +521,7 @@ describe('engine choice for virtual-table modules the native build lacks', { ski
       const logged = moduleLines(lines, file);
       assert.strictEqual(logged.length, 1, lines.join('\n'));
       assert.match(logged[0], /table "docs_fts" uses fts4, which the native SQLite engine does not include/);
-      assert.match(logged[0], /The WebAssembly engine could not load its schema \(.*non-deterministic functions prohibited in index expressions.*\)/);
+      assert.match(logged[0], /The WebAssembly engine could not load its schema \(.*misuse of aggregate function median.*\)/);
       assert.match(logged[0], /stays on the native engine and those tables will not open/);
     };
     const { bundle, engine, connection, lines } = await openThroughFactory(file);

@@ -173,7 +173,7 @@ The packages are not signed with a publisher identity yet, so macOS and Windows 
 | `sqliteExplorer.defaultPageSize` | `5000` | Rows per page |
 | `sqliteExplorer.instantCommit` | `never` | Auto-save strategy (`always`, `never`, `remote-only`) |
 | `sqliteExplorer.doubleClickBehavior` | `inline` | Cell double-click action (`inline`, `modal`, `vscode`) |
-| `sqliteExplorer.fileOperations` | `native` | Blob save/upload method (`native`, `web`) |
+| `sqliteExplorer.fileOperations` | `native` | Blob save/upload method (`native`, `web`). VS Code on the desktop always saves through its own dialog |
 | `sqliteExplorer.queryTimeout` | `30000` | Query timeout in ms (prevents runaway queries) |
 | `sqliteExplorer.maxUndoMemory` | `52428800` | Max undo history memory in bytes (default 50MB) |
 

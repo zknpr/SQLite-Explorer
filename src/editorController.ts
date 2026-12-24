@@ -42,12 +42,13 @@ const PendingDocumentOpens = new Map<string, { uri: vsc.Uri; document: Promise<D
  * folder the resolved path is in, and the file the prompt names besides it.
  * A folder lookup that fails here is made once more; one that fails again
  * leaves its part out, and the destination then counts as changed after the
- * prompt (assertConfirmedDestination).
+ * prompt (assertConfirmedDestination). A browser window whose extension host
+ * runs on Node has the same local files, so it is held to the same.
  */
 async function resolveBeforeConfirming(
   destination: vsc.Uri
 ): Promise<{ resolved?: string; folder?: string; resolvedFolder?: string; elsewhere?: string; looks?: FolderLooks } | undefined> {
-  if (import.meta.env?.VSCODE_BROWSER_EXT || destination.scheme !== 'file' || uiKindToString(vsc.env.uiKind) === 'web') return undefined;
+  if (import.meta.env?.VSCODE_BROWSER_EXT || destination.scheme !== 'file') return undefined;
   const fs = (await import('fs')).promises;
   const path = require('node:path') as typeof import('node:path');
   const chosenFolder = path.dirname(destination.fsPath);
@@ -118,7 +119,7 @@ async function findSaveAsDestinations(
   const targets = new Set<DatabaseDocument>();
   const exact = DocumentRegistry.get(key) ?? await PendingDocumentOpens.get(key)?.document;
   if (exact) targets.add(exact);
-  if (destination.scheme !== 'file' || uiKindToString(vsc.env.uiKind) === 'web') return { targets: [...targets], writeUri: destination };
+  if (import.meta.env?.VSCODE_BROWSER_EXT || destination.scheme !== 'file') return { targets: [...targets], writeUri: destination };
 
   const { realpath } = (await import('fs')).promises;
   const canonicalPath = async (uri: vsc.Uri): Promise<string | undefined> => {
@@ -556,10 +557,10 @@ export class DatabaseViewerProvider extends Disposable implements vsc.CustomRead
       [cspUtil.styleSrc]: [webview.cspSource, `'nonce-${nonce}'`],
       [cspUtil.imgSrc]: [webview.cspSource, cspUtil.data, cspUtil.blob],
       [cspUtil.fontSrc]: [webview.cspSource],
-      // Oversized media uses asWebviewUri for a 0600 Stage-B file. PDFs are
-      // additionally rendered in an empty-sandbox iframe in the inspector.
-      [cspUtil.frameSrc]: [webview.cspSource],
-      [cspUtil.childSrc]: [webview.cspSource, cspUtil.blob],
+      // The viewer creates no frame and no worker: a PDF is a download.
+      [cspUtil.frameSrc]: [cspUtil.none],
+      [cspUtil.childSrc]: [cspUtil.none],
+      // Oversized media uses asWebviewUri for a 0600 Stage-B file.
       [cspUtil.mediaSrc]: [webview.cspSource, cspUtil.blob],
     };
 
@@ -584,6 +585,12 @@ export class DatabaseViewerProvider extends Disposable implements vsc.CustomRead
     // that fails to register the configuration still reports the real default.
     const defaultPageSize = config.get<number>('defaultPageSize', 5000);
 
+    // Only a number is a sidebar width, whatever was stored.
+    const storedWidth = (key: string) => {
+      const width = this.context.globalState.get(key);
+      return typeof width === 'number' ? String(width) : undefined;
+    };
+
     // Build environment data for webview
     const vscodeEnv = {
       webviewId,
@@ -591,8 +598,8 @@ export class DatabaseViewerProvider extends Disposable implements vsc.CustomRead
       uriScheme, appHost, appName, extensionUrl,
       uiKind: uiKindToString(uiKind),
       firstInstall: doTry(() => new Date(this.context.globalState.get<number>(FirstInstallMs) ?? Date.now()).toISOString(), 'Failed to parse first install date'),
-      sidebarLeft: this.context.globalState.get<number>(SidebarLeft)?.toString(),
-      sidebarRight: this.context.globalState.get<number>(SidebarRight)?.toString(),
+      sidebarLeft: storedWidth(SidebarLeft),
+      sidebarRight: storedWidth(SidebarRight),
       panelVisible: toBoolString(webviewPanel.visible),
       panelActive: toBoolString(webviewPanel.active),
       copilotActive: toBoolString(vsc.extensions.getExtension(CopilotChatId)?.isActive || IsCursorIDE),
@@ -602,11 +609,11 @@ export class DatabaseViewerProvider extends Disposable implements vsc.CustomRead
       defaultPageSize: defaultPageSize.toString(),
     } satisfies VSCODE_ENV;
 
-    // Replace placeholders in HTML template
+    // Replace placeholders in HTML template. The functions insert each value as it is.
     const preparedHtml = html
-      .replace('<html lang="en"', `<html lang="${lang}"`)
-      .replace(/<!--NONCE-->/g, nonce)
-      .replace(/<!--HEAD-->/g, `
+      .replace('<html lang="en"', () => `<html lang="${lang}"`)
+      .replace(/<!--NONCE-->/g, () => nonce)
+      .replace(/<!--HEAD-->/g, () => `
         <meta http-equiv="Content-Security-Policy" content="${cspStr}">
         <meta name="color-scheme" content="${themeToCss(vsc.window.activeColorTheme)}">
         <meta id="vscode-env" ${toDatasetAttrs(vscodeEnv)}>
@@ -828,7 +835,8 @@ export function registerEditorProvider(
       outputChannel,
       verified,
       accessToken,
-      readOnly,
+      // The viewer's documents are read-only too, also in a cell's own tab.
+      !enableReadWrite,
       cellMaterializer
     ), CUSTOM_EDITOR_METHODS),
     {

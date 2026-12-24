@@ -790,6 +790,8 @@ static void opened_file_identity(sqlite3_context *context, int argc, sqlite3_val
 #define REFUSED_NOT_RECOVERED 7
 /* It lets an account change it that may not change the database. */
 #define REFUSED_WRITERS 8
+/* A name SQLite looks up that is not in the folder of a database this process has opened, or is a link there. */
+#define REFUSED_ELSEWHERE 9
 
 /* The last refusal, for sqlite_explorer_refused_file(). */
 static char refused_name[1024];
@@ -826,10 +828,12 @@ static void note_refusal(int reason, const char *name, const char *suffix) {
 /* sqlite_explorer_refused_file(): "<reason> <name>" of the last file beside a
  * database the VFS did not use (1 another account's, 2 another file's name
  * too, 3 not a regular file, 4 a link, 5 not checked, 6 a file this process
- * holds locks on under another name, 7 a journal a copy would recover from
- * that the extension host does not let SQLite recover from, or that another
- * process has open to write, 8 a file that lets an account change it that may
- * not change the database), or NULL; then forgotten. */
+ * holds locks on under another name, 7 a journal a save's lock or copy would
+ * recover from that the extension host does not let SQLite recover from, that
+ * is not the one it judged, or that another process has open to write, 8 a
+ * file that lets an account change it that may not change the database, 9 on
+ * Windows a name SQLite looks up that is in another folder than the databases
+ * open or is a link), or NULL; then forgotten. */
 static void refused_file(sqlite3_context *context, int argc, sqlite3_value **argv) {
     (void) argc; (void) argv;
     if (folder_lock) sqlite3_mutex_enter(folder_lock);
@@ -955,6 +959,8 @@ struct folder_database {
      * file beside it gives, and the file it opened (exclusive_beside). */
     const char *given;
     sqlite3_file *file;
+    /* Whether SQLite recovers it only from the journal judged for it (journal_judged). */
+    int judged;
 #if defined(__linux__)
     /* The security descriptor of a file this account made beside it on an
      * SMB volume, learned for this open of it (smb_refused), or 0. */
@@ -1305,14 +1311,39 @@ static int output_stat(const char *path, opened_file_stat *stats) {
 /* The unix VFS's "stat" before this VFS replaced it. */
 static path_stat_call real_stat;
 
+/* The database, by the name SQLite gave its open, whose journal or log the
+ * unix VFS is opening (open_beside_file); under folder_lock. */
+static const char *beside_given;
+static int still_open(const struct folder_database *entry, opened_file_stat *stats);
+
 /* The unix VFS's "stat" while this VFS is registered: an output and its
  * directory are looked at through what is kept (SQLite reads the mode a new
  * journal gets from the database's file, and whether that file was moved, by
- * name). */
+ * name). For a journal or log being opened that file is the database SQLite
+ * has open, through its descriptor: the mode and owner are that database's. */
 static int folder_stat_call(const char *path, opened_file_stat *stats) {
     int rc;
     if (folder_output_count && (rc = output_stat(path, stats)) != -2) return rc;
-    return real_stat(path, stats);
+    if ((rc = real_stat(path, stats)) != 0) return rc;
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    for (int index = 0; beside_given && index < folder_database_room; index++) {
+        opened_file_stat own;
+        if (folder_databases[index].given == beside_given && still_open(&folder_databases[index], &own)) *stats = own;
+    }
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return rc;
+}
+
+/* The unix VFS's xOpen of the file `name`, by its opened name: a journal or log with folder_stat_call told its database. */
+static int open_beside_file(sqlite3_vfs *vfs, sqlite3_filename name, const char *opened, sqlite3_file *file, int flags, int *out) {
+    int rc;
+    if (!name || !(flags & (SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_WAL))) return folder_base->xOpen(vfs, opened, file, flags, out);
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    beside_given = sqlite3_filename_database(name);
+    rc = folder_base->xOpen(vfs, opened, file, flags, out);
+    beside_given = 0;
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return rc;
 }
 
 /* The unix VFS's "fchown" before this VFS replaced it. */
@@ -2022,6 +2053,7 @@ static int record_database(const char *name, const char *opened, sqlite3_file *f
         entry->descriptor = fd;
         entry->given = name;
         entry->file = file;
+        entry->judged = 0;
         /* A name SQLite gave an open of a database since closed is no longer that file's. */
         for (int index = 0; index < folder_database_room; index++) {
             if (index != slot && folder_databases[index].given == name) folder_databases[index].given = 0;
@@ -2720,7 +2752,7 @@ static int open_log(sqlite3_vfs *vfs, sqlite3_filename name, const char *opened,
                 }
                 if (replace_and_say(name, 0, opened, (sqlite3_uint64) stats.st_dev, (sqlite3_uint64) stats.st_ino,
                         (sqlite3_uint64) stats.st_uid)) {
-                    rc = folder_base->xOpen(vfs, opened, file, flags, out);
+                    rc = open_beside_file(vfs, name, opened, file, flags, out);
                     reason = rc == SQLITE_OK ? beside_refusal(descriptor_of(file), opened, database, 0) : 0;
                 } else if (rc == SQLITE_OK) {
                     rc = SQLITE_CANTOPEN;
@@ -2749,6 +2781,108 @@ static int open_log(sqlite3_vfs *vfs, sqlite3_filename name, const char *opened,
     return rc;
 }
 
+/*
+ * What a save judged at the name of the journal beside the database it locks
+ * or copies into (natives/write-lock.js, right before SQLite's first read of
+ * that database): the file there by its device, number and size, and the bytes
+ * it ends in, with the record that names a super-journal where it has one; and
+ * that super-journal's bare name where none was there. SQLite recovers that
+ * database from that file only, told by the descriptor SQLite opened to
+ * recover from it, and that super-journal stays missing for SQLite. A record
+ * whose super-journal was not missing is not recovered from.
+ */
+static struct {
+    int found, length;
+    sqlite3_uint64 device, inode, size;
+    unsigned char *ending;
+    char *missing;
+    /* Whether the journal SQLite opened last to recover from is such a database's (not_as_judged). */
+    int recovering;
+} judged_journal;
+
+/* sqlite_explorer_journal_judged(device, number, size, ending, missing): what
+ * was judged, for the databases open now; the first three are decimal text,
+ * NULL where no file was at the name, and missing is NULL where the record
+ * names no missing super-journal. */
+static void journal_judged(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    const unsigned char *ending = sqlite3_value_blob(argv[3]);
+    const char *missing = (const char *) sqlite3_value_text(argv[4]);
+    int length = ending ? sqlite3_value_bytes(argv[3]) : 0;
+    opened_file_stat stats;
+    (void) argc;
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    sqlite3_free(judged_journal.ending);
+    sqlite3_free(judged_journal.missing);
+    judged_journal.ending = length ? sqlite3_malloc(length) : 0;
+    judged_journal.missing = missing ? copy_text(missing) : 0;
+    judged_journal.length = judged_journal.ending ? length : 0;
+    for (int at = 0; at < judged_journal.length; at++) judged_journal.ending[at] = ending[at];
+    judged_journal.found = decimal_text(argv[0], &judged_journal.device) && decimal_text(argv[1], &judged_journal.inode)
+        && decimal_text(argv[2], &judged_journal.size);
+    for (int index = 0; index < folder_database_room; index++) {
+        folder_databases[index].judged = still_open(&folder_databases[index], &stats);
+    }
+    judged_journal.recovering = 0;
+    if ((length && !judged_journal.ending) || (missing && !judged_journal.missing)) sqlite3_result_error_nomem(context);
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+}
+
+/* Whether the journal open at fd, from which SQLite is to recover the database
+ * it opened by the name `database`, is another than the one judged for it. */
+static int not_as_judged(int fd, const char *database) {
+    static const unsigned char magic[8] = { 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 };
+    fd_stat_call fd_stat = (fd_stat_call) base_call("fstat");
+    const unsigned char *record;
+    unsigned char *tail = 0;
+    opened_file_stat stats;
+    int judged = 0, other = 1, length;
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    for (int index = 0; index < folder_database_room; index++) {
+        if (folder_databases[index].given == database && folder_databases[index].judged) judged = 1;
+    }
+    judged_journal.recovering = judged;
+    length = judged_journal.length;
+    if (judged && judged_journal.found && fd_stat && fd_stat(fd, &stats) == 0
+        && (sqlite3_uint64) stats.st_dev == judged_journal.device && (sqlite3_uint64) stats.st_ino == judged_journal.inode
+        && (sqlite3_uint64) OUTPUT_SIZE(stats) == judged_journal.size && (sqlite3_uint64) length <= judged_journal.size
+        && (length >= 16 || judged_journal.size <= 16) && (!length || (tail = sqlite3_malloc(length)) != 0)
+        && (!length || read_whole(fd, tail, length, (long long) judged_journal.size - length))) {
+        other = 0;
+        for (int at = 0; at < length; at++) if (tail[at] != judged_journal.ending[at]) other = 1;
+        /* A record: a length that is not 0 and fits in the file before it, a checksum, SQLite's magic. */
+        record = length >= 16 && !judged_journal.missing ? tail + length - 16 : 0;
+        if (record && big32(record) != 0 && big32(record) <= judged_journal.size - 16) {
+            int same = 1;
+            for (int at = 0; at < 8; at++) if (record[8 + at] != magic[at]) same = 0;
+            if (same) other = 1;
+        }
+    }
+    sqlite3_free(tail);
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return judged && other;
+}
+
+/* Whether name, of length bytes, is the super-journal judged missing. */
+static int judged_missing(const char *name, int length) {
+    int size = 0, same;
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    while (judged_journal.missing && judged_journal.missing[size]) size++;
+    same = size && length > size && name[length - size - 1] == '/' && same_text(name + length - size, judged_journal.missing);
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return same;
+}
+
+/* Whether name, of length bytes, is a super-journal's, as SQLite names one ("-mj"
+ * and nine hexadecimal digits at its end), looked for to recover from the journal judged:
+ * none but the one judged missing is, whatever the record says by now. */
+static int super_journal_not_judged(const char *name, int length) {
+    int recovering;
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    recovering = judged_journal.recovering;
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return recovering && length >= 12 && name[length - 12] == '-' && name[length - 11] == 'm' && name[length - 10] == 'j';
+}
+
 static int folder_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *file, int flags, int *out) {
     const char *opened = in_folder(name);
     int rc, reason;
@@ -2762,13 +2896,13 @@ static int folder_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *fi
         file->pMethods = 0;
         return SQLITE_CANTOPEN;
     }
-    rc = folder_base->xOpen(vfs, opened, file, flags, out);
+    rc = open_beside_file(vfs, name, opened, file, flags, out);
     if (!name || !(flags & (SQLITE_OPEN_MAIN_DB | BESIDE_KINDS))) return rc;
     if (flags & SQLITE_OPEN_WAL) return open_log(vfs, name, opened, file, flags, out, rc);
     if (rc != SQLITE_OK) {
         /* A journal opened to write: a link or another account's empty file there is replaced. */
         if ((flags & SQLITE_OPEN_MAIN_JOURNAL) && (flags & SQLITE_OPEN_CREATE) && replace_unopened(name, opened)) {
-            rc = folder_base->xOpen(vfs, opened, file, flags, out);
+            rc = open_beside_file(vfs, name, opened, file, flags, out);
         }
         if (rc != SQLITE_OK) {
             /* The unix VFS opens these without following a link. */
@@ -2801,10 +2935,13 @@ static int folder_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *fi
                 note_refusal(reason, name, 0);
                 return SQLITE_CANTOPEN;
             }
-            if ((rc = folder_base->xOpen(vfs, opened, file, flags, out)) != SQLITE_OK) return rc;
+            if ((rc = open_beside_file(vfs, name, opened, file, flags, out)) != SQLITE_OK) return rc;
             reason = beside_refusal(descriptor_of(file), opened, sqlite3_filename_database(name), 0);
         }
     }
+    /* Opened to recover from it (pagerSharedLock). */
+    if (!reason && (flags & SQLITE_OPEN_MAIN_JOURNAL) && (flags & SQLITE_OPEN_READWRITE) && !(flags & SQLITE_OPEN_CREATE)
+        && not_as_judged(descriptor_of(file), sqlite3_filename_database(name))) reason = REFUSED_NOT_RECOVERED;
     if (reason) {
         note_refusal(reason, name, 0);
         if (file->pMethods) file->pMethods->xClose(file);
@@ -4138,6 +4275,15 @@ static int folder_access(sqlite3_vfs *vfs, const char *name, int flags, int *out
         opened_file_stat stats;
         int length = 0;
         while (name[length]) length++;
+        /* Nor is there a super-journal that was missing when the journal naming it was judged. */
+        if (judged_missing(name, length)) {
+            *out = 0;
+            return SQLITE_OK;
+        }
+        if (super_journal_not_judged(name, length)) {
+            note_refusal(REFUSED_NOT_RECOVERED, name, 0);
+            return SQLITE_CANTOPEN;
+        }
         if (length > 8 && same_text(name + length - 8, "-journal") && link_stat
             && link_stat(in_folder(name), &stats) == 0 && (stats.st_mode & 0170000) == 0120000) {
             *out = 0;
@@ -4189,6 +4335,8 @@ static int register_beside_functions(sqlite3 *db) {
         SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, output_done, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_peek", 3,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, peek_file, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_journal_judged", 5,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, journal_judged, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_beside_list_missed", 0,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, beside_list_missed, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_beside_rights_missed", 0,
@@ -4770,7 +4918,8 @@ static int static_kind(const unsigned char *account) {
 /*
  * Whether sid is one every member of account (of kind) carries in a session
  * on this machine (on a remote volume, in a session the server sees), as
- * this table gives it; an account counts as one that may sign in each way:
+ * this table gives it; an account counts as one that may sign in each way
+ * (but see by_a_right):
  *
  *   account              itself  Everyone  Auth. Users  NETWORK  INTERACTIVE and the other ways
  *   user                 yes     yes       yes          yes      yes (no on a remote volume)
@@ -4820,11 +4969,23 @@ static int carried(const unsigned char *sid, const unsigned char *account, int k
 }
 
 /*
+ * Whether sid, which account of kind carries, is the group of a way of
+ * signing in that takes a right not every user has: as a batch job, as a
+ * service, through Remote Desktop. Whether a user has it is not known here,
+ * so a refusal of that group counts for the user, and what the group is let
+ * do does not.
+ */
+static int by_a_right(const unsigned char *sid, int kind) {
+    return (kind == KIND_USER || kind == KIND_GUEST)
+        && (same_sid(sid, sid_batch) || same_sid(sid, sid_service) || same_sid(sid, sid_remote_interactive));
+}
+
+/*
  * Whether the database's list (security), walked in order as Windows walks
  * it, lets every member of account change the database through the SIDs it
  * carries (carried): an entry that refuses one of them takes those rights
- * away unless an earlier entry gave them, an entry that allows one gives
- * those not taken away. 1 only where that gives any of MAY_CHANGE and no
+ * away unless an earlier entry gave them, an entry that allows one, but one
+ * of by_a_right, gives those not taken away. 1 only where that gives any of MAY_CHANGE and no
  * entry that could refuse them names a SID account may or may not be in
  * (another group, or an entry with a condition); otherwise 0, which only
  * says this walk cannot tell. A descriptor without a list lets everyone.
@@ -4854,7 +5015,7 @@ static int carried_lets(const beside_security *security, const unsigned char *ac
         /* 0x08: INHERIT_ONLY_ACE, which does not apply to the file. */
         if ((flags & 0x08) || !rights) continue;
         if (type == 0 /* ACCESS_ALLOWED */) {
-            if (sid_length(sid, size - 8) && carried(sid, account, kind, remote)) granted |= rights & ~refused;
+            if (sid_length(sid, size - 8) && carried(sid, account, kind, remote) && !by_a_right(sid, kind)) granted |= rights & ~refused;
         } else if (type == 1 /* ACCESS_DENIED */ && sid_length(sid, size - 8) && carried(sid, account, kind, remote)) {
             refused |= rights & ~granted;
         } else if (type != 9 /* an allowed entry with a condition gives nothing here */) {
@@ -4972,11 +5133,12 @@ static DWORD WINAPI build_context(LPVOID argument) {
     if (job->kind == KIND_SERVICE) job->known = 1;
     else job->kind = looked_up_kind(job->sid, &job->known);
     /* The groups every session of the account carries (carried): added, as a
-     * context built from the account omits the groups of a logon. */
+     * context built from the account omits the groups of a logon; those of
+     * by_a_right for the entries that refuse them only. */
     for (int kind = 0; kind < (job->remote ? REMOTE_LOGON_KINDS : LOGON_KINDS); kind++) {
         if (!carried(logon_kinds[kind], job->sid, job->kind, job->remote)) continue;
         logons[count].Sid = (PSID) logon_kinds[kind];
-        logons[count++].Attributes = SE_GROUP_ENABLED;
+        logons[count++].Attributes = by_a_right(logon_kinds[kind], job->kind) ? SE_GROUP_USE_FOR_DENY_ONLY : SE_GROUP_ENABLED;
     }
     /* For a service account, the rest of what its sessions carry (service_carries). */
     for (int at = 0; job->kind == KIND_SERVICE && at < SERVICE_CARRIES; at++) {
@@ -5791,6 +5953,10 @@ static char *copy_database;
 static volatile LONG recovery_thread;
 static DWORD recovery_error;
 
+/* Set for a thread while it opens a super-journal, or a journal one lists
+ * (beside_open): a link at that name is then opened as itself, and refused. */
+static DWORD opened_as_itself = TLS_OUT_OF_INDEXES;
+
 static const unsigned char journal_magic[8] = { 0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7 };
 
 /* Whether the length bytes at text are UTF-8 that a decoder reads back as the same bytes. */
@@ -5934,21 +6100,22 @@ static int missing_super_journal(const char *name, unsigned long length, const c
  * Whether the journal open at handle, beside the database whose whole name is
  * database, holds what the extension host does not let SQLite recover from
  * (assertJournalRecoverable and superJournalRecordBeside in
- * src/pagedWritableSave.ts): a first byte that is not 0 and, in its last 16
- * bytes, a length that is not 0 and fits in the file before them and SQLite's
- * magic, unless the name before them is at most 4096 bytes of UTF-8 and names
- * a super-journal missing from the database's folder (missing_super_journal).
+ * src/pagedWritableSave.ts): in its last 16 bytes, a length that is not 0 and
+ * fits in the file before them and SQLite's magic, unless the name before
+ * them is at most 4096 bytes of UTF-8 and names a super-journal missing from
+ * the database's folder (missing_super_journal). The record decides whatever
+ * the file's first byte is by now: SQLite, which found it to be recovered
+ * from at an open before this one, reads the record all the same.
  * The record's checksum is not read. A file that cannot be read up to its
  * record holds none; a name that cannot be read is refused.
  */
 static int recovery_refused(HANDLE handle, const char *database) {
     LARGE_INTEGER size;
-    unsigned char first = 0, tail[16];
+    unsigned char tail[16];
     unsigned long length;
     char *name;
     int refused = 1;
     if (!GetFileSizeEx(handle, &size) || size.QuadPart <= 16) return 0;
-    if (!read_at(handle, 0, &first, 1) || first == 0) return 0;
     if (!read_at(handle, (sqlite3_uint64) size.QuadPart - 16, tail, 16)) return 0;
     length = big32(tail);
     if (length == 0 || (LONGLONG) length > size.QuadPart - 16) return 0;
@@ -5975,7 +6142,9 @@ static int beside_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *fi
         recovery_error = 0;
         InterlockedExchange(&recovery_thread, (LONG) GetCurrentThreadId());
     }
+    if (flags & SQLITE_OPEN_SUPER_JOURNAL) TlsSetValue(opened_as_itself, (void *) 1);
     rc = beside_base->xOpen(vfs, name, file, flags, out);
+    if (flags & SQLITE_OPEN_SUPER_JOURNAL) TlsSetValue(opened_as_itself, 0);
     if (recovering) InterlockedExchange(&recovery_thread, 0);
     if (!name || !(flags & (SQLITE_OPEN_MAIN_DB | BESIDE_KINDS))) return rc;
     if (rc != SQLITE_OK) {
@@ -6032,6 +6201,58 @@ static int beside_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *fi
     note_refusal(reason, name, 0);
     close_unused(file);
     return SQLITE_CANTOPEN;
+}
+
+/* path after its "\\?\", or a network path from its server's name on. */
+static const char *after_prefix(const char *path, int *network) {
+    *network = starts_with(path, "\\\\?\\UNC\\");
+    if (*network) return path + 8;
+    if (starts_with(path, "\\\\?\\")) return path + 4;
+    *network = win32_separator(path[0]) && win32_separator(path[1]);
+    return *network ? path + 2 : path;
+}
+
+/* The length of path up to its last separator and with it; 0 without one. */
+static int folder_length(const char *path) {
+    int length = 0;
+    for (int at = 0; path[at]; at++) if (win32_separator(path[at])) length = at + 1;
+    return length;
+}
+
+/*
+ * What name is to the databases opened through this VFS: 2, the journal or
+ * log of one; 1, another name in the folder of one, whichever the case of its
+ * letters and the separator before the name; 0, neither.
+ */
+static int beside_known(const char *name) {
+    int network, its_network, known = 0;
+    const char *plain = after_prefix(name, &network);
+    int folder = folder_length(plain);
+    if (folder_lock) sqlite3_mutex_enter(folder_lock);
+    for (int slot = 0; slot < beside_database_room && known < 2; slot++) {
+        const char *database = beside_databases[slot].name, *its;
+        int length = 0;
+        if (!database) continue;
+        while (database[length]) length++;
+        its = after_prefix(database, &its_network);
+        if (starts_with(name, database) && (same_text(name + length, "-journal") || same_text(name + length, "-wal"))) known = 2;
+        else if (folder && folder == folder_length(its) && network == its_network && sqlite3_strnicmp(plain, its, folder - 1) == 0) known = 1;
+    }
+    if (folder_lock) sqlite3_mutex_leave(folder_lock);
+    return known;
+}
+
+/*
+ * SQLite looks up the journal and the log of a database, the super-journal a
+ * journal's record names and the journals a super-journal lists. Each belongs
+ * in the folder of a database opened through this VFS, and none is a link:
+ * another name is not looked up, and the statement that met it fails.
+ */
+static int beside_access(sqlite3_vfs *vfs, const char *name, int flags, int *out) {
+    int known = name && flags == SQLITE_ACCESS_EXISTS ? beside_known(name) : 2;
+    if (known == 2 || (known == 1 && !name_is_link(name))) return beside_base->xAccess(vfs, name, flags, out);
+    note_refusal(REFUSED_ELSEWHERE, name, 0);
+    return SQLITE_IOERR_ACCESS;
 }
 
 /* Whether database is the whole name of a database open through this VFS. */
@@ -6166,6 +6387,7 @@ static HANDLE WINAPI beside_create_file(LPCWSTR path, DWORD access, DWORD share,
     int recovering = recovery_thread != 0 && (DWORD) recovery_thread == GetCurrentThreadId();
     HANDLE handle;
     if (recovering) share &= ~(DWORD) FILE_SHARE_WRITE;
+    if (TlsGetValue(opened_as_itself)) how |= FILE_FLAG_OPEN_REPARSE_POINT;
     handle = create_beside(path, access, share, attributes, disposition, how, template_file, &replaced);
     if (recovering && handle == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
@@ -6185,6 +6407,7 @@ static void register_beside_vfs(void) {
     real_create_file = (create_file_call) base->xGetSystemCall(base, "CreateFileW");
     security_of = (nt_security_call) (sqlite3_syscall_ptr) GetProcAddress(ntdll, "NtQuerySecurityObject");
     if (!real_create_file || !security_of) return;
+    if (opened_as_itself == TLS_OUT_OF_INDEXES && (opened_as_itself = TlsAlloc()) == TLS_OUT_OF_INDEXES) return;
     /* A build without mutexes hands an extension none, and runs one thread. */
     folder_lock = sqlite3_api->mutex_alloc ? sqlite3_mutex_alloc(SQLITE_MUTEX_FAST) : 0;
     authz_lock = sqlite3_api->mutex_alloc ? sqlite3_mutex_alloc(SQLITE_MUTEX_FAST) : 0;
@@ -6198,7 +6421,7 @@ static void register_beside_vfs(void) {
     beside_vfs.pAppData = base->pAppData;
     beside_vfs.xOpen = beside_open;
     beside_vfs.xDelete = base->xDelete;
-    beside_vfs.xAccess = base->xAccess;
+    beside_vfs.xAccess = beside_access;
     beside_vfs.xFullPathname = base->xFullPathname;
     beside_vfs.xDlOpen = base->xDlOpen;
     beside_vfs.xDlError = base->xDlError;

@@ -11,7 +11,7 @@
  */
 
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { isTrustedViewerMessage } from './messageGuard';
+import { isTrustedViewerMessage, isViewerWorkerMethod } from './messageGuard';
 import {
   createDemoExtensionSettings,
   updateDemoExtensionSetting
@@ -511,7 +511,17 @@ export function useViewerSession() {
         return;
       }
 
-      // Forward all other calls to worker
+      if (!isViewerWorkerMethod(targetMethod)) {
+        postIframeRpcResponse(event.source, viewerOrigin, {
+          kind: 'response',
+          messageId,
+          success: false,
+          errorMessage: `Unknown method: ${String(targetMethod)}`
+        });
+        return;
+      }
+
+      // Forward the viewer's other calls to the worker
       let previewController: AbortController | undefined;
       if (targetMethod === 'previewViewDefinition') {
         activePreviewController.current?.abort();
@@ -519,7 +529,7 @@ export function useViewerSession() {
         activePreviewController.current = previewController;
       }
       callWorker(
-        targetMethod as string,
+        targetMethod,
         deserializedPayload,
         previewController?.signal
       )

@@ -791,6 +791,10 @@ suite('SQLite Explorer desktop extension-host matrix', () => {
         assert.equal(state.referenceCount, 1);
         assert.equal(state.engineKind, backend);
         assert.equal(state.workerDisposeRequested, false);
+        // The viewer's page asks for the schema only once it has taken the host's answers to two calls before.
+        await waitFor('the schema request of the viewer page', () => outputLines().find(line => (
+          line.includes(`[${path.basename(fixture.uri.fsPath)}] Fetching schema`)
+        )));
 
         await closeCustomTab(fixture.uri, viewTypes[0]);
         await waitFor('registry removal after editor close', async () => (

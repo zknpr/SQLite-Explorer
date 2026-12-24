@@ -174,8 +174,8 @@ describe('which files beside a database its own SQLite may use on Windows', () =
     // Users may write the database (a shared database), and every account that signs in is in Users through INTERACTIVE and Authenticated Users.
     lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;BU)`, [DB + '-wal']: fileOf(OTHER) }, USERS_MEMBERS);
     assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(OTHER)), []);
-    // As Everyone, Authenticated Users and each way of signing in may: no members are read for those.
-    for (const group of ['WD', 'AU', 'IU', 'S-1-5-3', 'SU', 'NU']) {
+    // As Everyone, Authenticated Users and each way of signing in any user has may: no members are read for those.
+    for (const group of ['WD', 'AU', 'IU', 'NU', 'S-1-2-0', 'S-1-2-1']) {
       lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;${group})`, [DB + '-wal']: fileOf(OTHER) });
       assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(OTHER)), [], group);
     }
@@ -191,6 +191,32 @@ describe('which files beside a database its own SQLite may use on Windows', () =
     // A refusal after what an earlier entry gave takes nothing away, as Windows reads a list.
     lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;BU)(D;;FW;;;${OTHER})`, [DB + '-wal']: fileOf(OTHER) }, USERS_MEMBERS);
     assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(OTHER)), []);
+  });
+
+  it('counts signing in as a batch job, as a service or through Remote Desktop, which takes a right not every user has, only where the database\'s list refuses it', () => {
+    const GUEST = 'S-1-5-21-1111-2222-3333-501';
+    for (const way of ['S-1-5-3', 'SU', 'S-1-5-14']) {
+      for (const account of [OTHER, GUEST]) {
+        lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;${way})`, [DB + '-wal']: fileOf(account) });
+        assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(account)), [{ path: DB + '-wal', reason: 'owner' }], `${account} beside a database ${way} may change`);
+        // Nor through a group of this machine that holds it.
+        const GROUP = 'S-1-5-21-1111-2222-3333-1100';
+        const sid = way === 'SU' ? 'S-1-5-6' : way;
+        lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;${GROUP})`, [DB + '-wal']: fileOf(account) }, { [GROUP]: [{ sid, group: true }] });
+        assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(account)), [{ path: DB + '-wal', reason: 'owner' }], `${account} beside a database a group with ${way} may change`);
+      }
+      // A refusal of it comes before what every signed-in account is let do.
+      lists({ [DB]: `${OWN_DB}(D;;FW;;;${way})(A;;FW;;;AU)`, [DB + '-wal']: fileOf(OTHER) });
+      assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(OTHER)), [{ path: DB + '-wal', reason: 'owner' }], `a refusal of ${way}`);
+      // The group itself, and SERVICE for the accounts whose every session has it.
+      const own = `O:${ME}G:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;${ME})`;
+      lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;${way})`, [DB + '-wal']: `${own}(A;ID;0x1301bf;;;${way})` });
+      assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(ME)), [], way);
+    }
+    for (const service of ['S-1-5-19', 'S-1-5-20']) {
+      lists({ [DB]: `${OWN_DB}(A;;0x1301bf;;;SU)`, [DB + '-wal']: fileOf(service) });
+      assert.deepEqual(windowsBesideFileRefusals(DB, besideOf(service)), [], service);
+    }
   });
 
   it('uses a file of an account in a group of this machine the database\'s list lets change it, and refuses one of an account not in it', () => {

@@ -11,11 +11,11 @@ import { othersMayWrite } from '../../src/folderAccess';
 import { adoptRuntimeKnowledge, firstStartSettled, runtimeWriteLock, startRuntimeInBackground, stopRuntimeInBackground } from '../../src/runtimeWriteLock';
 import { noRuntime, standIn, withRuntime } from './helpers/save-lock';
 import { createDatabaseEngine } from '../../src/core/sqlite-db';
-import { writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
+import { assertRenamersMayWrite, writePagedWritableOverlayToFile } from '../../src/pagedWritableSave';
 import { fileCreationMask } from '../../src/pagedWritableSave';
 import { nativeBinaryPathFor } from '../../src/nativeRuntime';
 import { clearEntries, entriesForOther as sharedWith, handDownToOther as handDown, madeAsBefore, NO_REAL_ENTRIES, onDiskImage, onMadeBare, OTHER_ACCOUNT as other, shareWithOther as share } from './helpers/access-entries';
-import { accessEntryTools, entriesUnknown, nfs4Lists, exportAllowsNotKept, readTwice, exportEntriesUnseen, linuxTools, folderHasOnlyItsMode, foldersOthersMayChange, handedDownEntries, handsDownAsItsFolder, keepAccessEntries, keepAccessEntriesQuietly, dropEntriesQuietly, macStoredListTools, plainEntriesOnly, type AccessEntryFile, type AccessEntryTools, letsInMoreThan, withoutEntries, handsDownMoreThan, volumeKinds, type VolumeKind } from '../../src/posixAccessEntries';
+import { accessEntryTools, entriesUnknown, nfs4Lists, exportAllowsNotKept, readTwice, exportEntriesUnseen, linuxTools, folderHasOnlyItsMode, foldersOthersMayChange, handedDownEntries, handsDownAsItsFolder, keepAccessEntries, keepAccessEntriesQuietly, dropEntriesQuietly, macStoredListTools, plainEntriesOnly, type AccessEntryFile, type AccessEntryTools, letsInMoreThan, withoutEntries, handsDownMoreThan, volumeKinds, type VolumeKind, besideWriters, databaseLets, mayChangeFile, renamersOnTheWay } from '../../src/posixAccessEntries';
 
 async function withScratchDirectory(run: (directory: string) => Promise<void>): Promise<void> {
   // Spelled as a save resolves it (fs.realpath.native): on Windows the temporary folder's path can differ in the case of its letters.
@@ -2604,13 +2604,48 @@ describe('the stored list of a file that a save replaces, copied through descrip
     }
   });
 
+  it('makes its snapshot in no folder with an entry stored as letting an account change it, whatever `ls` prints', async () => {
+    const nobody = 'ffffeeeeddddccccbbbbaaaafffffffe';
+    // Each allows listing. The control allows no more; the others also a generic write, every right, or that write only for what is made there.
+    for (const [stored, beside] of [['0100000002000000', true], ['0100000002008000', false], ['0100000002002000', false], ['6101000002008000', false]] as const) {
+      for (const stage of [false, true]) {
+        await withScratchDirectory(async (directory) => {
+          const folder = path.join(directory, 'folder');
+          await fs.promises.mkdir(folder);
+          const targetPath = path.join(folder, 'database.db');
+          await fs.promises.writeFile(targetPath, 'old database bytes', { mode: 0o600 });
+          const held = fs.openSync(folder, 'r');
+          try {
+            assert.strictEqual(macStoredListTools!.write(held, [nobody + stored]), true);
+          } finally {
+            fs.closeSync(held);
+          }
+          const candidates: string[] = [];
+          const log: string[] = [];
+
+          await writeDatabaseSnapshotAtomically(fs, undefined, targetPath, async (candidate, mode) => {
+            candidates.push(candidate);
+            await engine(stage)(candidate, mode);
+          }, undefined, (_level, message) => { log.push(message); }, undefined, undefined, stage);
+
+          const what = `${stored}${stage ? ', another program' : ''}`;
+          assert.strictEqual(await fs.promises.readFile(targetPath, 'utf8'), 'new database bytes', what);
+          assert.deepStrictEqual(candidates.map((candidate) => candidate.startsWith(`${folder}/`)), [beside], what);
+          assert.deepStrictEqual(lettingIn(targetPath), [], what);
+          assert.deepStrictEqual(log, [], what);
+          assert.deepStrictEqual(await fs.promises.readdir(folder), ['database.db'], what);
+        });
+      }
+    }
+  });
+
   it('takes the entries off its own directory before it reads them, also one that refuses this account their reading', async (t) => {
     // Entries added once it is made need a right its folder hands it: where no program makes it with nothing handed down.
     madeAsBefore(t);
-    // As stored: an entry for nobody that allows reading, searching and a generic write, only for what is
-    // made in the folder; and the same entry as a directory made there gets it.
-    const handedGeneric = 'ffffeeeeddddccccbbbbaaaafffffffe610100000a008000';
-    const inherited = 'ffffeeeeddddccccbbbbaaaafffffffe710000000a008000';
+    // As stored: an entry for nobody that allows reading, searching and a generic read, only for what is
+    // made in the folder, which it lets no account change; and the same entry as a directory made there gets it.
+    const handedGeneric = 'ffffeeeeddddccccbbbbaaaafffffffe610100000a000001';
+    const inherited = 'ffffeeeeddddccccbbbbaaaafffffffe710000000a000001';
     for (const [refusal, stage] of [[undefined, false], [undefined, true], ['taken back', false], ['taken back', true], ['kept', false], ['mode', false], ['mode', true]] as const) {
       await withScratchDirectory(async (directory) => {
         const folder = path.join(directory, 'folder');
@@ -2913,9 +2948,9 @@ describe('the stored list of a file that a save replaces, copied through descrip
   });
 
   it('keeps a save\'s copy free of its folder\'s entries on every volume that keeps lists, and saves as before on those that keep none', async (t) => {
-    // As stored: an entry for nobody that allows reading, searching and a generic write, only for what is made in the
-    // folder; and one that refuses nobody reading, for files made in it.
-    const handedGeneric = 'ffffeeeeddddccccbbbbaaaafffffffe610100000a008000';
+    // As stored: an entry for nobody that allows reading, searching and a generic read, only for what is made in the
+    // folder, which it lets no account change; and one that refuses nobody reading, for files made in it.
+    const handedGeneric = 'ffffeeeeddddccccbbbbaaaafffffffe610100000a000001';
     const refusesFiles = 'ffffeeeeddddccccbbbbaaaafffffffe2200000002000000';
     const missing: string[] = [];
     for (const [kind, owners, keepsLists] of [['HFS+J', true, true], ['HFS+J', false, true], ['MS-DOS FAT32', undefined, false], ['ExFAT', undefined, false]] as const) {
@@ -3776,6 +3811,169 @@ describe('the programs that read entries, given no folder\'s path', () => {
       assert.deepStrictEqual(foldersOthersMayChange([path.join(directory, 'link', 'project'), path.join(directory, 'link')]), []);
     });
   });
+
+  for (const by of ['the bundled runtime', 'the system Ruby'] as const) {
+    const runtime = nativeBinaryPathFor(path.resolve(__dirname, '..', '..'));
+    const skip = process.platform !== 'darwin' ? 'macOS lists' : by === 'the bundled runtime' && (runtime === null || !fs.existsSync(runtime)) ? 'no bundled runtime here' : false;
+    it(`counts a folder whose stored entry holds a generic right beside those \`ls\` prints, read by ${by} (macOS)`, { skip }, async (t) => {
+      const was = runtimeWriteLock.binary;
+      t.after(() => { runtimeWriteLock.binary = was; });
+      runtimeWriteLock.binary = by === 'the bundled runtime' ? runtime : null;
+      accessEntryTools.use = undefined;
+      const nobody = 'ffffeeeeddddccccbbbbaaaafffffffe';
+      await withScratchDirectory(async (directory) => {
+        const made = (name: string, stored: string): string => {
+          const folder = path.join(directory, name);
+          fs.mkdirSync(folder, { mode: 0o755 });
+          const fd = fs.openSync(folder, 'r');
+          try {
+            assert.strictEqual(macStoredListTools!.write(fd, [stored]), true);
+          } finally {
+            fs.closeSync(fd);
+          }
+          // Printed as listing the folder and no more.
+          assert.match(execFileSync('/bin/ls', ['-lde', folder], { encoding: 'utf8' }), /\n 0: user:nobody allow list(,file_inherit,directory_inherit,only_inherit)?\n$/);
+          return folder;
+        };
+        const above = othersCanRenameIn(fs, directory);
+        // Allows (1) listing (0x2), and with it writing (1 << 23) or every right (1 << 21).
+        const write = made('write', `${nobody}0100000002008000`);
+        const all = made('all', `${nobody}0100000002002000`);
+        // The control: listing alone.
+        const lists = made('lists', `${nobody}0100000002000000`);
+        // Only handed down.
+        const handed = made('handed', `${nobody}6101000002008000`);
+        const folders = [write, lists, all, handed];
+        assert.deepStrictEqual(foldersOthersMayChange(folders), [write, all, handed]);
+        assert.deepStrictEqual(foldersOthersMayChange(folders, true), [write, all]);
+        assert.strictEqual(othersCanRenameIn(fs, write), above ?? write);
+        assert.strictEqual(othersCanRenameIn(fs, lists), above);
+
+        // More folders than one start takes.
+        const many = Array.from({ length: 10 }, (_none, index) => made(`lists-${index}`, `${nobody}0100000002000000`));
+        const asked = recorded(t, () => foldersOthersMayChange([...many, all]));
+        assert.deepStrictEqual(asked.value, [all]);
+        const reader = by === 'the bundled runtime' ? runtime : '/usr/bin/ruby';
+        assert.deepStrictEqual(asked.starts.map(start => start.program).filter(program => program !== '/bin/ls'), [reader, reader]);
+
+        // Folders with no entry that allows anything: `ls` alone is started.
+        const plain = path.join(directory, 'plain');
+        fs.mkdirSync(plain);
+        execFileSync('/bin/chmod', ['+a', 'everyone deny delete', plain]);
+        const { value, starts } = recorded(t, () => foldersOthersMayChange([plain]));
+        assert.deepStrictEqual([value, starts.map(start => start.program)], [[], ['/bin/ls']]);
+      });
+    });
+  }
+
+  for (const by of ['the bundled runtime', 'the system Ruby'] as const) {
+    const runtime = nativeBinaryPathFor(path.resolve(__dirname, '..', '..'));
+    const skip = process.platform !== 'darwin' ? 'macOS lists' : by === 'the bundled runtime' && (runtime === null || !fs.existsSync(runtime)) ? 'no bundled runtime here' : false;
+    const nobody = 'ffffeeeeddddccccbbbbaaaafffffffe';
+    const everyone = 'abcdefabcdefabcdefabcdef0000000c';
+    const uid = 4294967294;
+    const setUp = (t: import('node:test').TestContext): void => {
+      const was = runtimeWriteLock.binary;
+      t.after(() => { runtimeWriteLock.binary = was; });
+      runtimeWriteLock.binary = by === 'the bundled runtime' ? runtime : null;
+      accessEntryTools.use = undefined;
+    };
+    const give = (file: string, stored: string[]): string => {
+      const fd = fs.openSync(file, 'r');
+      try {
+        assert.strictEqual(macStoredListTools!.write(fd, stored), true);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return file;
+    };
+
+    it(`names the account of a stored entry whose generic right lets it rename on the way to a database, read by ${by} (macOS)`, { skip }, async (t) => {
+      setUp(t);
+      await withScratchDirectory(async (directory) => {
+        const holding = (name: string, stored: string[]): { folder: string; database: string } => {
+          const folder = path.join(directory, name);
+          fs.mkdirSync(folder, { mode: 0o755 });
+          const database = path.join(folder, 'database.db');
+          fs.writeFileSync(database, '', { mode: 0o600 });
+          return { folder: give(folder, stored), database };
+        };
+        const named = ({ folder, database }: { folder: string; database: string }) => [...new Set(renamersOnTheWay(database, false).filter(each => each.folder === folder).map(each => JSON.stringify(each.who)))];
+        const account = JSON.stringify({ uid });
+        // Allows (1) listing (0x2), and with it writing (1 << 23) or every right (1 << 21).
+        const write = holding('write', [`${nobody}0100000002008000`]);
+        assert.deepStrictEqual(named(write), [account]);
+        assert.deepStrictEqual(named(holding('all', [`${nobody}0100000002002000`])), [account]);
+        // Among others: everyone refused removal, an id no account has and everyone allowed listing.
+        const several = [`${everyone}0200000010000000`, `${'11111111222233334444555566667777'}0100000002000000`, `${nobody}0100000002008000`, `${everyone}0100000002000000`];
+        assert.deepStrictEqual(named(holding('several', several)), [account]);
+        // The controls: a write only handed down, and a refusal; listing alone is below.
+        assert.deepStrictEqual(named(holding('handed', [`${nobody}6101000002008000`])), []);
+        const refuses = holding('refuses', [`${nobody}0200000002008000`]);
+        const { value, starts } = recorded(t, () => named(refuses));
+        assert.deepStrictEqual([value, [...new Set(starts.map(start => start.program))]], [[], ['/bin/ls']]);
+
+        // On the name itself: a journal it may remove.
+        const beside = holding('beside', []);
+        fs.writeFileSync(`${beside.database}-journal`, '', { mode: 0o600 });
+        assert.deepStrictEqual(named(beside), []);
+        give(`${beside.database}-journal`, [`${nobody}0100000002008000`]);
+        assert.deepStrictEqual(named(beside), [account]);
+
+        // Refused where that account may not write the database, and not where it may.
+        assert.throws(() => assertRenamersMayWrite(write.database, false), /^Error: Accounts that can rename files in .* cannot write this database\. /);
+        give(write.database, [`${nobody}0100000002008000`]);
+        assertRenamersMayWrite(write.database, false);
+        const lists = holding('lists', [`${nobody}0100000002000000`]);
+        assert.deepStrictEqual(named(lists), []);
+        assertRenamersMayWrite(lists.database, false);
+
+        // A list that changed between the two readings gives no answer: it counts for every account.
+        const stored = macStoredListTools!.read.bind(macStoredListTools);
+        const changed = t.mock.method(macStoredListTools!, 'read', (files: AccessEntryFile[]) => stored(files)?.map(list => [...list, ...list]));
+        assert.deepStrictEqual(named(write), [JSON.stringify({ everyone: true })]);
+        changed.mock.restore();
+        // Where nothing reads the stored list, what `ls` prints decides.
+        accessEntryTools.storedLists = false;
+        assert.deepStrictEqual(named(write), []);
+      });
+    });
+
+    it(`takes a generic right in a file's stored list as the rights it stands for, read by ${by} (macOS)`, { skip }, async (t) => {
+      setUp(t);
+      await withScratchDirectory(async (directory) => {
+        // Of nobody: may it change the file, by the account and by the entry; and may everyone.
+        for (const [about, mode, stored, account, entry, all] of [
+          ['allows reading', 0o644, `${nobody}0100000002000000`, false, false, false],
+          ['allows reading and a generic write', 0o644, `${nobody}0100000002008000`, true, true, false],
+          ['allows reading and every right', 0o644, `${nobody}0100000002002000`, true, true, false],
+          ['refuses running', 0o666, `${nobody}0200000008000000`, true, false, true],
+          ['refuses running and a generic write', 0o666, `${nobody}0200000008008000`, false, false, false],
+          ['refuses everyone running and a generic write', 0o666, `${everyone}0200000008008000`, false, false, false]
+        ] as const) {
+          const file = path.join(directory, `${about}.db`);
+          fs.writeFileSync(file, '');
+          fs.chmodSync(file, mode);
+          give(file, [stored]);
+          const stats = fs.statSync(file);
+          assert.strictEqual(mayChangeFile(file, stats, uid), account, about);
+          assert.strictEqual(othersMayWrite(0o600, file), entry, about);
+          const lets = databaseLets(file, stats);
+          assert.deepStrictEqual([lets({ uid }), lets({ everyone: true })], [account, all], about);
+        }
+        // Beside a database without a list, one that lets an account change the journal's own list.
+        const database = path.join(directory, 'plain.db');
+        fs.writeFileSync(database, '', { mode: 0o600 });
+        const journal = `${database}-journal`;
+        fs.writeFileSync(journal, '', { mode: 0o600 });
+        const writers = () => besideWriters(journal, fs.lstatSync(journal, { bigint: true }), database, fs.statSync(database));
+        give(journal, [`${nobody}0100000002000000`]);
+        assert.deepStrictEqual(writers(), []);
+        give(journal, [`${nobody}0100000002008000`]);
+        assert.deepStrictEqual(writers(), [{ entry: 'user:nobody', beyond: true }]);
+      });
+    });
+  }
 
   it('has no answer about the folders on the way to a file when a folder `ls` read is not the one its path leads to (macOS)', { skip: process.platform === 'darwin' ? false : 'macOS lists' }, async (t) => {
     await withScratchDirectory(async (directory) => {

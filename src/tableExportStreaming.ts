@@ -76,6 +76,8 @@ const EXPORT_SPOOL_ROW_BYTES_COLUMN = '__export_row_bytes';
 export interface AsyncExportSink {
   /** Resolves only after the sink has accepted this emission. */
   write(chunk: string): Promise<void>;
+  /** Told after each row how many there have been. */
+  rows?(count: number): void;
 }
 
 export interface ExportCancellation {
@@ -121,7 +123,7 @@ function assertNotCancelled(cancellation?: ExportCancellation): void {
   if (cancellation?.isCancellationRequested) throw cancellationError();
 }
 
-function bindCancellationSignal(cancellation?: ExportCancellation): {
+export function bindCancellationSignal(cancellation?: ExportCancellation): {
   signal: AbortSignal | undefined;
   dispose(): void;
 } {
@@ -1180,7 +1182,7 @@ async function* readUnstableSpoolRows(
         if (primaryError !== undefined) {
           throw new AggregateError(
             [primaryError, cleanupError],
-            `View export failed and temporary spool ${spoolTable} could not be removed`
+            `View export failed and temporary spool ${spoolTable} could not be removed: ${primaryError instanceof Error ? primaryError.message : String(primaryError)}`
           );
         }
         throw cleanupError;
@@ -1847,6 +1849,7 @@ async function writeCsvRows(
       }
     }
     rowCount++;
+    sink.rows?.(rowCount);
     if (out !== sink) {
       // The first row ends here; the text it still holds passes the guard whole.
       text = guardCsvInnerLines(lines, text, true);
@@ -1889,6 +1892,7 @@ async function writeJsonRows(
     }
     text += '\n  }';
     rowCount++;
+    sink.rows?.(rowCount);
     if (text.length >= EXPORT_TEXT_BATCH_UNITS) {
       await emit(sink, text, cancellation);
       text = '';
@@ -1929,6 +1933,7 @@ async function writeSqlRows(
     }
     text += ');';
     rowCount++;
+    sink.rows?.(rowCount);
     if (text.length >= EXPORT_TEXT_BATCH_UNITS) {
       await emit(sink, text, cancellation);
       text = '';

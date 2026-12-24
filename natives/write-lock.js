@@ -30,7 +30,11 @@
  *   their path (JournalSeen in src/pagedWritableSave.ts). Right before
  *   SQLite's first read the files at those names in the folder held are
  *   compared with it (asJudged); where they differ, answer 2 is {"error",
- *   "errno": null, "besideChanged": true} and nothing is read.
+ *   "errno": null, "besideChanged": true} and nothing is read. SQLite then
+ *   recovers from the journal judged only (recoverOnlyJudged): where it opens
+ *   another to recover from, answer 2 is the same. So it is on Windows where a
+ *   journal beside the file names a super-journal outside the file's folder
+ *   (beside_access in src/runtime/query-plan.c).
  * - The host then writes "lock" (or ends its input to stop here). Answer 2:
  *   {"locked": true, "beside"}, or {"error", "errno"}. SQLite recovers a hot
  *   rollback journal beside the file at this first read, as any connection
@@ -216,6 +220,21 @@ function asJudged(looker, name, judged) {
   return typeof named?.name === 'string' && named.name !== '' && !named.name.includes('/') && sameAsSeen(looker, named.name, named.seen);
 }
 
+/**
+ * Has the runtime library's VFS hold SQLite to `judged`, which asJudged has
+ * just found so, in what it recovers the database from
+ * (sqlite_explorer_journal_judged): the journal's identity and size, its last
+ * bytes as the host read them (the end of a record that names a super-journal
+ * and, read after it, the name before that end), and that super-journal's
+ * name where it is missing.
+ */
+function recoverOnlyJudged(looker, { journal, superJournal }) {
+  const [device, number] = journal === 'absent' ? [null, null] : journal.id.split(':');
+  const ending = Array.isArray(journal.bytes) ? journal.bytes.slice(1).reverse().map(([, hex]) => hex).join('') : '';
+  looker.prepare('SELECT sqlite_explorer_journal_judged(?, ?, ?, unhex(?), ?) AS held')
+    .all(device, number, journal === 'absent' ? null : String(journal.size), ending, superJournal?.seen === 'absent' ? superJournal.name : null);
+}
+
 /** The next command, and the host's judgment written before it (undefined where none was; null where it cannot be read). */
 async function commandAfterJudged() {
   let line = await readLine();
@@ -385,19 +404,23 @@ function declareOwnGroup(connection, ownGroup, privateGroups) {
  * library loaded.
  */
 function besideFailure(error, connection) {
-  if ((Number(error?.errno) & 0xff) !== 14 || !connection) return null;
+  const code = Number(error?.errno) & 0xff;
+  if ((code !== 14 && code !== 10) || !connection) return null;
   let refused;
   try {
     refused = connection.prepare('SELECT sqlite_explorer_refused_file() AS refused').all()[0]?.refused;
   } catch {
     return null;
   }
-  const match = typeof refused === 'string' ? /^([1-8]) (.*)$/s.exec(refused) : null;
-  if (!match) return null;
-  // 7: a journal the copy would recover from that the host does not let SQLite
+  const match = typeof refused === 'string' ? /^([1-9]) (.*)$/s.exec(refused) : null;
+  // 9, on Windows: a name a journal gives outside the database's folder, which
+  // fails the statement with SQLITE_IOERR. As 7.
+  if (!match || (match[1] === '9') !== (code === 10)) return null;
+  // 7: a journal the save's lock or copy would recover from that is not the one
+  // the host judged (recoverOnlyJudged), that the host does not let SQLite
   // recover from, or that another process has open to write. The host tries
   // again, and its own look by path words a refusal (assertJournalRecoverable).
-  if (match[1] === '7') return { error: BESIDE_CHANGED, errno: null, besideChanged: true };
+  if (match[1] === '7' || match[1] === '9') return { error: BESIDE_CHANGED, errno: null, besideChanged: true };
   const reason = [OWNER_REASON, SECOND_NAME_REASON, NOT_FILE_REASON, LINK_REASON, UNCHECKED_REASON, HELD_FILE_REASON, null, WRITERS_REASON][Number(match[1]) - 1];
   return { error: besideMessage(match[2], reason), errno: error.errno, sidecar: true };
 }
@@ -530,6 +553,7 @@ async function main() {
     return;
   }
   try {
+    if (judged !== undefined) recoverOnlyJudged(looker, judged);
     database.exec('PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE');
   } catch (error) {
     await send(besideFailure(error, reader) ?? failure(error));
@@ -606,6 +630,7 @@ async function copy(request) {
     return;
   }
   try {
+    if (judged !== undefined) recoverOnlyJudged(copier, judged);
     const copied = copier.prepare('SELECT sqlite_explorer_copy_from(?) AS copied').all(request.copy)[0]?.copied;
     const rights = rightsMissedBeside(copier);
     // 2: a file SQLite made beside the database during the copy did not get the database's list.

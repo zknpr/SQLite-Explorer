@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import { createEngineFromModule, pendingHeapMove, releasingGrownHeap, WasmDatabaseEngine } from '../../src/core/sqlite-db';
+import { SQLJS_SETTINGS } from '../../src/core/sqljs-functions';
 import { registerWasmPackHeap, wasmHeapRelease, type WasmEngineModule, type WasmPackHeap } from '../../src/core/engine/wasm/WasmDatabaseEngine';
 // @ts-ignore: a build script without type declarations
 import { freshSqlJsGlue } from '../../scripts/lib/fresh-sqljs.mjs';
@@ -26,7 +27,7 @@ const init = bundledInit();
 
 /** A module of its own, as the bundles load one for each call. */
 async function newModule(): Promise<WasmEngineModule> {
-    const module = await init({ wasmBinary: WASM });
+    const module = await init({ ...SQLJS_SETTINGS, wasmBinary: WASM });
     registerWasmPackHeap(module.Database, { module: module as unknown as WasmPackHeap['module'] });
     return module;
 }
@@ -81,7 +82,9 @@ describe('WebAssembly heap after a statement that grew it', () => {
         assert.notEqual(engine.instanceClass(), module);
         assert.ok(engine.heapBytes()! <= wasmHeapRelease.bytes, `heap ${engine.heapBytes()} after the move`);
         assert.ok(engine.heapBytes()! <= small * 2);
-        // The new instance keeps foreign-key enforcement and takes writes.
+        // The new instance has the functions the engine defines on a connection.
+        assert.deepEqual((await ops.executeQuery('SELECT median(id), stdev(id) FROM c'))[0].rows, [[1.5, Math.SQRT1_2]]);
+        // It keeps foreign-key enforcement and takes writes.
         await assert.rejects(() => ops.executeQuery('INSERT INTO c VALUES (3, 9, NULL)'), /FOREIGN KEY/);
         await ops.executeQuery("UPDATE p SET v = 'uno' WHERE id = 1");
         const image = await ops.serializeDatabase();

@@ -156,6 +156,49 @@ it('names the file a linked Save As destination leads to and saves to that file'
     });
 });
 
+it('names and pins the file a linked Save As destination leads to where the window is a browser and the files are on the host', { skip: NO_FILE_SYMLINKS }, async () => {
+    const uiKind = Object.getOwnPropertyDescriptor(mockVscode.env, 'uiKind')!;
+    Object.defineProperty(mockVscode.env, 'uiKind', { value: mockVscode.UIKind.Web, writable: true, configurable: true });
+    try {
+        await withSaveAsScratch('save-as-browser-window-', async ({ directory, prompts, written, expected, whilePrompting, saveAs }) => {
+            const elsewhere = path.join(directory, 'elsewhere');
+            fs.mkdirSync(elsewhere);
+            const target = path.join(elsewhere, 'kept.db'), other = path.join(elsewhere, 'other.db');
+            const link = path.join(directory, 'offered.db'), plain = path.join(directory, 'plain.db');
+            for (const file of [target, other, plain]) fs.writeFileSync(file, path.basename(file));
+            fs.symlinkSync(target, link);
+            let released = 0;
+            DocumentRegistry.set('save-as-browser-window', {
+                uri: mockVscode.Uri.file(target),
+                replaceFromSaveAs: async (write: () => Promise<void>) => { released++; await write(); }
+            } as any);
+            try {
+                // The prompt names the file, the document open there lets go of it, and the writer is held to it.
+                await saveAs(link);
+                assert.deepStrictEqual(prompts, [replacePrompt(leadsElsewhere(target, link))]);
+                assert.deepStrictEqual(written, [target]);
+                assert.deepStrictEqual(expected, [{ path: target, folder: folderOf(target) }]);
+                assert.strictEqual(released, 1);
+                // Leading to another file once it was confirmed: asked again, naming that one.
+                prompts.length = 0; written.length = 0;
+                atPrompts(whilePrompting, () => { fs.unlinkSync(link); fs.symlinkSync(other, link); });
+                await saveAs(link);
+                assert.deepStrictEqual(prompts[1], changedPrompt(leadsElsewhere(other, link)));
+                assert.deepStrictEqual(written, [other]);
+                // Control: a file of its own is asked about once, by its own name, and written there.
+                prompts.length = 0; written.length = 0;
+                await saveAs(plain);
+                assert.deepStrictEqual(prompts, [replacePrompt(mockVscode.Uri.file(plain).fsPath)]);
+                assert.deepStrictEqual(written, [plain]);
+            } finally {
+                DocumentRegistry.delete('save-as-browser-window');
+            }
+        });
+    } finally {
+        Object.defineProperty(mockVscode.env, 'uiKind', uiKind);
+    }
+});
+
 it('holds a linked destination to the folder it leads to when that folder could not be looked up before the prompt', { skip: NO_FILE_SYMLINKS }, async () => {
     await withSaveAsScratch('save-as-resolved-folder-lookup-', async ({ directory, prompts, written, expected, answer, whilePrompting, saveAs }) => {
         const elsewhere = path.join(directory, 'elsewhere');
@@ -673,6 +716,86 @@ function loadBrowserEditorController(supportsWriteMode = true) {
     return scriptModule.exports as typeof import('../../src/editorController');
 }
 
+describe('the page of the viewer', () => {
+    /** The page a panel gets where the settings and the stored values are these. */
+    async function pageWith(settings: Record<string, unknown> = {}, stored: Record<string, unknown> = {}): Promise<string> {
+        const nothing = { dispose() {} };
+        const template = fs.readFileSync(path.resolve(__dirname, '../../core/ui/viewer.html'));
+        const mocks = [
+            mock.method(mockVscode.workspace.fs as any, 'readFile', async () => new Uint8Array(template)),
+            mock.method(mockVscode.workspace as any, 'getConfiguration', () => ({
+                get: (key: string, fallback: unknown) => settings[key] ?? fallback
+            }))
+        ];
+        const theme = Object.getOwnPropertyDescriptor(mockVscode.window, 'activeColorTheme');
+        Object.defineProperty(mockVscode.window, 'activeColorTheme', {
+            value: { kind: mockVscode.ColorThemeKind.Dark }, writable: true, configurable: true
+        });
+        const provider = new DatabaseViewerProvider('sqlite-explorer.view', {
+            extensionUri: mockVscode.Uri.file('/ext'), globalState: { get: (key: string) => stored[key] }
+        } as any, undefined, null, true);
+        const webview = {
+            html: '', options: {}, cspSource: 'https://resources.example',
+            onDidReceiveMessage: () => nothing, asWebviewUri: () => 'https://resources.example/codicon.css',
+            postMessage: async () => true
+        };
+        try {
+            await provider.resolveCustomEditor({
+                uri: mockVscode.Uri.file('/workspace/a.db'), autoCommitEnabled: false,
+                cellEditBehavior: settings.doubleClickBehavior ?? 'inline', setViewerActive() {}
+            } as any, { webview, visible: true, active: true, onDidDispose: () => nothing, onDidChangeViewState: () => nothing } as any, {} as any);
+        } finally {
+            for (const mocked of mocks) mocked.mock.restore();
+            if (theme) Object.defineProperty(mockVscode.window, 'activeColorTheme', theme);
+            else delete (mockVscode.window as any).activeColorTheme;
+        }
+        return webview.html;
+    }
+
+    const environment = /<meta id="vscode-env" ((?:data-[a-z-]+="[^"<>]*" ?)+)>/;
+    /** The page without its environment tag and what differs on every open. */
+    const around = (html: string) => html.replace(environment, '')
+        .replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, 'id');
+    const attribute = (html: string, name: string) => environment.exec(html)?.[1]
+        .match(new RegExp(`data-${name}="([^"]*)"`))?.[1]
+        .replace(/&#(\d+);/g, (_entity, code) => String.fromCharCode(Number(code)));
+
+    it('holds each setting as the text of its own attribute', async () => {
+        const plain = await pageWith({ doubleClickBehavior: 'modal', defaultPageSize: 500 }, { sidebarLeft: 220 });
+        // Control: ordinary values arrive as they are.
+        assert.strictEqual(attribute(plain, 'cell-edit-behavior'), 'modal');
+        assert.strictEqual(attribute(plain, 'default-page-size'), '500');
+        assert.strictEqual(attribute(plain, 'sidebar-left'), '220');
+        assert.ok(plain.includes('script-src https://resources.example'));
+        for (const text of ['$`"><b id="statusText">', "$'<b>", '$&<b>', '$$', '"><b>', '&quot;><b>', '<!--BODY-->']) {
+            for (const [setting, name] of [['doubleClickBehavior', 'cell-edit-behavior'], ['defaultPageSize', 'default-page-size']]) {
+                const page = await pageWith({ [setting]: text });
+                assert.strictEqual(attribute(page, name), text, `${setting} ${text}`);
+                assert.strictEqual(around(page), around(plain), `${setting} ${text}`);
+            }
+        }
+    });
+
+    it('lets the page load no frame and no worker, and its images and media as before', async () => {
+        const policy = /<meta http-equiv="Content-Security-Policy" content="([^"]*)">/.exec(await pageWith())![1];
+        const directives = Object.fromEntries(policy.split(';').map(part => part.trim()).filter(Boolean)
+            .map(part => [part.split(' ')[0], part.split(' ').slice(1)]));
+        assert.deepStrictEqual(directives['frame-src'], ["'none'"]);
+        assert.deepStrictEqual(directives['child-src'], ["'none'"]);
+        assert.deepStrictEqual(directives['img-src'], ['https://resources.example', 'data:', 'blob:']);
+        assert.deepStrictEqual(directives['media-src'], ['https://resources.example', 'blob:']);
+    });
+
+    it('takes only a number for a stored sidebar width', async () => {
+        for (const width of ['$`"><b>', { toString: 1 }, [220]]) {
+            const page = await pageWith({}, { sidebarLeft: width, sidebarRight: width });
+            assert.strictEqual(attribute(page, 'sidebar-left'), undefined);
+            assert.strictEqual(attribute(page, 'sidebar-right'), undefined);
+        }
+        assert.strictEqual(attribute(await pageWith({}, { sidebarLeft: 300.5 }), 'sidebar-left'), '300.5');
+    });
+});
+
 describe('registerEditorProvider', () => {
     type RegisterCall = { viewType: string; provider: unknown; options: unknown };
     let calls: RegisterCall[];
@@ -712,6 +835,7 @@ describe('registerEditorProvider', () => {
         assert.strictEqual(calls.length, 1);
         assert.ok(calls[0].provider instanceof DatabaseViewerProvider);
         assert.ok(!(calls[0].provider instanceof DatabaseEditorProvider));
+        assert.strictEqual((calls[0].provider as { forceReadOnly?: boolean }).forceReadOnly, true);
     });
 
     it('registers DatabaseEditorProvider when verified=true and readOnly=false (write mode enabled)', () => {
@@ -754,7 +878,7 @@ describe('registerEditorProvider', () => {
         assert.match(editorControllerSource, /localResourceRoots:\s*\[codiconsRoot, \.\.\.\(mediaRoot \? \[mediaRoot\] : \[\]\)\]/);
         assert.match(
             editorControllerSource,
-            /\[cspUtil\.frameSrc\]:\s*\[webview\.cspSource\]/
+            /\[cspUtil\.frameSrc\]:\s*\[cspUtil\.none\]/
         );
         assert.match(
             editorControllerSource,

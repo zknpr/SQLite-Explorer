@@ -295,6 +295,65 @@ describe('configured-size WASM refusal custom-document recovery', () => {
     assert.equal(await value(restored), 'saved value');
   });
 
+  it('restores unsaved edits beside deleted rows whose columns are named like the backup\'s markers', async () => {
+    maximumMb = 0;
+    const uri = await fixture('restore-marker-names.db', false);
+    const seed = await engineFor(fs.readFileSync(uri.fsPath));
+    await seed.executeQuery("CREATE TABLE log(__type TEXT, text TEXT); INSERT INTO log VALUES('BigInt', 'x'), ('BigInt', '7'), ('kept', 'row')");
+    fs.writeFileSync(uri.fsPath, await seed.serializeDatabase());
+    const original = await open(uri);
+    await original.hostBridge.updateCell('items', 1, 'name', 'unsaved edit');
+    await original.hostBridge.deleteRows('log', [1, 2]);
+    const backupUri = vscode.Uri.file(path.join(directory, 'marker-names.backup'));
+    await original.backup(backupUri, token);
+    await close(original);
+    const failures = mock.method(vscode.window, 'showErrorMessage', async () => undefined);
+
+    const restored = await open(uri, { ...openContext, backupId: backupUri.toString() });
+
+    assert.equal(failures.mock.callCount(), 0);
+    assert.equal(restored.isReadOnlyMode, false);
+    assert.equal(await value(restored), 'unsaved edit');
+    const log = async () => (await restored.databaseOperations.executeQuery('SELECT __type, text FROM log ORDER BY rowid'))[0].rows;
+    assert.deepEqual(await log(), [['kept', 'row']]);
+    await restored.revert(token);
+    assert.deepEqual(await log(), [['BigInt', 'x'], ['BigInt', '7'], ['kept', 'row']]);
+  });
+
+  it('opens the saved database read-only when its backup cannot be read, says so, and keeps the backup', async () => {
+    maximumMb = 0;
+    const uri = await fixture('unread-backup.db', false);
+    const savedBytes = fs.readFileSync(uri.fsPath);
+    const backupUri = vscode.Uri.file(path.join(directory, 'unread.backup'));
+    const damaged = Buffer.from('{"timeline":[{"label":"Update name","newVal');
+    fs.writeFileSync(backupUri.fsPath, damaged);
+    const failures = mock.method(vscode.window, 'showErrorMessage', async () => undefined);
+
+    const document = await open(uri, { ...openContext, backupId: backupUri.toString() });
+
+    assert.equal(await value(document), 'saved value');
+    assert.equal(document.isReadOnlyMode, true);
+    assert.equal(failures.mock.callCount(), 1);
+    const [message, options] = failures.mock.calls[0].arguments as unknown as [string, { modal: boolean; detail: string }];
+    assert.match(message, /unsaved changes could not be read from their backup/);
+    assert.equal(options.modal, true);
+    assert.match(options.detail, /read-only.*backup is kept/);
+    // Still unsaved: a Save is refused, and the next backup holds the same bytes.
+    assert.equal((await document.getDesktopTestState()).dirty, true);
+    await assert.rejects(document.save(), /read-only/);
+    assert.deepEqual(fs.readFileSync(uri.fsPath), savedBytes);
+    const nextUri = vscode.Uri.file(path.join(directory, 'next.backup'));
+    await document.backup(nextUri, token);
+    assert.deepEqual(fs.readFileSync(nextUri.fsPath), damaged);
+
+    // Reload from Disk discards them once confirmed.
+    const asked = mock.method(vscode.window, 'showWarningMessage', async (...args: unknown[]) => (args as Array<{ value?: boolean }>).find(item => item?.value));
+    await document.reloadFromDisk();
+    assert.equal(asked.mock.callCount(), 1);
+    assert.equal((await document.getDesktopTestState()).dirty, false);
+    assert.equal(await value(document), 'saved value');
+  });
+
   it('notifies once per failed autosave episode and preserves the pending retry and dirty edits', async () => {
     const document = await open(await fixture('autosave.db', false));
     document.autoCommitEnabled = true;

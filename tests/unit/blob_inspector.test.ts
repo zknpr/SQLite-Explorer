@@ -2382,6 +2382,50 @@ describe('BlobInspector oversized containment', () => {
         }
     });
 
+    for (const fixture of [
+        { where: 'the desktop window', env: { dataset: { browserExt: 'false', uiKind: 'desktop' } }, setting: 'web', by: 'host' },
+        { where: 'the desktop window', env: { dataset: { browserExt: 'false', uiKind: 'desktop' } }, setting: 'native', by: 'host' },
+        // The browser saves to the user's own computer, not to the extension's.
+        { where: 'a browser window on a Node host', env: { dataset: { browserExt: 'false', uiKind: 'web' } }, setting: 'web', by: 'browser' },
+        { where: 'a browser window on a Node host', env: { dataset: { browserExt: 'false', uiKind: 'web' } }, setting: 'native', by: 'host' },
+        { where: 'VS Code for the Web', env: { dataset: { browserExt: 'true', uiKind: 'web' } }, setting: 'web', by: 'browser' },
+        { where: 'VS Code for the Web', env: { dataset: { browserExt: 'true', uiKind: 'web' } }, setting: 'native', by: 'host' },
+        { where: 'the web demo', env: null, setting: 'web', by: 'browser' }
+    ]) it(`saves a cell through the ${fixture.by} in ${fixture.where} with fileOperations ${fixture.setting}`, async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { backendApi } = await import(apiModulePath);
+        const originalApi = { getExtensionSettings: backendApi.getExtensionSettings, saveFile: backendApi.saveFile };
+        const saved: unknown[][] = [], downloaded: unknown[][] = [];
+        let refusal: Error | undefined;
+        backendApi.getExtensionSettings = async () => ({ fileOperations: fixture.setting });
+        backendApi.saveFile = async (...args: unknown[]) => { if (refusal) throw refusal; saved.push(args); return { success: true }; };
+        const status = { textContent: '' };
+        (globalThis as any).document = {
+            getElementById: (id: string) => id === 'vscode-env' ? fixture.env : id === 'statusText' ? status : null
+        };
+        const inspector = Object.create(BlobInspector.prototype);
+        Object.assign(inspector, {
+            currentData: Uint8Array.of(1, 2), currentType: { type: 'binary', ext: 'bin' }, currentRowId: 7,
+            currentOversizedMetadata: null, previewGeneration: 1, activeDownload: null,
+            downloadBlob: (data: unknown, filename: unknown) => { downloaded.push([filename, data]); }
+        });
+        try {
+            assert.strictEqual(await inspector.download(), true);
+            const cell = [['blob_7.bin', Uint8Array.of(1, 2)]];
+            assert.deepStrictEqual([saved, downloaded], fixture.by === 'host' ? [cell, []] : [[], cell]);
+            if (fixture.by === 'host') {
+                assert.strictEqual(status.textContent, 'Saved blob_7.bin');
+                // A destination the host refuses is not written, and the viewer says why.
+                refusal = new Error('Choose an export destination outside open database files and their journals.');
+                assert.strictEqual(await inspector.download(), false);
+                assert.match(status.textContent, /Download failed: Choose an export destination outside open database files/);
+                assert.deepStrictEqual([saved, downloaded], [cell, []]);
+            }
+        } finally {
+            Object.assign(backendApi, originalApi);
+        }
+    });
+
     it('opens oversized content from an empty quoted column identifier', async () => {
         const { BlobInspector } = await import(inspectorModulePath);
         const { backendApi } = await import(apiModulePath);

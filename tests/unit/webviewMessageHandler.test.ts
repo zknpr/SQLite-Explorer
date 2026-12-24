@@ -64,55 +64,55 @@ function assertLimitError(
     assert.match(message.content.errorMessage, new RegExp(expected.surface.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 }
 
+/** `target`, counting what is read of it. */
+function countingReads<T extends object>(target: T): { value: T; reads: () => number } {
+    let count = 0;
+    const value = new Proxy(target, {
+        get: (...args) => { count++; return Reflect.get(...args); },
+        ownKeys: (...args) => { count++; return Reflect.ownKeys(...args); },
+        getOwnPropertyDescriptor: (...args) => { count++; return Reflect.getOwnPropertyDescriptor(...args); }
+    });
+    return { value, reads: () => count };
+}
+
 describe('WebviewMessageHandler', () => {
-    for (const legacy of [false, true]) {
-        it(`reports rejected ${legacy ? 'legacy' : 'modern'} response delivery to the pending caller`, async () => {
-            const delivered: unknown[] = [];
-            let attempts = 0;
-            const postMessage = (message: unknown): PromiseLike<boolean> => {
-                attempts++;
-                if (attempts === 1) {
-                    // A lazy thenable makes ignoring the asynchronous rejection
-                    // a deterministic missing-reply failure, not an unhandled rejection.
-                    return {
-                        then(onfulfilled, onrejected) {
-                            return Promise.reject(new TypeError('Response is not JSON-serializable'))
-                                .then(onfulfilled, onrejected);
-                        }
-                    };
-                }
-                delivered.push(message);
-                return Promise.resolve(true);
-            };
-            const handler = new WebviewMessageHandler(postMessage, {
-                ping: () => 'committed result'
-            } as unknown as import('../../src/hostBridge').HostBridge);
-            handler.handleMessage(legacy ? {
-                type: 'rpc-request', method: 'ping', id: 'delivery-failure', args: []
-            } : {
-                channel: 'rpc',
-                content: {
-                    kind: 'invoke', targetMethod: 'ping', messageId: 'delivery-failure', payload: []
-                }
-            });
-            await new Promise(resolve => setTimeout(resolve, 20));
-            assert.strictEqual(attempts, 2, 'a rejected success reply must produce an explicit RPC failure');
-            assert.strictEqual(delivered.length, 1);
-            const failure = delivered[0] as {
-                id?: string;
-                error?: string;
-                content?: { messageId: string; success: boolean; errorMessage: string };
-            };
-            if (legacy) {
-                assert.strictEqual(failure.id, 'delivery-failure');
-                assert.match(failure.error!, /not JSON-serializable/);
-            } else {
-                assert.strictEqual(failure.content?.messageId, 'delivery-failure');
-                assert.strictEqual(failure.content?.success, false);
-                assert.match(failure.content!.errorMessage, /not JSON-serializable/);
+    it('reports rejected response delivery to the pending caller', async () => {
+        const delivered: unknown[] = [];
+        let attempts = 0;
+        const postMessage = (message: unknown): PromiseLike<boolean> => {
+            attempts++;
+            if (attempts === 1) {
+                // A lazy thenable makes ignoring the asynchronous rejection
+                // a deterministic missing-reply failure, not an unhandled rejection.
+                return {
+                    then(onfulfilled, onrejected) {
+                        return Promise.reject(new TypeError('Response is not JSON-serializable'))
+                            .then(onfulfilled, onrejected);
+                    }
+                };
+            }
+            delivered.push(message);
+            return Promise.resolve(true);
+        };
+        const handler = new WebviewMessageHandler(postMessage, {
+            ping: () => 'committed result'
+        } as unknown as import('../../src/hostBridge').HostBridge);
+        handler.handleMessage({
+            channel: 'rpc',
+            content: {
+                kind: 'invoke', targetMethod: 'ping', messageId: 'delivery-failure', payload: []
             }
         });
-    }
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.strictEqual(attempts, 2, 'a rejected success reply must produce an explicit RPC failure');
+        assert.strictEqual(delivered.length, 1);
+        const failure = delivered[0] as {
+            content?: { messageId: string; success: boolean; errorMessage: string };
+        };
+        assert.strictEqual(failure.content?.messageId, 'delivery-failure');
+        assert.strictEqual(failure.content?.success, false);
+        assert.match(failure.content!.errorMessage, /not JSON-serializable/);
+    });
 
     it('preserves own __proto__ keys on webview-to-host arguments', async () => {
         let captured: unknown;
@@ -356,17 +356,16 @@ describe('WebviewMessageHandler', () => {
         assert.strictEqual((await other.promise as { content: { errorMessage: string } }).content.errorMessage, "The folder of 'items.db' is busy");
     });
 
-    it('invokes a legacy RPC method exactly once', () => {
-        const hostBridge = {
-            ping: mock.fn((val: unknown) => val)
-        };
-        let sentMessage: any = null;
-        const postMessage = async (msg: unknown) => {
-            sentMessage = msg;
-            return true;
-        };
-
-        const handler = new WebviewMessageHandler(postMessage, hostBridge as unknown as import('../../src/hostBridge').HostBridge);
+    it('ignores the retired rpc-request envelope', async () => {
+        const ping = mock.fn((value: unknown) => value);
+        const postedMessages: unknown[] = [];
+        const handler = new WebviewMessageHandler(
+            async message => {
+                postedMessages.push(message);
+                return true;
+            },
+            { ping } as unknown as import('../../src/hostBridge').HostBridge
+        );
 
         handler.handleMessage({
             type: 'rpc-request',
@@ -374,18 +373,10 @@ describe('WebviewMessageHandler', () => {
             id: '123',
             args: ['legacy']
         });
+        await new Promise(resolve => setTimeout(resolve, 10));
 
-        return new Promise<void>((resolve) => {
-             setTimeout(() => {
-                assert.deepStrictEqual(sentMessage, {
-                    type: 'rpc-response',
-                    id: '123',
-                    result: 'legacy'
-                });
-                assert.strictEqual(hostBridge.ping.mock.callCount(), 1);
-                resolve();
-             }, 10);
-        });
+        assert.strictEqual(ping.mock.callCount(), 0);
+        assert.deepStrictEqual(postedMessages, []);
     });
 
     it('does not dispatch history-forging fireEditEvent requests', async () => {
@@ -507,31 +498,33 @@ describe('WebviewMessageHandler', () => {
         assert.deepStrictEqual(postedMessages, []);
     });
 
-    it('also denies fireEditEvent through the legacy envelope', async () => {
-        const fireEditEvent = mock.fn();
-        const postedMessages: unknown[] = [];
-        const handler = new WebviewMessageHandler(
-            async message => {
-                postedMessages.push(message);
-                return true;
-            },
-            { fireEditEvent } as unknown as import('../../src/hostBridge').HostBridge
-        );
-
-        handler.handleMessage({
-            type: 'rpc-request',
-            method: 'fireEditEvent',
-            id: 'legacy-forged-history',
-            args: [{}]
-        });
-        await new Promise(resolve => setTimeout(resolve, 0));
-
-        assert.strictEqual(fireEditEvent.mock.callCount(), 0);
-        assert.deepStrictEqual(postedMessages, [{
-            type: 'rpc-response',
-            id: 'legacy-forged-history',
-            error: "Method 'fireEditEvent' not found on hostBridge"
-        }]);
+    it('reads the payload of a call only when the webview may call the method', async () => {
+        const ping = mock.fn((value: unknown) => value);
+        const acquireOutputChannel = mock.fn();
+        const call = async (targetMethod: string) => {
+            const posted = nextPostedMessage();
+            const payload = countingReads([{ nested: [1] }]);
+            new WebviewMessageHandler(
+                posted.postMessage,
+                { ping, acquireOutputChannel } as unknown as import('../../src/hostBridge').HostBridge
+            ).handleMessage({
+                channel: 'rpc',
+                content: { kind: 'invoke', messageId: 'counted', targetMethod, payload: payload.value }
+            });
+            return { reply: (await posted.promise).content, reads: payload.reads() };
+        };
+        // One the host has but the webview may not call, one it may call but this host does not have, and an unknown one.
+        for (const method of ['acquireOutputChannel', 'fetchSchema', 'unknownMethod']) {
+            assert.deepStrictEqual(await call(method), {
+                reply: { kind: 'response', messageId: 'counted', success: false, errorMessage: `Method '${method}' not found on hostBridge` },
+                reads: 0
+            });
+        }
+        assert.strictEqual(acquireOutputChannel.mock.callCount(), 0);
+        // Control: an allowed call is read and answered.
+        const allowed = await call('ping');
+        assert.deepStrictEqual(allowed.reply, { kind: 'response', messageId: 'counted', success: true, data: { nested: [1] } });
+        assert.ok(allowed.reads > 0);
     });
 
     it('rejects an oversized webview request before deserialization or host invocation', async () => {
@@ -679,6 +672,34 @@ describe('WebviewMessageHandler', () => {
         assert.strictEqual(fault.code, WEBVIEW_PAYLOAD_LIMIT_ERROR_CODE);
         assert.strictEqual(fault.surface, 'webview -> extension host response');
         assert.strictEqual(fault.kind, 'binary-value');
+    });
+
+    it('reads the reply to a host call only while the call waits for it', () => {
+        const completed: unknown[] = [], faults: Error[] = [];
+        const pending = new Map<string, PendingInvocation>([[
+            'waiting',
+            {
+                onComplete: value => { completed.push(value); },
+                onFault: error => { faults.push(error); },
+                expirationTimer: setTimeout(() => {}, 60_000)
+            }
+        ]]);
+        const handler = new WebviewMessageHandler(
+            async () => true, {} as import('../../src/hostBridge').HostBridge, pending
+        );
+        const reply = (correlationId: string) => {
+            const message = countingReads({ nested: [1] });
+            handler.handleMessage({ kind: 'result', correlationId, payload: message.value });
+            return message.reads();
+        };
+        // A call that nobody made.
+        assert.strictEqual(reply('unknown'), 0);
+        assert.deepStrictEqual([completed, faults, pending.size], [[], [], 1]);
+        // Control: the reply the call waits for is read and handed over, and a second one is not.
+        assert.ok(reply('waiting') > 0);
+        assert.deepStrictEqual([completed, faults, pending.size], [[{ nested: [1] }], [], 0]);
+        assert.strictEqual(reply('waiting'), 0);
+        assert.strictEqual(completed.length, 1);
     });
 
     it('faults a pending host call on aggregate webview response amplification', () => {

@@ -1,6 +1,7 @@
 import path from 'path';
 import { crypto } from './platform/cryptoShim';
 
+import { openForReadingSync } from './core/open-without-waiting';
 import type { DatabaseWriteResult, SaveDestination } from './core/types';
 import {
   assertExpectedTarget,
@@ -20,6 +21,7 @@ import {
   acquireSqliteWriteLock,
   assertBesideAsHeld,
   assertJournalRecoverable,
+  assertNothingBesideNewName,
   assertBesideNoBroader, assertRenamersMayWrite,
   assertSidecarsUsableHere,
   childSettings,
@@ -231,7 +233,7 @@ export function assertDatabaseFileGenerationCurrent(fs: NodeFs, generation: Data
     if (!generation.contentSha256 || !sameFingerprint(generation.fingerprint, current, false)) {
       throw sourceChangedError();
     }
-    const descriptor = fs.openSync(canonicalPath, 'r');
+    const descriptor = openForReadingSync(fs, canonicalPath, undefined, true);
     try {
       if (hashFileDescriptor(fs, descriptor, current) !== generation.contentSha256
         || fs.realpathSync.native(generation.sourcePath) !== canonicalPath
@@ -2548,7 +2550,7 @@ async function writeSnapshotInHeldFolder(
     // nothing holds it in memory (measured on Linux: 101, then 104 after a
     // cache drop), which the target check would take for another folder.
     try {
-      directory = await fs.promises.open(path.dirname(target.replacementPath), 'r');
+      directory = await fs.promises.open(path.dirname(target.replacementPath), fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
     } catch {
       // Directory fsync is a post-rename durability enhancement. Unsupported
       // platforms are reported after commit rather than misreported as failure.
@@ -2579,6 +2581,10 @@ async function writeSnapshotInHeldFolder(
         ? await engineOutput!.make(path.dirname(target.replacementPath), target.folder, path.basename(named), mode, true)
         : await engineOutput!.make(privateDirectory!, madeDirectory!, path.basename(named), mode);
       let released = false;
+      // macOS: the file, open here while the engine writes it. exFAT and FAT
+      // give an empty file another number at its first write.
+      let held: number | undefined;
+      let written: import('node:fs').BigIntStats | undefined;
       try {
         if (made === 'changed') throw inFolder ? new Error(TARGET_CHANGED) : replaced(privateDirectory);
         engineFile = made;
@@ -2595,11 +2601,22 @@ async function writeSnapshotInHeldFolder(
         }
         if (there.dev !== made.dev || there.ino !== made.ino || (inFolder && !holdsUnder(named, made))) throw lost();
         assertOwned(there);
+        if (process.platform === 'darwin' && !inFolder) {
+          try {
+            held = fs.openSync(named, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+          } catch (error) {
+            throw lost(error);
+          }
+          const opened = fs.fstatSync(held, { bigint: true });
+          if (opened.dev !== made.dev || opened.ino !== made.ino) throw lost();
+        }
         if (!target.metadata && ownCleared) widen = 0o644 & ~mask;
         await writeTemporary(named, 0o600);
         released = true;
         await engineOutput!.release(named);
+        if (held !== undefined) engineFile = written = fs.fstatSync(held, { bigint: true });
       } finally {
+        if (held !== undefined) closeHere(fs, held);
         if (!released) {
           try {
             await engineOutput!.release(named);
@@ -2622,8 +2639,15 @@ async function writeSnapshotInHeldFolder(
         throw lost(error);
       }
       const created = await temporary.stat({ bigint: true });
+      // macOS 15, FAT32: a file shows the number it had while it was empty,
+      // one below zero, until nothing has it open. Its size and times tell it
+      // then; its last close can move the time of its last change on. Only on
+      // such a volume, which keeps no permissions.
+      const renumbered = written !== undefined && written.ino < 0n && created.ino > 0n && created.isFile()
+        && created.size === written.size && created.mtimeNs >= written.mtimeNs && created.birthtimeNs === written.birthtimeNs
+        && volumeKinds.of(temporary.fd)?.kind === 'msdos';
       // A check only: the file under the name is the very file the engine made.
-      if (created.dev !== engineFile!.dev || created.ino !== engineFile!.ino) throw lost();
+      if (created.dev !== engineFile!.dev || (created.ino !== engineFile!.ino && !renumbered)) throw lost();
       if (besideByEngine) {
         assertSnapshotInPlace(created);
         assertOwned(created);
@@ -2967,6 +2991,8 @@ async function writeSnapshotInHeldFolder(
         assertPrivateDirectory();
         assertTargetUnchanged(fs, target);
         if (target.requiresWriteLock) assertNoWalFrames(fs, target.replacementPath, writeLock?.beside?.());
+        // Written into, an empty file is opened by SQLite, which removes what is beside one that has no pages.
+        else if (!inPlace) assertNothingBesideNewName(fs, target.replacementPath);
         const currentTemporary = fingerprint(
           fs.lstatSync(temporaryPath, { bigint: true })
         );
@@ -3111,7 +3137,7 @@ async function writeSnapshotInHeldFolder(
               || committed.dev !== target.generation.fingerprint.dev
               || committed.ino !== target.generation.fingerprint.ino) throw sourceChangedError();
             assertNoWalFrames(fs, target.replacementPath);
-            const written = fs.openSync(target.replacementPath, 'r');
+            const written = openForReadingSync(fs, target.replacementPath, undefined, true);
             try {
               const writtenContent: { sha256?: string } = {};
               const sha256 = hashFileDescriptor(fs, written, committed, writtenContent);
@@ -3126,7 +3152,7 @@ async function writeSnapshotInHeldFolder(
             // written, is this save's, with the times its descriptor shows.
             // Its number is the one the rename left it with, where that was seen.
             const landed = arrived ? { ...expectedTemporary, dev: arrived.dev, ino: arrived.ino } : expectedTemporary;
-            const written = fs.openSync(target.replacementPath, 'r');
+            const written = openForReadingSync(fs, target.replacementPath, undefined, true);
             try {
               const opened = fingerprint(fs.fstatSync(written, { bigint: true }));
               if (!sameFingerprint(landed, opened, false) && (
@@ -3244,7 +3270,10 @@ async function writeSnapshotInHeldFolder(
             const moved = movedDirectory();
             if (moved === undefined) {
               // A file the helper process made is removed from inside the
-              // directory made here. By name only the path the engine was handed.
+              // directory made here, and so is one an engine made itself where
+              // it would have been staged. By name only the path any other
+              // engine was handed: in a folder only this account can rename
+              // in, or on a volume whose rights could not be read.
               if (inFolder) {
                 // Removed by its name only where the server still has this save's copy under it.
                 if (inFolderFile !== undefined) {
@@ -3252,7 +3281,7 @@ async function writeSnapshotInHeldFolder(
                   if (stillOurs || (unopened && holdsUnder(temporaryPath, inFolderFile))) fs.unlinkSync(temporaryPath);
                   else mayRemain();
                 }
-              } else if (madeInside) {
+              } else if (madeInside || (handedToEngine && besideByEngine)) {
                 if (!await removeFileInside(privateDirectory!, madeDirectory!, path.basename(temporaryPath))) throw replaced(privateDirectory);
               } else if (handedToEngine) {
                 fs.rmSync(temporaryPath, { force: true });

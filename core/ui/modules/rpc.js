@@ -187,6 +187,10 @@ const webviewMethods = {
  */
 export function initRpc() {
     window.addEventListener('message', event => {
+        // The extension's messages come through the frame VS Code puts around
+        // this page, which has the page's own origin. VS Code replaces
+        // `parent` here, so that frame cannot be compared with event.source.
+        if (event.origin !== window.origin) return;
         const envelope = event.data;
 
         // Handle RPC invocation from extension

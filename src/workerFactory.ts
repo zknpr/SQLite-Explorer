@@ -69,6 +69,8 @@ import { getMaximumFileSizeBytes, getQueryTimeout } from './config';
 import { createWorkerEndpoint } from './core/sqlite-db';
 import { EDIT_METHODS_WITHOUT_LIMIT, liftedEditLimit, NO_EDIT_LIMIT_MS } from './core/edit-limit';
 import { getNodeFs } from './core/platform/fs';
+import { DESTINATION_READ_CAP_BYTES } from './atomicWorkspaceWrite';
+import { besideUri, foundUnderAnyName } from './besideWorkspaceFile';
 import { WAL_HEADER_SIZE_BYTES } from './core/paged-open';
 import { createSharedCancellationFlag } from './core/cancellation-utils';
 import { assertSidecarsUsable, assertSidecarsUsableHere, JOURNAL_RECOVERY_REFUSED, writePagedWritableOverlayToFile } from './pagedWritableSave';
@@ -521,12 +523,18 @@ function getWorkerInvocationTimeout(
 
 const MAX_LOGGED_TABLES = 5;
 const MAX_LOGGED_TABLE_NAME_CHARS = 64;
+/** A path a file gives: as long as any SQLite reads from a journal on macOS and Linux. */
+const MAX_LOGGED_PATH_CHARS = 512;
+
+/** Text from a database, or a file beside it, for one output line: quoted, control characters escaped, at most `most` characters. */
+function asLogged(text: string, most: number): string {
+  return JSON.stringify(text.length > most ? `${text.slice(0, most)}...` : text)
+    .replace(/[\u007f-\u009f\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
 
 /** Name a few tables for one output line; the names come from the file. */
 function describeTables(tables: readonly ModuleTable[]): string {
-  const names = tables.slice(0, MAX_LOGGED_TABLES).map(({ table }) => JSON.stringify(
-    table.length > MAX_LOGGED_TABLE_NAME_CHARS ? `${table.slice(0, MAX_LOGGED_TABLE_NAME_CHARS)}...` : table
-  ).replace(/[\u007f-\u009f\u2028\u2029]/g, character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`));
+  const names = tables.slice(0, MAX_LOGGED_TABLES).map(({ table }) => asLogged(table, MAX_LOGGED_TABLE_NAME_CHARS));
   const more = tables.length - names.length;
   return `${tables.length === 1 ? 'table' : 'tables'} ${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
 }
@@ -747,7 +755,7 @@ export async function createDatabaseConnection(
         // so a later open through this bundle (a failed hot-exit replay reopens
         // read-only) lands on the same engine.
         let movedToWasm = false;
-        // The copies read-only views were opened from (openRecoveredView), removed with the bundle.
+        // The copies read-only views were opened from (viewOfJournal), removed with the bundle.
         const recoveredViews: RecoveredView[] = [];
 
         const disposeNative = (): void => {
@@ -790,28 +798,6 @@ export async function createDatabaseConnection(
           }
         };
 
-        /**
-         * Opens the view of a database whose journal's record names a
-         * transaction across several databases: read-only on WebAssembly,
-         * from a copy, and recorded as the database's own file.
-         */
-        const openRecoveredView = async (
-          databasePath: string,
-          displayName: string,
-          autoCommit: boolean | undefined,
-          refusal: unknown
-        ): Promise<EstablishedDatabaseConnection> => {
-          let view: RecoveredView;
-          try {
-            view = await takeRecoveredView(require('fs') as typeof import('fs'), databasePath);
-          } catch (error) {
-            throw new Error(
-              `${errorText(refusal)} It could not be shown read-only from a copy either: ${errorText(error)}.`,
-              { cause: refusal }
-            );
-          }
-          return openRecoveredViewOn(await getWasmBundle().catch(error => { removeRecoveredView(view); throw error; }), databasePath, view, displayName, autoCommit, recoveredViews);
-        };
         // An open on WebAssembly, the engine chosen or the one left: a journal
         // that holds a transaction gives a read-only view (viewAfterJournalRefusal).
         const establishOnWasm = async (
@@ -920,7 +906,10 @@ export async function createDatabaseConnection(
           workerMethods,
           async establishConnection(fileUri, displayName, forceReadOnly, autoCommit, backupEngine, openIn) {
             if (wrapperDisposed) throw new Error('Database connection bundle has been disposed');
-            if (desktopTestBackend !== 'native' && (movedToWasm || backupEngine === 'wasm')) {
+            // The native engine opens files by local path, so only file: URIs go
+            // to it. Any other (the older side of a Git comparison, a remote file)
+            // is read through its own file system, whatever engine made its backup.
+            if (fileUri.scheme !== 'file' || (desktopTestBackend !== 'native' && (movedToWasm || backupEngine === 'wasm'))) {
               // A WebAssembly backup's unsaved edits exist only in it, so its
               // restore must not land on native, which would drop them.
               const connection = await establishOnWasm(fileUri, displayName, forceReadOnly, autoCommit);
@@ -938,7 +927,7 @@ export async function createDatabaseConnection(
               // A rollback journal that names a transaction across several
               // databases: read-only, from a copy (recoveredView.ts).
               const recordFor = desktopTestBackend === 'native' ? undefined : superJournalRecordRefused(nativeErr);
-              if (recordFor !== undefined) return openRecoveredView(recordFor, displayName, autoCommit, nativeErr);
+              if (recordFor !== undefined) return viewOfJournal(recordFor, fileUri, displayName, forceReadOnly, autoCommit, nativeErr, recoveredViews, getWasmBundle);
               if (desktopTestBackend === 'native') throw nativeErr;
               if ((nativeErr as { cause?: { code?: unknown } } | undefined)?.cause?.code === JOURNAL_RECOVERY_REFUSED) {
                 return openAfterBesideRefusal(fileUri, displayName, forceReadOnly, autoCommit, nativeErr);
@@ -1161,20 +1150,11 @@ async function viewOfJournal(
   fresh: () => Promise<DatabaseConnectionBundle>,
   besideUsable: (databasePath: string) => void = process.platform === 'win32' ? assertSidecarsUsableHere : assertSidecarsUsable
 ): Promise<EstablishedDatabaseConnection> {
-  const fs = require('fs') as typeof import('fs');
-  // The copy is opened under the size limit: a file past it is not copied.
-  const limit = getMaximumFileSizeBytes();
-  let size = 0;
-  try {
-    size = fs.statSync(databasePath).size;
-  } catch {
-    // Looked at again as it is copied.
-  }
-  if (limit > 0 && size > limit) throw alsoRefused(new DatabaseFileSizeLimitError(size, limit), refusal, 'It could not be shown read-only from a copy either');
   let view: RecoveredView;
   try {
-    view = await takeRecoveredView(fs, databasePath, besideUsable, limit);
+    view = await takeRecoveredView(require('fs') as typeof import('fs'), databasePath, besideUsable, getMaximumFileSizeBytes());
   } catch (error) {
+    if (error instanceof DatabaseFileSizeLimitError) throw alsoRefused(error, refusal, 'It could not be shown read-only from a copy either');
     if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (error as NodeJS.ErrnoException).path === `${databasePath}-journal`) {
       return (await fresh()).establishConnection(fileUri, displayName, forceReadOnly, autoCommit);
     }
@@ -1484,11 +1464,14 @@ async function createInProcessWasmDatabaseConnection(
       // A document read-only for another reason keeps that reason's note.
       const throughLink = linked && !journalHeld && !result.isReadOnly;
       if (throughLink) warnThroughLink(displayName);
+      // Where no save can write, likewise.
+      const fileSystemReadOnly = !linked && !journalHeld && !result.isReadOnly && takesNoWrites(fileUri);
+      if (fileSystemReadOnly) tellFileSystemReadOnly(displayName, fileUri);
       return {
         databaseOps: serializeOperations(operationsFacade),
-        isReadOnly: (result.isReadOnly ?? false) || linked,
+        isReadOnly: (result.isReadOnly ?? false) || linked || fileSystemReadOnly,
         storage: result.storage,
-        ...(journalHeld ? { recoveredView: true } : throughLink ? { throughLink: true } : {}),
+        ...(journalHeld ? { recoveredView: true } : throughLink ? { throughLink: true } : fileSystemReadOnly ? { fileSystemReadOnly: true } : {}),
         ...(walSize > WAL_HEADER_SIZE_BYTES ? { walFramesUnread: true } : {})
       };
     }
@@ -1618,6 +1601,7 @@ async function createWorkerBackedWasmDatabaseConnection(
         let filePath: string | undefined;
         let localFileReadOnly = false;
         let linked = false;
+        let journalHeld = false;
 
         if (isNode && isLocal) {
             // Check size limit first
@@ -1629,7 +1613,9 @@ async function createWorkerBackedWasmDatabaseConnection(
             filePath = fileUri.fsPath;
             localFileReadOnly = !(await canPersistLocalDatabase(filePath));
         } else {
-            ({ bytes: dbContent, linked } = await loadDatabaseFile(fileUri));
+            // The worker looks beside a local file itself. Of any other, the
+            // workspace's file system tells what the journal holds, as in the web.
+            [{ bytes: dbContent, linked }, journalHeld] = await Promise.all([loadDatabaseFile(fileUri), journalHeldThrough(fileUri)]);
         }
 
         // Like the browser guard above, sql.js only ever opens the main
@@ -1692,6 +1678,11 @@ async function createWorkerBackedWasmDatabaseConnection(
           ? besideFileRefused(nodeFs, filePath!)
           : undefined;
         if (besideRefused !== undefined) warnBesideRefused(displayName, besideRefused, besideRefusal);
+        // A save over the file would leave the journal for the next SQLite to
+        // roll into what was saved: read-only, its engine opened as above.
+        if (journalHeld) {
+          warnMainFileAlone(displayName, `${fileUri.path}-journal`, 'SQLite Explorer can neither tell whose it is nor roll it back on this file system');
+        }
 
         // Load WASM binary from assets directory
         const wasmUri = vsc.Uri.joinPath(extensionUri, 'assets', 'sqlite3.wasm');
@@ -2078,14 +2069,17 @@ async function createWorkerBackedWasmDatabaseConnection(
         // Reached through a link the workspace's file system does not resolve:
         // read-only with Save As, its engine opened as for edits (as in the
         // web). A document read-only for another reason keeps that reason's note.
-        const throughLink = linked && besideRefused === undefined && !result.isReadOnly;
+        const throughLink = linked && !journalHeld && besideRefused === undefined && !result.isReadOnly;
         if (throughLink) warnThroughLink(displayName);
+        // Where no save can write, likewise.
+        const fileSystemReadOnly = !linked && !journalHeld && besideRefused === undefined && !result.isReadOnly && takesNoWrites(fileUri);
+        if (fileSystemReadOnly) tellFileSystemReadOnly(displayName, fileUri);
         return {
           databaseOps: serializeOperations(operationsFacade),
-          isReadOnly: (result.isReadOnly ?? false) || besideRefused !== undefined || linked,
+          isReadOnly: (result.isReadOnly ?? false) || besideRefused !== undefined || journalHeld || linked || fileSystemReadOnly,
           storage: result.storage,
           file: result.file,
-          ...(besideRefused !== undefined && !result.isReadOnly ? { besideRefused: true } : throughLink ? { throughLink: true } : {}),
+          ...(journalHeld ? { recoveredView: true } : besideRefused !== undefined && !result.isReadOnly ? { besideRefused: true } : throughLink ? { throughLink: true } : fileSystemReadOnly ? { fileSystemReadOnly: true } : {}),
           ...(hasUncheckpointedWal ? { walFramesUnread: true } : {})
         };
       } catch (err) {
@@ -2182,7 +2176,7 @@ async function statWalSizes(uri: vsc.Uri): Promise<{ given: number; resolved: nu
   if (uri.scheme === 'untitled') {
     return { given: 0, resolved: 0 };
   }
-  const given = await statWalAt(uri.with({ path: uri.path + '-wal' }));
+  const given = await statWalAt(besideUri(uri, '-wal'), uri);
   // SQLite keeps the -wal beside the file a linked path resolves to. Only a
   // local path can be resolved here; any other scheme is checked as given.
   const resolvedPath = await resolvedLocalPath(uri);
@@ -2285,9 +2279,11 @@ async function resolvedLocalPath(uri: vsc.Uri): Promise<string | undefined> {
   }
 }
 
-async function statWalAt(walUri: vsc.Uri): Promise<number> {
+/** The size of the -wal at `walUri`; 0 where the file system of `database`, beside which it is, finds that name as it finds any (`foundUnderAnyName`). */
+async function statWalAt(walUri: vsc.Uri, database?: vsc.Uri): Promise<number> {
   try {
-    const size = (await vsc.workspace.fs.stat(walUri)).size;
+    const found = await vsc.workspace.fs.stat(walUri);
+    const size = found.size;
     if (!Number.isSafeInteger(size) || size < 0) {
       GlobalOutputChannel?.appendLine(
         `SQLite Explorer: could not inspect ${walUri.toString()} (`
@@ -2296,7 +2292,7 @@ async function statWalAt(walUri: vsc.Uri): Promise<number> {
       );
       return Number.POSITIVE_INFINITY;
     }
-    return size;
+    return database !== undefined && await foundUnderAnyName(database, found) ? 0 : size;
   } catch (err) {
     const code = (err as { code?: string } | undefined)?.code;
     if (code === 'FileNotFound' || code === 'ENOENT') {
@@ -2355,6 +2351,25 @@ function warnThroughLink(displayName: string): void {
 }
 
 /**
+ * Whether VS Code says that the file system of `uri` takes no writes (Git's,
+ * Local History's). One it does not know, or an editor that does not say, is
+ * taken to be written to, and a save then finds out.
+ */
+function takesNoWrites(uri: vsc.Uri): boolean {
+  return vsc.workspace.fs.isWritableFileSystem?.(uri.scheme) === false;
+}
+
+/**
+ * Say in the output channel alone that a database opens read-only for its file
+ * system: that is ordinary for the older side of a comparison.
+ */
+function tellFileSystemReadOnly(displayName: string, uri: vsc.Uri): void {
+  GlobalOutputChannel?.appendLine(
+    `[SQLite Explorer] ${displayName}: its file system (${uri.scheme}:) takes no writes, so the database opens read-only; Save As writes it to another file.`
+  );
+}
+
+/**
  * Surface the read-only view of a database whose rollback journal holds a
  * transaction across several databases (`takeRecoveredView`).
  */
@@ -2363,7 +2378,7 @@ function warnRecoveredView(displayName: string, databasePath: string, view: Reco
   if (view.refused !== undefined) return warnUnconfirmedJournal(displayName, journal, view, view.refused);
   GlobalOutputChannel?.appendLine(
     `[SQLite Explorer] ${displayName}: '${journal}' holds ${view.record
-      ? `a transaction across several databases${view.elsewhere ? ` (its record names '${view.elsewhere}')` : ''}, which SQLite Explorer does not let SQLite finish on the file`
+      ? `a transaction across several databases${view.elsewhere ? ` (its record names ${asLogged(view.elsewhere, MAX_LOGGED_PATH_CHARS)})` : ''}, which SQLite Explorer does not let SQLite finish on the file`
       : 'a transaction, unfinished or still being written, which the WebAssembly engine cannot roll back on the file'}. `
     + `The database opens read-only, ${view.rolledBack ? 'as it was before that transaction' : 'as the completed transaction left it'}, `
     + `from a copy in '${path.dirname(view.path)}'; the file and its journal are not changed.`
@@ -2545,21 +2560,22 @@ function warnMainFileAlone(displayName: string, journal: string, why: string): v
 /**
  * Whether the journal beside `uri`, read through the workspace's file system,
  * may hold a transaction: longer than 512 bytes and, where it is typed a
- * file, starting with the journal header's first eight bytes. The workspace's
- * file system reads only whole files, so only a journal of at most
- * `JOURNAL_READ_BYTES` (and the file size limit) is read; a larger one, an
- * entry not typed a file, and one that cannot be looked at or read count, as
- * for the -wal (`statWalAt`), without being read.
+ * file, starting with the journal header's first eight bytes. A journal that
+ * `journal_mode=PERSIST` left keeps its length with that header cleared, and
+ * the workspace's file system reads only whole files, so one is read up to the
+ * size the database itself may have (`DESTINATION_READ_CAP_BYTES` where that
+ * has no limit); a larger one, an entry not typed a file, and one that cannot
+ * be looked at or read count, as for the -wal (`statWalAt`), without being read.
  */
 async function journalHeldThrough(uri: vsc.Uri): Promise<boolean> {
   // An untitled database has no file, and none beside it.
   if (uri.scheme === 'untitled') return false;
-  const journal = uri.with({ path: uri.path + '-journal' });
+  const journal = besideUri(uri, '-journal');
   try {
     const found = await vsc.workspace.fs.stat(journal);
     if (Number.isSafeInteger(found.size) && found.size <= 512) return false;
-    const limit = getMaximumFileSizeBytes();
-    if (!Number.isSafeInteger(found.size) || found.size > JOURNAL_READ_BYTES || (limit > 0 && found.size > limit)) return true;
+    if (await foundUnderAnyName(uri, found)) return false;
+    if (!Number.isSafeInteger(found.size) || found.size > (getMaximumFileSizeBytes() || DESTINATION_READ_CAP_BYTES)) return true;
     if ((found.type & vsc.FileType.File) === 0) return true;
     const head = await vsc.workspace.fs.readFile(journal);
     return [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7].every((byte, at) => head[at] === byte);
@@ -2568,9 +2584,6 @@ async function journalHeldThrough(uri: vsc.Uri): Promise<boolean> {
     return code !== 'FileNotFound' && code !== 'ENOENT';
   }
 }
-
-/** The largest journal the web reads to look at its header. */
-const JOURNAL_READ_BYTES = 1 << 20;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 

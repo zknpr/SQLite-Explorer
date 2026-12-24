@@ -138,6 +138,7 @@ describe('grid column window', {
                         } else if (targetMethod === 'saveSidebarState') data = undefined;
                         else throw new Error(`Unexpected viewer RPC: ${targetMethod}`);
                         queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+                            origin: window.origin,
                             data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } }
                         })));
                     }

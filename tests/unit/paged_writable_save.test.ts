@@ -119,10 +119,17 @@ function fakePagedInstance(
     iterateStatements: () => [],
     progress_handler: () => {},
     interrupt: () => {},
+    getRowsModified: () => 0,
     export: () => expected.slice(),
     exportPagedWritableOverlay: () => rawOverlay,
     close: () => {}
   } as WasmDatabaseInstance;
+}
+
+/** Whether an open is the first one of `file`: a save opens its base before it looks at anything else by that name. */
+function firstOpenOf(file: string): (opened: fs.PathLike) => boolean {
+  let opens = 0;
+  return opened => String(opened) === file && ++opens === 1;
 }
 
 function capabilityWithOpen(
@@ -490,9 +497,10 @@ describe('paged writable host save', () => {
     const targetPath = path.join(fixtureDir, 'short-read-target.db');
     fs.writeFileSync(basePath, Buffer.alloc(32, 4));
     let readCalls = 0;
+    const isBase = firstOpenOf(basePath);
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== basePath || args[1] !== 'r') return handle;
+      if (!isBase(args[0])) return handle;
       const realRead = handle.read.bind(handle);
       return proxyHandleRead(handle, async (
         buffer: Uint8Array,
@@ -529,9 +537,10 @@ describe('paged writable host save', () => {
     const cancellation = new Error('cancelled paged reconstruction');
     let sourceReadCalls = 0;
     let writeLockCalls = 0;
+    const isBase = firstOpenOf(basePath);
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== basePath || args[1] !== 'r') return handle;
+      if (!isBase(args[0])) return handle;
       const realRead = handle.read.bind(handle);
       return proxyHandleRead(handle, async (...readArgs: any[]) => {
         const result = await realRead(...readArgs);
@@ -2795,7 +2804,7 @@ describe('paged writable host save', () => {
             return async (file: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
               if (flags === 'wx' || flags === madeByHelper) seen(String(file), flags);
               const handle = await (promises.open as (...given: unknown[]) => Promise<fs.promises.FileHandle>)(file, flags, ...rest);
-              if (flags === 'r' && path.basename(String(file)) === 'inner') afterFolderOpened?.();
+              if (flags === (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)) && path.basename(String(file)) === 'inner') afterFolderOpened?.();
               return handle;
             };
           }
@@ -3032,7 +3041,7 @@ describe('paged writable host save', () => {
       // The new name's folder replaced by another during the save.
       const files = calling((call, file, given) => {
         if (makesCopy(call, given)) made.push(file);
-        if (call !== 'open' || given !== 'r' || file !== folder || fs.existsSync(away)) return;
+        if (call !== 'open' || given !== (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)) || file !== folder || fs.existsSync(away)) return;
         fs.renameSync(inner, away);
         fs.mkdirSync(inner, { mode: 0o777 });
       });
@@ -3057,7 +3066,7 @@ describe('paged writable host save', () => {
       // The database's folder replaced during the save by one it cannot open.
       const files = calling((call, file, given) => {
         if (makesCopy(call, given)) made.push(file);
-        if (call !== 'open' || given !== 'r' || file !== folder || fs.existsSync(away)) return;
+        if (call !== 'open' || given !== (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)) || file !== folder || fs.existsSync(away)) return;
         fs.renameSync(inner, away);
         fs.mkdirSync(inner);
         fs.symlinkSync(path.join(away, 'base.db'), path.join(inner, 'base.db'));
@@ -3128,7 +3137,7 @@ describe('paged writable host save', () => {
         if (makesCopy(call, given)) made.push(file);
         if (call === 'stat' && file === database && ++stats === 2) put('other');
         if (call === 'lstat' && file === database) put('own');
-        if (call === 'open' && given === 'r' && file === path.dirname(database)) put('other');
+        if (call === 'open' && given === (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)) && file === path.dirname(database)) put('other');
       });
 
       await assert.rejects(
@@ -4133,7 +4142,7 @@ describe('paged writable host save', () => {
         const elsewhere = fs.mkdtempSync(path.join(fixtureDir, 'handed-elsewhere-'));
         const resolved = fs.realpathSync(fixtureDir);
         const capability = capabilityWithOpen((async (file: fs.PathLike, ...rest: unknown[]) => (
-          (fs.promises.open as (...given: unknown[]) => Promise<fs.promises.FileHandle>)(String(file) === resolved && rest[0] === 'r' ? elsewhere : file, ...rest)
+          (fs.promises.open as (...given: unknown[]) => Promise<fs.promises.FileHandle>)(String(file) === resolved && rest[0] === (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0)) ? elsewhere : file, ...rest)
         )) as typeof fs.promises.open);
         const basePath = path.join(fixtureDir, 'handed-mode-elsewhere-base.db');
         const targetPath = path.join(fixtureDir, 'handed-mode-elsewhere-target.db');
@@ -4702,9 +4711,10 @@ describe('paged writable host save', () => {
     const original = fs.readFileSync(basePath);
     let modeChanged = false;
     let renameCalls = 0;
+    const isBase = firstOpenOf(basePath);
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== basePath || args[1] !== 'r') return handle;
+      if (!isBase(args[0])) return handle;
       const realRead = handle.read.bind(handle);
       return proxyHandleRead(handle, async (...readArgs: any[]) => {
         const result = await (realRead as any)(...readArgs);
@@ -4855,7 +4865,7 @@ describe('paged writable host save', () => {
     let directorySyncCalls = 0;
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== fixtureDir || args[1] !== 'r') return handle;
+      if (String(args[0]) !== fixtureDir || args[1] !== (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))) return handle;
       const realSync = handle.sync.bind(handle);
       return new Proxy(handle, {
         get(target, property) {
@@ -4888,7 +4898,7 @@ describe('paged writable host save', () => {
     const warnings: Array<{ message: string; error: unknown }> = [];
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== fixtureDir || args[1] !== 'r') return handle;
+      if (String(args[0]) !== fixtureDir || args[1] !== (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))) return handle;
       return new Proxy(handle, {
         get(target, property) {
           if (property === 'sync') {
@@ -4925,9 +4935,10 @@ describe('paged writable host save', () => {
     const snapshot = snapshotFor(basePath, { runs: [], dirtyBytes: 0 });
     let readObserved = false;
     let renameCalls = 0;
+    const isBase = firstOpenOf(basePath);
     const open = async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await fs.promises.open(...args);
-      if (String(args[0]) !== basePath || args[1] !== 'r') return handle;
+      if (!isBase(args[0])) return handle;
       const realRead = handle.read.bind(handle);
       return proxyHandleRead(handle, async (...readArgs: any[]) => {
         const result = await (realRead as any)(...readArgs);

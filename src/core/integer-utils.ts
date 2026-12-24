@@ -18,6 +18,8 @@ export const SQLITE_MAX_VARIABLE_NUMBER = 32766;
  * SQLite resolves each special rowid alias independently. These queries use
  * the literal `rowid`, so only a declared column with that name can shadow the
  * intrinsic identity; declared `oid` or `_rowid_` columns do not affect it. A
+ * generated or hidden column shadows it as any other does, and only
+ * table_xinfo lists those. A
  * true `rowid INTEGER PRIMARY KEY` aliases the intrinsic value and remains
  * authoritative. SQLite's inline `INTEGER PRIMARY KEY DESC` exception has a
  * PK-origin index and is therefore rejected with every other shadowing column.
@@ -30,7 +32,7 @@ export const ROWID_TABLE_AUTHORITY_SQL =
   `SELECT "type" FROM pragma.pragma_table_list AS target ` +
   `WHERE "schema" = 'main' AND "name" = ? AND (` +
   `("type" IN ('table', 'shadow') AND "wr" = 0) OR "type" = 'virtual') ` +
-  `AND (NOT EXISTS (SELECT 1 FROM pragma.pragma_table_info(?, 'main') ` +
+  `AND (NOT EXISTS (SELECT 1 FROM pragma.pragma_table_xinfo(?, 'main') ` +
   `WHERE lower("name") = 'rowid') OR (` +
   `"type" = 'table' AND ` +
   `(SELECT count(*) FROM pragma.pragma_table_info(target."name", 'main') ` +

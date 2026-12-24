@@ -106,7 +106,7 @@ const routes: Array<{ name: string; skip?: string | false; run(database: string)
     {
         name: 'the read-only view of a journal',
         async run(database) {
-            const view = await takeRecoveredView(fs, database);
+            const view = await takeRecoveredView(fs, database, assertSidecarsUsable, 0);
             view.remove();
             return `view, rolled back: ${view.rolledBack}`;
         }

@@ -880,8 +880,11 @@ export class BlobInspector {
             const settings = await backendApi.getExtensionSettings();
             if (!this.isDownloadOperationCurrent(operation)) return false;
             const fileOperations = settings?.fileOperations || 'native';
+            // In the desktop window the extension checks where a cell is saved, whatever the
+            // setting. A browser window's download goes to the user's own computer.
+            const desktop = document.getElementById('vscode-env')?.dataset.uiKind === 'desktop';
 
-            if (fileOperations === 'web') {
+            if (fileOperations === 'web' && !desktop) {
                 // Web mode: Use browser download
                 this.downloadBlob(operation.data, operation.filename);
                 if (this.isDownloadOperationCurrent(operation)) {

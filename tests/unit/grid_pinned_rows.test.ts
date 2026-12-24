@@ -131,6 +131,7 @@ describe('pinned rows across host refreshes', {
             let correlation = 0;
             const echo = (connection: unknown, change: unknown) => {
                 window.dispatchEvent(new MessageEvent('message', {
+                    origin: window.origin,
                     data: {
                         kind: 'invoke',
                         correlationId: `host_${++correlation}`,
@@ -237,6 +238,7 @@ describe('pinned rows across host refreshes', {
                         } else if (targetMethod === 'saveSidebarState') data = undefined;
                         else throw new Error(`Unexpected viewer RPC: ${targetMethod}`);
                         queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+                            origin: window.origin,
                             data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } }
                         })));
                     }

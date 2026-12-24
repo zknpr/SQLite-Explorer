@@ -628,6 +628,28 @@ describe('HostBridge', () => {
         }
     });
 
+    it('checks and previews a view definition only for a document that can be edited', async () => {
+        const databaseOperations = {
+            validateViewDefinition: mock.fn(async () => undefined),
+            previewViewDefinition: mock.fn(async () => ({ headers: ['value'], rows: [[1]] }))
+        };
+        const bridgeFor = (viewerReadOnly: boolean, documentReadOnly: boolean) => new HostBridge(
+            { webviews: new Map(), context: {}, isReadOnly: viewerReadOnly } as any,
+            { databaseOperations, isReadOnlyMode: documentReadOnly } as any
+        );
+        for (const [viewerReadOnly, documentReadOnly] of [[true, false], [false, true]]) {
+            const bridge = bridgeFor(viewerReadOnly, documentReadOnly);
+            await assert.rejects(bridge.validateViewDefinition('v', 'SELECT 1'), /Document is read-only/);
+            await assert.rejects(bridge.previewViewDefinition('v', 'SELECT 1'), /Document is read-only/);
+        }
+        assert.strictEqual(databaseOperations.validateViewDefinition.mock.callCount(), 0);
+        assert.strictEqual(databaseOperations.previewViewDefinition.mock.callCount(), 0);
+        // Control: a document that can be edited has both.
+        const editable = bridgeFor(false, false);
+        await editable.validateViewDefinition('v', 'SELECT 1');
+        assert.deepStrictEqual((await editable.previewViewDefinition('v', 'SELECT 1')).rows, [[1]]);
+    });
+
     it('cancels a superseded view preview', async () => {
         const signals: Array<AbortSignal | undefined> = [];
         let releaseFirstPreview: (() => void) | undefined;
@@ -3588,6 +3610,29 @@ describe('HostBridge', () => {
             ['instantCommit', 'always', vscode.ConfigurationTarget.Global],
             ['instantCommit', 'never', vscode.ConfigurationTarget.Global]
         ]);
+    });
+
+    it('stores only a number as a sidebar width and only a declared value as the double-click behavior', async () => {
+        const stored: unknown[][] = [], configured: unknown[][] = [];
+        const keep = async (...args: unknown[]) => { stored.push(args); };
+        mock.method(vscode.workspace, 'getConfiguration', () => ({
+            update: async (...args: unknown[]) => { configured.push(args); }
+        }) as any);
+        const bridge = new HostBridge({ webviews: new Map(), context: { globalState: { update: keep } } } as any, {} as any);
+        for (const width of ['220', '<b>', { width: 220 }, [220], NaN, Infinity, null, undefined]) {
+            await assert.rejects(async () => bridge.saveSidebarState('left', width as any), /Sidebar width must be a finite number/);
+        }
+        for (const behavior of ['<b>', '', true, ['modal'], undefined]) {
+            await assert.rejects(() => bridge.updateExtensionSetting('doubleClickBehavior', behavior as any), /doubleClickBehavior must be inline, modal or vscode/);
+        }
+        assert.deepStrictEqual([stored, configured], [[], []]);
+        // Control: what the viewer sends is stored.
+        await bridge.saveSidebarState('left', 220);
+        await bridge.saveSidebarState('right', 300.5);
+        for (const behavior of ['inline', 'modal', 'vscode']) await bridge.updateExtensionSetting('doubleClickBehavior', behavior);
+        assert.deepStrictEqual(stored, [['sidebarLeft', 220], ['sidebarRight', 300.5]]);
+        assert.deepStrictEqual(configured, ['inline', 'modal', 'vscode']
+            .map(behavior => ['doubleClickBehavior', behavior, vscode.ConfigurationTarget.Global]));
     });
 
     it('does not change live auto-commit behavior when configuration persistence fails', async () => {

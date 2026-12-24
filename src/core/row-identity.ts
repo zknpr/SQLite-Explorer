@@ -382,6 +382,14 @@ export function assertUpdateChangedOnlyItsRows(
 }
 
 /**
+ * The UPDATE of one cell by its rowid changes one row (its `changes()`,
+ * `changed`), or the caller rolls the edit back.
+ */
+export function assertUpdateChangedOneRow(table: string, column: string, changed: number): void {
+  if (changed !== 1) throw new Error(`Cannot update ${table}.${column}: the edit changed ${changed} rows, not one`);
+}
+
+/**
  * Reject INSERT/DELETE programs whose side effects are not captured by the
  * row-level history payload. User triggers are always unsafe: even a program
  * with no btree write can RAISE(IGNORE), making history claim a mutation that

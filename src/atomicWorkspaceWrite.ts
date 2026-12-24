@@ -1,10 +1,13 @@
 import * as vsc from 'vscode';
 
+import { besideUri, foundUnderAnyName } from './besideWorkspaceFile';
 import { ExtensionId } from './config';
+import { WAL_HEADER_SIZE_BYTES } from './core/paged-open';
 import { getNodeFs } from './core/platform/fs';
 import { othersCanRenameIn, rightsNotShownIn } from './folderAccess';
 import { windowsFileReaders } from './windowsFolderAccess';
 import { plainNotificationText } from './notificationText';
+import { besideNewName } from './pagedWritableSave';
 import { crypto as webCrypto } from './platform/cryptoShim';
 import { entriesOf, foldersOthersMayChange, readTwice, withoutEntries, type AccessEntryFile } from './posixAccessEntries';
 
@@ -21,10 +24,12 @@ interface WorkspaceFileFingerprint {
 /**
  * `readLimit` is the size above which the destination is compared by its
  * stat alone, kept so that the check before the write uses the same one.
+ * `database`: whether its contents, where they were read, start as an SQLite
+ * database does.
  */
 export type WorkspaceFileGeneration =
   | { exists: false; readLimit?: number }
-  | { exists: true; fingerprint: WorkspaceFileFingerprint; readLimit?: number };
+  | { exists: true; fingerprint: WorkspaceFileFingerprint; readLimit?: number; database?: boolean };
 
 /**
  * The size above which a destination is compared by its stat alone where the
@@ -106,6 +111,13 @@ export async function captureWorkspaceFileGeneration(
       return { exists: true, fingerprint: { ...initialStat, digest: undefined }, readLimit };
     }
     const bytes = await vsc.workspace.fs.readFile(target);
+    // Copy provider-owned bytes before the asynchronous digest so a mutable
+    // backing buffer cannot change the generation token after capture.
+    const digestInput = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(digestInput).set(bytes);
+    const digest = new Uint8Array(await webCrypto.subtle.digest('SHA-256', digestInput));
+    // The last look comes after the digest, so that a write which follows
+    // the capture follows this look.
     const verifiedStat = statFingerprint(await vsc.workspace.fs.stat(target));
     if (
       bytes.byteLength !== initialStat.size
@@ -113,19 +125,55 @@ export async function captureWorkspaceFileGeneration(
     ) {
       throw new Error('The database destination changed while its state was being inspected; retry');
     }
-    // Copy provider-owned bytes before the asynchronous digest so a mutable
-    // backing buffer cannot change the generation token after capture.
-    const digestInput = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(digestInput).set(bytes);
-    const digest = new Uint8Array(await webCrypto.subtle.digest('SHA-256', digestInput));
     return {
       exists: true,
       fingerprint: { ...verifiedStat, digest },
-      readLimit
+      readLimit,
+      database: String.fromCharCode(...new Uint8Array(digestInput).subarray(0, 16)) === 'SQLite format 3\0'
     };
   } catch (error) {
     if (isMissingWorkspaceFile(error)) return { exists: false, readLimit };
     throw new Error('Cannot inspect the database destination before saving', { cause: error });
+  }
+}
+
+/**
+ * Before anything of a database is written to a destination that has none
+ * (`generation`: a new name, or a file that does not start as a database
+ * does): the rule of the local saves (`assertNothingBesideNewName`), by which
+ * a journal or a log beside that name that holds something refuses the save. A
+ * journal larger than the size limit cannot be looked into and refuses. A file
+ * system that does not say whether a name is there, which `warn` is told, or
+ * that says the same of any name (`foundUnderAnyName`) does not stop the save.
+ */
+export async function assertNothingBesideNewDestination(
+  target: vsc.Uri,
+  generation: WorkspaceFileGeneration,
+  warn?: (message: string, error: unknown) => void
+): Promise<void> {
+  if (generation.exists && generation.database !== false) return;
+  for (const [suffix, nothing] of [['-journal', 0], ['-wal', WAL_HEADER_SIZE_BYTES]] as const) {
+    const beside = besideUri(target, suffix);
+    let found: vsc.FileStat;
+    try {
+      found = await vsc.workspace.fs.stat(beside);
+    } catch (error) {
+      if (!isMissingWorkspaceFile(error)) warn?.(`Not known whether ${beside.path} is there, which SQLite would take as part of the database saved`, error);
+      continue;
+    }
+    // Some file systems answer for a name that is not there with an empty entry, of no type.
+    if ((found.type | vsc.FileType.File) === vsc.FileType.File && found.size <= nothing) continue;
+    if (await foundUnderAnyName(target, found)) continue;
+    let cause: unknown;
+    if (suffix === '-journal' && found.type === vsc.FileType.File && found.size <= (generation.readLimit ?? DESTINATION_READ_CAP_BYTES)) {
+      try {
+        if (!(await vsc.workspace.fs.readFile(beside))[0]) continue;
+      } catch (error) {
+        if (isMissingWorkspaceFile(error)) continue;
+        cause = error;
+      }
+    }
+    throw besideNewName(target.path, beside.path, cause);
   }
 }
 
@@ -145,6 +193,23 @@ async function assertWorkspaceFileGenerationUnchanged(
   ) {
     throw new Error('The destination changed while the database was being saved; retry');
   }
+}
+
+/**
+ * Right after the write in place: the destination's name must still lead to
+ * a file, and not through a link. A look the provider does not answer is told
+ * to `warn`: the write itself succeeded.
+ */
+async function assertDestinationStillFile(target: vsc.Uri, warn?: (message: string, error: unknown) => void): Promise<void> {
+  let stat: vsc.FileStat;
+  try {
+    stat = await vsc.workspace.fs.stat(target);
+  } catch (error) {
+    if (isMissingWorkspaceFile(error)) throw error;
+    warn?.(`Database saved, but its destination could not be looked at afterwards: ${target.toString()}`, error);
+    return;
+  }
+  statFingerprint(stat);
 }
 
 function siblingTemporaryUri(target: vsc.Uri): vsc.Uri {
@@ -556,17 +621,17 @@ async function removeUnfinishedCopies(folder: vsc.Uri, warn?: (message: string, 
 /**
  * VS Code for the Web: the browser's storage is in no folder a file dialog
  * shows, so a notification opens the kept copy, from which Save As takes it
- * elsewhere. It opens with the editor offered for any file name, which also
- * takes a copy left under its `.tmp` name. Not waited for: a notification
- * with an action settles only when it is closed.
+ * elsewhere. It opens with `editor`, named because its own name need not say
+ * what it is (a copy left under its `.tmp` name). Not waited for: a
+ * notification with an action settles only when it is closed.
  */
-function offerKeptCopy(copy: vsc.Uri, target: vsc.Uri, warn?: (message: string, error: unknown) => void): void {
+function offerKeptCopy(copy: vsc.Uri, target: vsc.Uri, editor: string, warn?: (message: string, error: unknown) => void): void {
   void Promise.resolve()
     .then(() => vsc.window.showWarningMessage(
       plainNotificationText(vsc.l10n.t("A complete copy of {0} was kept in the browser's storage.", target.path.split('/').pop() ?? '')),
       vsc.l10n.t('Open Copy')
     ))
-    .then(choice => choice === vsc.l10n.t('Open Copy') && vsc.commands.executeCommand('vscode.openWith', copy, `${ExtensionId}.option`))
+    .then(choice => choice === vsc.l10n.t('Open Copy') && vsc.commands.executeCommand('vscode.openWith', copy, editor))
     .then(undefined, error => warn?.(`The kept copy could not be opened: ${copy.toString()}`, error));
 }
 
@@ -581,6 +646,7 @@ async function writeBrowserCopy(
   storage: vsc.Uri,
   target: vsc.Uri,
   bytes: Uint8Array,
+  editor: string,
   warn?: (message: string, error: unknown) => void
 ): Promise<StorageCopy | undefined> {
   const name = await copyName(target);
@@ -627,7 +693,7 @@ async function writeBrowserCopy(
         warn?.(`The copy of the database stays as ${copy.toString()}`, error);
         kept = copy;
       }
-      offerKeptCopy(kept, target, warn);
+      offerKeptCopy(kept, target, editor, warn);
       return kept.toString();
     },
     remove
@@ -648,7 +714,9 @@ async function writeBrowserCopy(
  *
  * workspace.fs has no conditional write either, so compare both provider
  * metadata and content immediately before the write to catch
- * coarse-timestamp races.
+ * coarse-timestamp races, and look at the destination again right after it
+ * (assertDestinationStillFile): one that is a link by then, or is gone, fails
+ * the save, which keeps the complete copy and names it.
  *
  * Given the extension's storage, the copy of an existing destination is
  * written where only this account can read it (writeLocalCopy, or
@@ -661,6 +729,7 @@ async function writeBrowserCopy(
  * @param warn - Told when a copy remains after a save that succeeded, or is
  *   made or kept somewhere other than intended
  * @param storage - The extension's storage (globalStorageUri)
+ * @param editor - The editor that opens a kept copy: an export is no database
  */
 export async function replaceWorkspaceFile(
   target: vsc.Uri,
@@ -668,13 +737,16 @@ export async function replaceWorkspaceFile(
   expectedGeneration: WorkspaceFileGeneration,
   signal?: AbortSignal,
   warn?: (message: string, error: unknown) => void,
-  storage?: vsc.Uri
+  storage?: vsc.Uri,
+  editor = `${ExtensionId}.option`
 ): Promise<void> {
   signal?.throwIfAborted();
   const temporary = siblingTemporaryUri(target);
   let copy: StorageCopy | undefined;
   let temporaryMayExist = false;
   let destinationMayBeIncomplete = false;
+  let failure = 'The database could not be written to its destination, which may now be incomplete.';
+  let written = false;
   try {
     // A provider may create or truncate the resource before rejecting writeFile.
     temporaryMayExist = true;
@@ -684,7 +756,9 @@ export async function replaceWorkspaceFile(
       // answer this write as they would the image's, room included.
       await vsc.workspace.fs.writeFile(temporary, new Uint8Array(bytes.byteLength));
       signal?.throwIfAborted();
-      copy = await (import.meta.env?.VSCODE_BROWSER_EXT ? writeBrowserCopy : writeLocalCopy)(storage, target, bytes, warn);
+      copy = await (import.meta.env?.VSCODE_BROWSER_EXT
+        ? writeBrowserCopy(storage, target, bytes, editor, warn)
+        : writeLocalCopy(storage, target, bytes, warn));
     }
     if (!copy) await vsc.workspace.fs.writeFile(temporary, bytes);
     signal?.throwIfAborted();
@@ -697,16 +771,18 @@ export async function replaceWorkspaceFile(
     }
     destinationMayBeIncomplete = true;
     await vsc.workspace.fs.writeFile(target, bytes);
+    written = true;
+    await assertDestinationStillFile(target, warn);
     destinationMayBeIncomplete = false;
   } catch (error) {
+    if (written) failure = 'The destination changed while the database was written to it and may not hold it.';
     if (destinationMayBeIncomplete && !copy) {
       throw new Error(
-        `The database could not be written to its destination, which may now be incomplete. `
-        + `A complete copy was kept as ${temporary.toString()}`,
+        `${failure} A complete copy was kept as ${temporary.toString()}`,
         { cause: error }
       );
     }
-    if (copy && destinationMayBeIncomplete && !(await workspaceFileGenerationUnchanged(target, expectedGeneration))) {
+    if (copy && destinationMayBeIncomplete && (written || !(await workspaceFileGenerationUnchanged(target, expectedGeneration)))) {
       try {
         await vsc.workspace.fs.delete(temporary, { recursive: false, useTrash: false });
       } catch (cleanupError) {
@@ -718,8 +794,7 @@ export async function replaceWorkspaceFile(
       // copy under that name holds the image of the last such error.
       const kept = copy.keep();
       throw new Error(
-        `The database could not be written to its destination, which may now be incomplete. `
-        + `A complete copy was kept as ${import.meta.env?.VSCODE_BROWSER_EXT ? await kept : kept}`,
+        `${failure} A complete copy was kept as ${import.meta.env?.VSCODE_BROWSER_EXT ? await kept : kept}`,
         { cause: error }
       );
     }

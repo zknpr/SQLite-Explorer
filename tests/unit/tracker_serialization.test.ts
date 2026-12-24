@@ -153,6 +153,60 @@ describe('ModificationTracker Serialization', () => {
         });
     });
 
+    it('keeps rows whose columns are named like the backup\'s own markers', () => {
+        const rows: Array<Record<string, string | number | bigint | null | Uint8Array>> = [
+            { __type: 'BigInt', text: 'x' },
+            { __type: 'BigInt', text: '5' },
+            { __type: 'Uint8Array', data: 'aGk=' },
+            { __type: 'Object', entries: 'x' },
+            { text: null, __type: 'BigInt' },
+            { __type: 9007199254740993n, text: new Uint8Array([0, 255]), data: -0, entries: '~sqlite-explorer-negative-zero' },
+            Object.fromEntries([['__proto__', 'own'], ['__type', 'BigInt']]),
+            // Control: an ordinary row.
+            { id: 1, label: 'plain', payload: new Uint8Array([1]) }
+        ];
+        const tracker = new ModificationTracker<LabeledModification>();
+        tracker.record({
+            label: 'Delete rows',
+            description: 'Delete rows',
+            modificationType: 'row_delete',
+            targetTable: 'log',
+            deletedRows: rows.map((row, index) => ({ rowId: index + 1, row }))
+        });
+
+        const restored = ModificationTracker.deserialize<LabeledModification>(tracker.serialize()).stepBack();
+        assert.deepStrictEqual(restored?.deletedRows?.map(({ row }) => row), rows);
+        assert.deepStrictEqual(restored?.deletedRows?.map(({ row }) => Object.keys(row)), rows.map(row => Object.keys(row)));
+    });
+
+    it('restores a backup in the format of version 1.9.2', () => {
+        const backup = (rowOfLog: string) => new TextEncoder().encode(
+            '{"timeline":[' +
+            '{"label":"Delete row","description":"Delete row","modificationType":"row_delete","targetTable":"t","deletedRows":[' +
+            '{"rowId":1,"row":{"a":{"__type":"BigInt","text":"9007199254740993"},"b":{"__type":"Uint8Array","data":"AP8="},"c":"~sqlite-explorer-negative-zero","d":"~sqlite-explorer-non-finite:Infinity","e":"~~sqlite-explorer-negative-zero"},"storageClasses":0}]},' +
+            rowOfLog +
+            '{"label":"Update a","description":"Update a","modificationType":"cell_update","targetTable":"t","targetRowId":2,"targetColumn":"a","priorValue":{"__type":"BigInt","text":"5"},"newValue":{"__type":"Uint8Array","data":"AQ=="}}],' +
+            '"checkpointIndex":0,"futureStack":[],"revertOnRestore":[],"uncommittedEntriesEvicted":false,"engineKind":"wasm","foreignKeys":1,"storageClassLists":[[{"column":"a","storageClass":"integer"},{"column":"b","storageClass":"blob"}]]}'
+        );
+        const restored = ModificationTracker.deserialize<LabeledModification>(backup(''));
+        assert.strictEqual(restored.backupEngineKind, 'wasm');
+        const [deleted, updated] = restored.getUncommittedEntries();
+        assert.deepStrictEqual(deleted.deletedRows?.[0], {
+            rowId: 1,
+            row: { a: 9007199254740993n, b: new Uint8Array([0, 255]), c: -0, d: Infinity, e: '~sqlite-explorer-negative-zero' },
+            storageClasses: [{ column: 'a', storageClass: 'integer' }, { column: 'b', storageClass: 'blob' }]
+        });
+        assert.strictEqual(updated.priorValue, 5n);
+        assert.deepStrictEqual(updated.newValue, new Uint8Array([1]));
+
+        // It wrote a row as it is, whatever its columns are named.
+        const [, logged] = ModificationTracker.deserialize<LabeledModification>(backup(
+            '{"label":"Delete row","description":"Delete row","modificationType":"row_delete","targetTable":"log",' +
+            '"deletedRows":[{"rowId":1,"row":{"__type":"BigInt","text":"x"}}]},'
+        )).getUncommittedEntries();
+        assert.deepStrictEqual(logged.deletedRows?.[0].row, { __type: 'BigInt', text: 'x' });
+    });
+
     it('preserves old and new composite primary-key identities in cell history', () => {
         const columns = [
             { identifier: 'space', declaredType: 'BLOB', position: 1 },

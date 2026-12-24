@@ -160,6 +160,7 @@ describe('atomic cell batches', () => {
                 }
                 return originalPrepare(sql, params);
             };
+            internals.instance.getRowsModified = () => 1;
             internals.queryRaw = (sql: string, params: CellValue[] = []) => {
                 if (/^SELECT CAST\(rowid AS TEXT\),/.test(sql)) {
                     assert.ok(params.length <= 32_766);

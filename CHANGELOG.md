@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.9.3
+
+### Security
+
+- Fix several security issues.
+
+### Changes
+
+- SQL has the same functions on both engines, and `median` and `stdev` besides on the WebAssembly engine and in the web demo. Nineteen others that came with the WebAssembly build, and that the native engine never had, are gone: `atn2`, `charindex`, `cot`, `coth`, `difference`, `leftstr`, `lower_quartile`, `mode`, `padc`, `padl`, `padr`, `proper`, `replicate`, `reverse`, `rightstr`, `square`, `strfilter`, `upper_quartile` and `variance`. A query or a view that calls one of them now fails on both engines.
+- An export over an existing file keeps who may use that file. Where a new file could not keep that, the export is written into the existing one; if that fails half way, a complete copy is kept and the message says where. On Windows, a file with permissions of its own that your account may not write is no longer replaced.
+- A table export shows how many rows and how much it has written. An export to this computer stops with an error before it takes the last free space of the drive: 64 MiB, or a tenth of what was free when that is less.
+- Save As to a new name is refused where a `-journal` or `-wal` file of that name is already there.
+- A database on a file system that takes no writes, and one on a remote or virtual file system beside a journal of an unfinished transaction, open read-only. Save As writes a copy that opens for edits.
+
+### Fixes
+
+- An earlier version of a database opened from Git shows that version, read-only.
+- On the native engine on macOS, Save As to a new file on an exFAT or FAT32 drive works. It always failed there.
+- An edit of a JSON cell in which an object names a key twice keeps the whole text that was typed.
+- In a table with a generated column named `rowid`, an edit changes only the row it was made in.
+- Unsaved edits are restored after a restart whatever the names of the table's columns are. Where a backup of unsaved edits cannot be read, the saved database opens read-only with a message, and the backup is kept.
+- With `sqliteExplorer.fileOperations` set to `web`, saving a cell to a file works in VS Code on the desktop, through its own dialog.
+
 ## 1.9.2
 
 ### Security

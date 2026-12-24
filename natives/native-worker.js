@@ -491,6 +491,7 @@ const LINK_REASON = 'it is a link, which SQLite does not open. Copy the database
 const UNCHECKED_REASON = 'SQLite Explorer could not check it. Try again, or copy the database file alone into a folder of your own and open the copy.';
 const HELD_FILE_REASON = 'it is a database, or the log index of one, that SQLite Explorer already has open. Copy the database file alone into a folder of your own and open the copy.';
 const WRITERS_REASON = 'it can be changed by accounts that cannot change the database. Give it the same permissions as the database and none inherited from its folder (or ask its owner to), then open the database again.';
+const ELSEWHERE_REASON = 'a rollback journal beside the database names it, and it is not a file of the database\'s folder. Open the database with the program that wrote the journal first.';
 const besideMessage = (name, reason) => `SQLite Explorer does not use '${name}', which SQLite would take as part of the database: ${reason}`;
 
 /**
@@ -548,21 +549,23 @@ function forgetBesideRefusal() {
  * Where the runtime library's VFS refuses a file beside the database
  * (folder_open in src/runtime/query-plan.c), the statement fails with
  * SQLITE_CANTOPEN; this words that refusal, or a
- * link at such a name, which SQLite does not open. Null when it recorded none.
+ * link at such a name, which SQLite does not open. On Windows a name SQLite
+ * would look up outside the database's folder (9, beside_access there) fails
+ * it with SQLITE_IOERR instead. Null when it recorded none.
  */
 function refusedBesideMessage(error) {
-  let cantOpen = false;
-  forEachWrappedError(error, candidate => { if ((Number(candidate?.errno) & 0xff) === 14) cantOpen = true; });
-  if (!cantOpen || !openedFileReader) return null;
+  let code = 0;
+  forEachWrappedError(error, candidate => { if ([10, 14].includes(Number(candidate?.errno) & 0xff)) code = candidate.errno & 0xff; });
+  if (!code || !openedFileReader) return null;
   let refused;
   try {
     refused = executeQuery(openedFileReader, 'SELECT sqlite_explorer_refused_file()', []).values[0]?.[0];
   } catch {
     return null;
   }
-  const match = typeof refused === 'string' ? /^([1-68]) (.*)$/s.exec(refused) : null;
-  if (!match) return null;
-  return besideMessage(match[2], [OWNER_REASON, SECOND_NAME_REASON, NOT_FILE_REASON, LINK_REASON, UNCHECKED_REASON, HELD_FILE_REASON, null, WRITERS_REASON][Number(match[1]) - 1]);
+  const match = typeof refused === 'string' ? /^([1-689]) (.*)$/s.exec(refused) : null;
+  if (!match || (match[1] === '9') !== (code === 10)) return null;
+  return besideMessage(match[2], [OWNER_REASON, SECOND_NAME_REASON, NOT_FILE_REASON, LINK_REASON, UNCHECKED_REASON, HELD_FILE_REASON, null, WRITERS_REASON, ELSEWHERE_REASON][Number(match[1]) - 1]);
 }
 
 /**
@@ -3709,7 +3712,7 @@ async function handleRequest(request) {
              const assertChanges = () => {
                  if (item.expectedChanges !== undefined
                    && readBatchChanges() !== item.expectedChanges) {
-                     throw new Error(`Guarded batch expected ${item.expectedChanges} changed row(s); cell history was not applied`);
+                     throw new Error(`Guarded batch expected ${item.expectedChanges} changed row(s); the batch was not applied`);
                  }
              };
              if (item.paramsList && item.paramsList.length > 0) {

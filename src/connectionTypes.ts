@@ -48,6 +48,12 @@ export interface EstablishedDatabaseConnection {
    */
   throughLink?: boolean;
   /**
+   * Read-only because VS Code says that the file system of the database's URI
+   * takes no writes (`isWritableFileSystem`), as Git's does. Save As writes the
+   * database to another file.
+   */
+  fileSystemReadOnly?: boolean;
+  /**
    * Read-only because the write-ahead log beside `file` holds changes this
    * engine did not read (WebAssembly). A table export, and Save As where it is
    * offered, ask before they write a copy, which leaves those changes out.

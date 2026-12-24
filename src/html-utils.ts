@@ -13,7 +13,8 @@ function toDashCase(str: string): string {
 }
 
 /**
- * Convert object to HTML data attributes string.
+ * Convert object to HTML data attributes string. A value stays the text of its
+ * attribute whatever characters it holds.
  *
  * @param obj - Object with string/boolean/undefined values
  * @returns HTML attribute string like 'data-foo="bar" data-baz="true"'
@@ -21,7 +22,7 @@ function toDashCase(str: string): string {
 export function toDatasetAttrs(obj: Record<string, string | boolean | undefined>): string {
   return Object.entries(obj)
     .filter(([, value]) => value != null)
-    .map(([key, value]) => `data-${toDashCase(key)}="${String(value).replace(/"/g, '&quot;')}"`)
+    .map(([key, value]) => `data-${toDashCase(key)}="${String(value).replace(/[&<>"]/g, char => `&#${char.charCodeAt(0)};`)}"`)
     .join(' ');
 }
 

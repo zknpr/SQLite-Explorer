@@ -22,11 +22,12 @@ require('module')._cache[path.resolve(baseDir, 'src/editorController.ts')] = {
     exports: { registerEditorProvider: () => ({ dispose: () => {} }) }
 };
 
+const exportCopies: { storage?: unknown } = {};
 require('module')._cache[path.resolve(baseDir, 'src/tableExporter.ts')] = {
     id: path.resolve(baseDir, 'src/tableExporter.ts'),
     filename: path.resolve(baseDir, 'src/tableExporter.ts'),
     loaded: true,
-    exports: { exportTableCommand: () => {} }
+    exports: { exportTableCommand: () => {}, exportCopies }
 };
 
 require('module')._cache[path.resolve(baseDir, 'src/virtualFileSystem.ts')] = {
@@ -315,6 +316,7 @@ describe('main.ts', () => {
                 mockContext.globalStorageUri = { ...vsc.Uri.file(storageRoot), scheme };
                 await main.activateProviders(mockContext);
                 assert.strictEqual(stagingFolders.storage, expected, scheme);
+                assert.strictEqual(exportCopies.storage, mockContext.globalStorageUri, scheme);
             }
         } finally {
             stagingFolders.storage = undefined;

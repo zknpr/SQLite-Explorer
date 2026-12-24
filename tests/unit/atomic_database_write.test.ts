@@ -5365,7 +5365,7 @@ describe('writeDatabaseSnapshotAtomically', () => {
         const failure = Object.assign(new Error(`${code}: fsync`), { code });
         const open = async (...args: Parameters<typeof fs.promises.open>) => {
           const handle = await fs.promises.open(...args);
-          if (String(args[0]) !== folder || args[1] !== 'r') return handle;
+          if (String(args[0]) !== folder || args[1] !== (fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0))) return handle;
           return new Proxy(handle, {
             get(target, property) {
               if (property === 'sync') return async () => { throw failure; };

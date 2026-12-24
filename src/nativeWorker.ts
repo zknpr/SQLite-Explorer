@@ -21,6 +21,7 @@ import { liftedEditLimit } from './core/edit-limit';
 import { canPersistLocalDatabase } from './fileWritability';
 import { buildSpawnEnv, nativeBinaryPathFor, nativeOpenedFileIs } from './nativeRuntime';
 import { sayReplaced } from './runtimeWriteLock';
+import { freeSpaceOf, freeSpaceReserve } from './freeSpace';
 
 import { uiKindToString } from './helpers';
 
@@ -810,6 +811,79 @@ export async function nativeMemoryMapBytes(
   return LINUX_LOCAL_FILESYSTEM_TYPES.has(stats.type) ? NATIVE_MMAP_BYTES : 0;
 }
 
+/**
+ * The folder SQLite makes its temporary files in, in a runtime started with
+ * `env`. On macOS and Linux the first of these that is a folder this account
+ * may write and enter (unixTempFileDir in sqlite3.c; it asks SQLITE_TMPDIR
+ * before them, which `buildSpawnEnv` does not pass on), on Windows the answer
+ * of GetTempPathW (winGetTempname). Undefined where the path would be taken
+ * from the worker's own folder, which is also SQLite's last resort.
+ */
+export function nativeTemporaryFolder(env: NodeJS.ProcessEnv, platform: string = process.platform): string | undefined {
+  const given = platform === 'win32' ? env.TMP || env.TEMP : env.TMPDIR;
+  if (given && !path.isAbsolute(given)) return undefined;
+  if (platform === 'win32') return given || undefined;
+  return [given, '/var/tmp', '/usr/tmp', '/tmp'].find(folder => {
+    if (!folder) return false;
+    try {
+      fs.accessSync(folder, fs.constants.W_OK | fs.constants.X_OK);
+      return fs.statSync(folder).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+}
+
+// How long an export's spool is written between two looks at its volume: as
+// long as SQLite would need for the room left at this rate, within these limits.
+const SPOOL_BYTES_PER_MS = 2 * 1024 * 1024;
+const SPOOL_LOOK_LEAST_MS = 2;
+const SPOOL_LOOK_MOST_MS = 250;
+
+/**
+ * Runs `make`, which fills an export's spool, and stops it before it takes
+ * the last free space of the volume SQLite's temporary files are on (in
+ * `folder`), with the reserve of an export's own file. The volume is looked
+ * at meanwhile, rather than the TEMP database limited: what SQLite sorts or
+ * collects for a view goes to files of their own there. A volume that does
+ * not say what it has free is not judged.
+ */
+async function leavingFreeSpace<T>(
+  folder: string | undefined,
+  signal: AbortSignal | undefined,
+  make: (signal?: AbortSignal) => Promise<T>
+): Promise<T> {
+  const free = folder === undefined ? undefined : await freeSpaceOf(fs, folder);
+  if (folder === undefined || free === undefined || free <= 0) return make(signal);
+  const reserve = freeSpaceReserve(free);
+  const stopped = (cause?: unknown): Error => new Error(vsc.l10n.t(
+    "The export was stopped before its temporary copy filled the volume that holds '{0}'. The destination was not changed. Free some space there and export again.",
+    folder
+  ), { cause });
+  const full = new AbortController();
+  let ended = false;
+  let timer: NodeJS.Timeout | undefined;
+  const lookAgain = (room: number): void => {
+    timer = setTimeout(async () => {
+      const left = await freeSpaceOf(fs, folder);
+      if (ended) return;
+      if (left !== undefined && left < reserve) full.abort(stopped());
+      else lookAgain(left === undefined ? room : left - reserve);
+    }, Math.min(SPOOL_LOOK_MOST_MS, Math.max(SPOOL_LOOK_LEAST_MS, room / SPOOL_BYTES_PER_MS)));
+  };
+  lookAgain(free - reserve);
+  try {
+    return await make(signal ? AbortSignal.any([signal, full.signal]) : full.signal);
+  } catch (error) {
+    // The volume was full before the next look.
+    if (error instanceof Error && /database or disk is full/.test(error.message)) throw stopped(error);
+    throw error;
+  } finally {
+    ended = true;
+    clearTimeout(timer);
+  }
+}
+
 // ============================================================================
 // Native Worker Communication
 // ============================================================================
@@ -911,6 +985,8 @@ export class NativeWorkerProcess {
   onRightsMissed?: (text: string) => void;
   /** The output channel's line for each file beside the database the runtime library replaced (`replacedBesideLine`). */
   onReplaced?: (message: string) => void;
+  /** What the runtime was started with. */
+  environment: NodeJS.ProcessEnv = {};
 
   constructor(
     private readonly binaryPath: string,
@@ -953,9 +1029,10 @@ export class NativeWorkerProcess {
       this.rejectStart = failStart;
 
       // Spawn txiki-js with the worker script
+      this.environment = buildSpawnEnv();
       const child = spawn(this.binaryPath, ['run', this.workerScript], {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: buildSpawnEnv(),
+        env: this.environment,
         shell: false
       });
       this.process = child;
@@ -1682,7 +1759,9 @@ export async function createNativeDatabaseConnection(
    * silently merge the edits made here, so the database is closed only when
    * its -wal was created by this open (or by the open of a worker stopped
    * before it, walsOfStoppedOpens) and still holds nothing; closing then
-   * removes it and the -shm again.
+   * removes it and the -shm again. A connection opened read-only removes
+   * neither: SQLite leaves both, empty, and they are not removed here, where
+   * another program may have opened them since.
    */
   const closingChangesNothing = (): boolean => {
     if (!openedPath) return true;
@@ -4594,12 +4673,15 @@ export async function createNativeDatabaseConnection(
           let result: NativeQueryResult;
           if (isGeneratedExportSpoolStatement(sql)) {
             const boundary = `/*sqlite_explorer_boundary_${crypto.randomUUID().replace(/-/g, '')}*/`;
-            result = await worker.call<NativeQueryResult>(
+            const run = (until?: AbortSignal): Promise<NativeQueryResult> => worker.call<NativeQueryResult>(
               'queryExportSpool',
               [`${sql}\n${boundary}`, sql, boundary, params, queryTimeout],
               queryTimeout + BOUNDED_QUERY_TRANSPORT_MARGIN_MS,
-              signal
+              until
             );
+            result = /^CREATE /i.test(sql)
+              ? await leavingFreeSpace(nativeTemporaryFolder(worker.environment), signal, run)
+              : await run(signal);
           } else {
             signal?.throwIfAborted();
             // Only a SELECT counts as a read. Callers also send savepoint
@@ -5696,7 +5778,7 @@ export async function createNativeDatabaseConnection(
           intent: ViewDefinitionIntent = 'edit'
         ) => {
           assertUsableSqlIdentifier(view, 'View name');
-          if (forceReadOnly) {
+          if (readOnly) {
             throw new Error('View validation is unavailable because the database is read-only');
           }
           const body = normalizeViewSelectSql(selectSql);
@@ -5730,7 +5812,7 @@ export async function createNativeDatabaseConnection(
           signal?: AbortSignal
         ) => {
           assertUsableSqlIdentifier(view, 'View name');
-          if (forceReadOnly) {
+          if (readOnly) {
             throw new Error('View preview is unavailable because the database is read-only');
           }
           const body = normalizeViewSelectSql(selectSql);
@@ -5794,7 +5876,7 @@ export async function createNativeDatabaseConnection(
 
         createView: async (view: string, selectSql: string): Promise<ViewDefinition> => {
           assertUsableSqlIdentifier(view, 'View name');
-          if (forceReadOnly) {
+          if (readOnly) {
             throw new Error('View creation is unavailable because the database is read-only');
           }
           const body = normalizeViewSelectSql(selectSql);
@@ -5824,7 +5906,7 @@ export async function createNativeDatabaseConnection(
           expectedSql?: string,
           expectedTriggers?: readonly ViewTriggerDefinition[]
         ): Promise<ViewEditResult> => {
-          if (forceReadOnly) {
+          if (readOnly) {
             throw new Error('View editing is unavailable because the database is read-only');
           }
           const body = normalizeViewSelectSql(selectSql);
@@ -5876,7 +5958,7 @@ export async function createNativeDatabaseConnection(
           expectedSql?: string,
           expectedTriggers?: readonly ViewTriggerDefinition[]
         ): Promise<ViewDefinition> => {
-          if (forceReadOnly) {
+          if (readOnly) {
             throw new Error('View deletion is unavailable because the database is read-only');
           }
           const savepointName = createSavepointName('sp_drop_view');
@@ -6663,7 +6745,7 @@ export async function createNativeDatabaseConnection(
             );
           }
 
-          const batchItems: { sql: string; paramsList?: CellValue[][], params?: CellValue[] }[] = [];
+          const batchItems: { sql: string; paramsList: CellValue[][]; expectedChanges: number }[] = [];
           const escapedTable = escapeMainIdentifier(table);
           const savepointName = createSavepointName('sp_update_batch');
           await beginNativeSavepoint(savepointName);
@@ -6818,14 +6900,14 @@ export async function createNativeDatabaseConnection(
                 return [update.value, rowIdNum];
             });
 
-            batchItems.push({ sql, paramsList });
+            batchItems.push({ sql, paramsList, expectedChanges: 1 });
           }
 
           if (batchItems.length > 0 && !setsChildKeys) {
             await worker.call('execBatch', [batchItems]);
           } else if (setsChildKeys) {
             // Each UPDATE with its changes(), in order, within the request bounds.
-            const units = batchItems.flatMap(item => (item.paramsList ?? []).map(params => [
+            const units = batchItems.flatMap(item => item.paramsList.map(params => [
               { sql: item.sql, params },
               { sql: 'SELECT changes()', params: [] as CellValue[] }
             ]));
@@ -6838,7 +6920,7 @@ export async function createNativeDatabaseConnection(
             )) {
               const counted = await queryNativeBatch(group.flat(), 2);
               for (let index = 1; index < counted.length; index += 2) {
-                updatedDirectly += Number(counted[index].values?.[0]?.[0]);
+                if (Number(counted[index].values?.[0]?.[0]) === 1) updatedDirectly++;
               }
             }
             assertUpdateChangedOnlyItsRows(

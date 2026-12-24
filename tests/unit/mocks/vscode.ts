@@ -37,10 +37,11 @@ export const mockVscode = {
             };
             return uri;
         },
-        from: (components: { scheme: string, path: string, query?: string }) => ({
+        from: (components: { scheme: string, path: string, query?: string }): any => ({
             scheme: components.scheme,
             path: components.path,
             query: components.query || '',
+            with: (change: { scheme?: string, path?: string, query?: string }) => mockVscode.Uri.from({ ...components, ...change }),
             toString: () => `${components.scheme}://${components.path}${components.query ? '?' + components.query : ''}`
         }),
         file: (path: string) => ({
@@ -174,7 +175,9 @@ export const mockVscode = {
             readFile: (_uri: any) => Promise.resolve(new Uint8Array()),
             writeFile: (_uri: any, _bytes: Uint8Array) => Promise.resolve(),
             rename: (_from: any, _to: any, _options?: any) => Promise.resolve(),
-            delete: (_uri: any, _options?: any) => Promise.resolve()
+            delete: (_uri: any, _options?: any) => Promise.resolve(),
+            // As VS Code answers for a file system it does not know.
+            isWritableFileSystem: (_scheme: string): boolean | undefined => undefined
         }
     },
     ProgressLocation: {

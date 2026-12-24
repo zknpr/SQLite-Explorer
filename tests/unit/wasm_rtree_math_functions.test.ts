@@ -14,9 +14,10 @@ import type { DatabaseOperations } from '../../src/core/types';
 /**
  * The WebAssembly build enables R*Tree, which GeoPackage files use for their
  * spatial index, and SQLite's math functions, which the native build has.
- * extension-functions.c still provides the functions only sql.js had; where
- * SQLite defines the same name and argument count, SQLite's built-in is used,
- * so log(X) is base 10 on both engines. Its libm can differ from a native
+ * The function set sql.js contributes (extension-functions.c) is not
+ * registered, so a scalar function is SQLite's own on both engines, and log(X)
+ * is base 10; the WebAssembly build defines median() and stdev() beside them
+ * (src/core/sqljs-functions.ts). Its libm can differ from a native
  * libm in the last digit; what the WebAssembly build does with a schema that
  * uses a math function is in wasm_math_schema.test.ts.
  */
@@ -144,10 +145,7 @@ const ADDED_MATH: Array<[string, string, string]> = [
     ['pow(-8, 0.5)', 'null', 'NULL']
 ];
 
-/**
- * Functions sql.js always had. Those SQLite also defines give SQLite's results;
- * the rest keep the results they had before this build.
- */
+/** Functions sql.js always had. Those SQLite also defines give SQLite's results. */
 const LEGACY: Array<[string, string, string]> = [
     // Base 10, as SQLite's log(X); extension-functions.c's was the natural logarithm.
     ['log(100)', 'real', '2.0'],
@@ -159,15 +157,9 @@ const LEGACY: Array<[string, string, string]> = [
     ["cos('abc')", 'null', 'NULL'],
     ['sqrt(16)', 'real', '4.0'],
     ['power(2, 10)', 'real', '1024.0'],
-    ['square(3)', 'integer', '9'],
     ['sign(-4)', 'integer', '-1'],
-    ['cot(1)', 'real', '0.64209261593433065'],
-    ['atn2(1, 1)', 'real', '0.78539816339744828'],
-    ["reverse('abc')", 'text', "'cba'"],
-    ["padl('7', 3)", 'text', "'  7'"],
-    ['(SELECT median(column1) FROM (VALUES (1), (5), (3)))', 'integer', '3'],
-    ['(SELECT stdev(column1) FROM (VALUES (1), (3)))', 'real', '1.4142135623730952'],
-    ['(SELECT mode(column1) FROM (VALUES (1), (3), (3)))', 'integer', '3']
+    ['(SELECT median(column1) FROM (VALUES (1), (5), (3)))', 'real', '3.0'],
+    ['(SELECT stdev(column1) FROM (VALUES (1), (3)))', 'real', '1.4142135623730952']
 ];
 
 async function evaluate(ops: DatabaseOperations, cases: Array<[string, string, string]>) {
@@ -183,35 +175,25 @@ async function functionList(ops: DatabaseOperations): Promise<Set<string>> {
     return new Set((await rows(ops, 'SELECT name, narg FROM pragma_function_list')).map(([name, narg]) => `${name}/${narg}`));
 }
 
-/** Functions only sql.js defines, with the results they had before SQLite's built-ins took the shared names. */
-const SQLJS_ONLY: Array<[string, string, string]> = [
-    ['atn2(1, 2)', 'real', '0.46364760900080609'],
-    ["atn2('abc', 1)", 'real', '0.0'],
-    ["charindex('b', 'abcb')", 'integer', '2'],
-    ["charindex('b', 'abcb', 3)", 'integer', '4'],
-    ['cot(2)', 'real', '-0.45765755436028577'],
-    ['cot(0)', 'real', '9.0e+999'],
-    ['coth(2)', 'real', '1.0373147207275482'],
-    ["difference('Robert', 'Rupert')", 'integer', '4'],
-    ["leftstr('abcdef', 2)", 'text', "'ab'"],
-    ["rightstr('abcdef', 2)", 'text', "'ef'"],
-    ["padc('ab', 6)", 'text', "'  ab  '"],
-    ["padl('ab', 4)", 'text', "'  ab'"],
-    ["padr('ab', 4)", 'text', "'ab  '"],
-    ["proper('hello wORLD')", 'text', "'Hello World'"],
-    ["replicate('ab', 3)", 'text', "'ababab'"],
-    ["reverse('héllo')", 'text', "'olléh'"],
-    ['square(2.5)', 'real', '6.25'],
-    ["square('abc')", 'real', '0.0'],
-    ['square(NULL)', 'null', 'NULL'],
-    ["strfilter('abcdef', 'bdf')", 'text', "'bdf'"],
+/** The functions the WebAssembly build defines beside SQLite's own, with their results. */
+const STATISTICS: Array<[string, string, string]> = [
     ['(SELECT median(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'real', '3.0'],
-    ['(SELECT mode(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'integer', '2'],
-    ['(SELECT lower_quartile(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'integer', '2'],
-    ['(SELECT upper_quartile(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'integer', '7'],
+    ['(SELECT median(column1) FROM (VALUES (9), (NULL), (-1), (10), (NULL)))', 'real', '9.0'],
+    ['(SELECT median(column1) FROM (VALUES (1760000000000), (1760000000002)))', 'real', '1760000000001.0'],
+    ["(SELECT median(column1) FROM (VALUES ('12'), ('7 apples'), ('abc')))", 'real', '7.0'],
+    ['(SELECT median(column1) FROM (VALUES (NULL)))', 'null', 'NULL'],
+    ['(SELECT median(column1) = 1e308 FROM (VALUES (1e308), (1e308)))', 'integer', '1'],
+    ['(SELECT median(column1) = -1.25e308 FROM (VALUES (-1e308), (-1.5e308)))', 'integer', '1'],
+    ['(SELECT median(column1) = 5e-324 FROM (VALUES (5e-324), (5e-324)))', 'integer', '1'],
     ['(SELECT stdev(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'real', '3.1885210782848317'],
-    ['(SELECT variance(column1) FROM (VALUES (1), (2), (2), (4), (7), (9)))', 'real', '10.166666666666666']
+    ['(SELECT stdev(column1) FROM (VALUES (1), (NULL), (3)))', 'real', '1.4142135623730952'],
+    ['(SELECT stdev(column1) FROM (VALUES (5)))', 'real', '0.0']
 ];
+
+/** The other functions sql.js can contribute, which neither engine has. */
+const NOT_REGISTERED = ('atn2/2 charindex/2 charindex/3 cot/1 coth/1 difference/2 leftstr/2 lower_quartile/1 mode/1 ' +
+    'padc/2 padl/2 padr/2 proper/1 replicate/2 reverse/1 rightstr/2 square/1 strfilter/2 upper_quartile/1 ' +
+    'variance/1').split(' ');
 
 /** The (name, narg) pairs that both SQLite's built-ins and extension-functions.c define. */
 const SHARED_PAIRS = ('acos/1 asin/1 atan/1 atan2/2 acosh/1 asinh/1 atanh/1 degrees/1 radians/1 cos/1 sin/1 ' +
@@ -271,51 +253,48 @@ function ulpDistance(x: number, y: number): bigint {
     return distance < 0n ? -distance : distance;
 }
 
-/** All 206 (name, narg) pairs of the WebAssembly build before SQLite's built-ins took the shared names. */
+/** The (name, narg) pairs of the WebAssembly build before SQLite's built-ins took the shared names, without NOT_REGISTERED. */
 const PREVIOUS_WASM_FUNCTIONS = (
-    '->/2 ->>/2 abs/1 acos/1 acosh/1 asin/1 asinh/1 atan/1 atan2/2 atanh/1 atn2/2 avg/1 bm25/-1 ceil/1 ' +
-    'ceiling/1 changes/0 char/-1 charindex/2 charindex/3 coalesce/-4 concat/-3 concat_ws/-4 cos/1 cosh/1 cot/1 ' +
-    'coth/1 count/0 count/1 cume_dist/0 current_date/0 current_time/0 current_timestamp/0 date/-1 datetime/-1 ' +
-    'degrees/1 dense_rank/0 difference/2 exp/1 first_value/1 floor/1 format/-1 fts3_tokenizer/1 ' +
-    'fts3_tokenizer/2 fts5/1 fts5_get_locale/-1 fts5_insttoken/1 fts5_locale/2 fts5_source_id/0 glob/2 ' +
-    'group_concat/1 group_concat/2 hex/1 highlight/-1 if/-4 ifnull/2 iif/-4 instr/2 json/1 json_array/-1 ' +
-    'json_array_insert/-1 json_array_length/1 json_array_length/2 json_error_position/1 json_extract/-1 ' +
-    'json_group_array/1 json_group_object/2 json_insert/-1 json_object/-1 json_patch/2 json_pretty/1 ' +
-    'json_pretty/2 json_quote/1 json_remove/-1 json_replace/-1 json_set/-1 json_type/1 json_type/2 json_valid/1 ' +
-    'json_valid/2 jsonb/1 jsonb_array/-1 jsonb_array_insert/-1 jsonb_extract/-1 jsonb_group_array/1 ' +
-    'jsonb_group_object/2 jsonb_insert/-1 jsonb_object/-1 jsonb_patch/2 jsonb_remove/-1 jsonb_replace/-1 ' +
-    'jsonb_set/-1 julianday/-1 lag/1 lag/2 lag/3 last_insert_rowid/0 last_value/1 lead/1 lead/2 lead/3 ' +
-    'leftstr/2 length/1 like/2 like/3 likelihood/2 likely/1 ln/1 log/1 log/2 log10/1 log2/1 lower/1 ' +
-    'lower_quartile/1 ltrim/1 ltrim/2 match/2 matchinfo/1 matchinfo/2 max/-3 max/1 median/1 min/-3 min/1 mod/2 ' +
-    'mode/1 nth_value/2 ntile/1 nullif/2 octet_length/1 offsets/1 optimize/1 padc/2 padl/2 padr/2 ' +
-    'percent_rank/0 pi/0 pow/2 power/2 printf/-1 proper/1 quote/1 radians/1 random/0 randomblob/1 rank/0 ' +
-    'replace/3 replicate/2 reverse/1 rightstr/2 round/1 round/2 row_number/0 rtreecheck/-1 rtreedepth/1 ' +
-    'rtreenode/2 rtrim/1 rtrim/2 sign/1 sin/1 sinh/1 snippet/-1 sqlite_compileoption_get/1 ' +
-    'sqlite_compileoption_used/1 sqlite_explorer_cell_metadata/-1 sqlite_explorer_cell_pack/-1 ' +
-    'sqlite_explorer_cell_preview/3 sqlite_explorer_cell_text_check/2 sqlite_explorer_like_any/-1 ' +
-    'sqlite_explorer_query_plan/-1 sqlite_explorer_real_texts/-1 sqlite_log/2 sqlite_source_id/0 ' +
-    'sqlite_version/0 sqrt/1 square/1 stdev/1 strfilter/2 strftime/-1 string_agg/2 substr/2 substr/3 ' +
+    '->/2 ->>/2 abs/1 acos/1 acosh/1 asin/1 asinh/1 atan/1 atan2/2 atanh/1 avg/1 bm25/-1 ceil/1 ceiling/1 ' +
+    'changes/0 char/-1 coalesce/-4 concat/-3 concat_ws/-4 cos/1 cosh/1 count/0 count/1 cume_dist/0 ' +
+    'current_date/0 current_time/0 current_timestamp/0 date/-1 datetime/-1 degrees/1 dense_rank/0 exp/1 ' +
+    'first_value/1 floor/1 format/-1 fts3_tokenizer/1 fts3_tokenizer/2 fts5/1 fts5_get_locale/-1 ' +
+    'fts5_insttoken/1 fts5_locale/2 fts5_source_id/0 glob/2 group_concat/1 group_concat/2 hex/1 highlight/-1 ' +
+    'if/-4 ifnull/2 iif/-4 instr/2 json/1 json_array/-1 json_array_insert/-1 json_array_length/1 ' +
+    'json_array_length/2 json_error_position/1 json_extract/-1 json_group_array/1 json_group_object/2 ' +
+    'json_insert/-1 json_object/-1 json_patch/2 json_pretty/1 json_pretty/2 json_quote/1 json_remove/-1 ' +
+    'json_replace/-1 json_set/-1 json_type/1 json_type/2 json_valid/1 json_valid/2 jsonb/1 jsonb_array/-1 ' +
+    'jsonb_array_insert/-1 jsonb_extract/-1 jsonb_group_array/1 jsonb_group_object/2 jsonb_insert/-1 ' +
+    'jsonb_object/-1 jsonb_patch/2 jsonb_remove/-1 jsonb_replace/-1 jsonb_set/-1 julianday/-1 lag/1 lag/2 ' +
+    'lag/3 last_insert_rowid/0 last_value/1 lead/1 lead/2 lead/3 length/1 like/2 like/3 likelihood/2 ' +
+    'likely/1 ln/1 log/1 log/2 log10/1 log2/1 lower/1 ltrim/1 ltrim/2 match/2 matchinfo/1 matchinfo/2 max/-3 ' +
+    'max/1 median/1 min/-3 min/1 mod/2 nth_value/2 ntile/1 nullif/2 octet_length/1 offsets/1 optimize/1 ' +
+    'percent_rank/0 pi/0 pow/2 power/2 printf/-1 quote/1 radians/1 random/0 randomblob/1 rank/0 replace/3 ' +
+    'round/1 round/2 row_number/0 rtreecheck/-1 rtreedepth/1 rtreenode/2 rtrim/1 rtrim/2 sign/1 sin/1 sinh/1 ' +
+    'snippet/-1 sqlite_compileoption_get/1 sqlite_compileoption_used/1 sqlite_explorer_cell_metadata/-1 ' +
+    'sqlite_explorer_cell_pack/-1 sqlite_explorer_cell_preview/3 sqlite_explorer_cell_text_check/2 ' +
+    'sqlite_explorer_like_any/-1 sqlite_explorer_query_plan/-1 sqlite_explorer_real_texts/-1 sqlite_log/2 ' +
+    'sqlite_source_id/0 sqlite_version/0 sqrt/1 stdev/1 strftime/-1 string_agg/2 substr/2 substr/3 ' +
     'substring/2 substring/3 subtype/1 sum/1 tan/1 tanh/1 time/-1 timediff/2 total/1 total_changes/0 trim/1 ' +
-    'trim/2 trunc/1 typeof/1 unhex/1 unhex/2 unicode/1 unistr/1 unistr_quote/1 unixepoch/-1 unlikely/1 upper/1 ' +
-    'upper_quartile/1 variance/1 zeroblob/1'
+    'trim/2 trunc/1 typeof/1 unhex/1 unhex/2 unicode/1 unistr/1 unistr_quote/1 unixepoch/-1 unlikely/1 ' +
+    'upper/1 zeroblob/1'
 ).split(' ');
 
 /**
- * Schemas on reverse(), a function only sql.js defines, as a SQLite with a
- * deterministic reverse() writes them. sql.js's reverse() is not
- * deterministic, so these stay refused: registering it must not load the
- * schema first, while SQLite still ignores unknown functions.
+ * Schemas on reverse(), as a SQLite with a deterministic reverse() writes
+ * them, with the row each one holds. SQLite ignores a function it does not
+ * have while it loads a schema, and refuses a write that must call it.
  */
-const SQLJS_ONLY_SCHEMAS: Array<[string, string, RegExp]> = [
+const UNKNOWN_FUNCTION_SCHEMAS: Array<[string, string, unknown[]]> = [
     ['an index on reverse(x)',
         "CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('ab'); CREATE INDEX t_rev ON t(reverse(x))",
-        /malformed database schema \(t_rev\) - non-deterministic functions prohibited in index expressions/],
+        ['ab']],
     ['a stored generated column using reverse',
         "CREATE TABLE t (x TEXT, y TEXT GENERATED ALWAYS AS (reverse(x)) STORED); INSERT INTO t (x) VALUES ('ab')",
-        /malformed database schema \(t\) - non-deterministic functions prohibited in generated columns/],
+        ['ab', 'ba']],
     ['a partial index whose WHERE uses reverse',
         "CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('ab'); CREATE INDEX t_partial ON t(x) WHERE reverse(x) <> ''",
-        /malformed database schema \(t_partial\) - non-deterministic functions prohibited in partial index WHERE clauses/]
+        ['ab']]
 ];
 
 function deterministicReverseImage(schema: string): Uint8Array {
@@ -427,7 +406,7 @@ describe('WebAssembly math functions', () => {
         await withNative(async ops => assert.deepEqual(await evaluate(ops, ADDED_MATH), ADDED_MATH));
     });
 
-    it('gives the shared names SQLite\'s results and keeps the others, without printing anything', async () => {
+    it('gives the shared names SQLite\'s results, and median and stdev, without printing anything', async () => {
         const printed: unknown[][] = [];
         const methods = ['log', 'info', 'warn', 'error'] as const;
         const originals = methods.map(method => console[method]);
@@ -443,11 +422,54 @@ describe('WebAssembly math functions', () => {
         assert.doesNotMatch(fs.readFileSync('vendor/sql.js/sql-wasm.js', 'utf8'), /legacy function/);
     });
 
-    it('keeps the results of the functions only sql.js defines', async () => {
-        await withWasm(async ops => assert.deepEqual(await evaluate(ops, SQLJS_ONLY), SQLJS_ONLY));
+    it('gives median and stdev over numbers, NULLs and text', async () => {
+        await withWasm(async ops => assert.deepEqual(await evaluate(ops, STATISTICS), STATISTICS));
     });
 
-    it('keeps every function of the previous build', async () => {
+    it('has the scalar functions of the native engine and no contributed ones', async () => {
+        await withWasm(async ops => {
+            const wasm = await functionList(ops);
+            assert.deepEqual(NOT_REGISTERED.filter(entry => wasm.has(entry)), []);
+            await assert.rejects(ops.executeQuery("SELECT reverse('abc')"), /no such function: reverse/);
+        });
+    });
+
+    it('gives the median of a long sorted column and goes on answering', async () => {
+        await withWasm(async ops => {
+            const sorted = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60000) SELECT';
+            assert.deepEqual(await rows(ops, `${sorted} median(i), round(stdev(i), 3) FROM n`), [[30000.5, 17320.652]]);
+            assert.deepEqual(await rows(ops, `${sorted} i % 2 AS odd, median(i) FROM n GROUP BY odd`), [[0, 30001], [1, 30000]]);
+            assert.deepEqual(await rows(ops, 'SELECT 1'), [[1]]);
+        });
+    });
+
+    it('has the same functions on a database read page by page', async () => {
+        fs.mkdirSync('.tmp', { recursive: true });
+        const directory = fs.mkdtempSync(path.resolve('.tmp/wasm-paged-functions-'));
+        const file = path.join(directory, 'paged.db');
+        const seed = new DatabaseSync(file);
+        seed.exec('CREATE TABLE t (x); INSERT INTO t VALUES (3), (1), (2)');
+        seed.close();
+        try {
+            for (const readOnlyMode of [false, true]) {
+                const opened = await createDatabaseEngine({
+                    content: null, filePath: file, maxSize: 0, readOnlyMode, allowPagedFallback: true, pagedOpenThresholdBytes: 1
+                });
+                try {
+                    assert.equal(opened.storage, 'paged');
+                    assert.deepEqual(await rows(opened.operations!, 'SELECT median(x), stdev(x) FROM t'), [[2, 1]]);
+                    const names = await functionList(opened.operations!);
+                    assert.deepEqual(NOT_REGISTERED.filter(entry => names.has(entry)), []);
+                } finally {
+                    (opened.operations as WasmDatabaseEngine).shutdown();
+                }
+            }
+        } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('keeps every other function of the previous build', async () => {
         await withWasm(async ops => {
             const wasm = await functionList(ops);
             assert.deepEqual(PREVIOUS_WASM_FUNCTIONS.filter(entry => !wasm.has(entry)), []);
@@ -486,13 +508,15 @@ describe('WebAssembly math functions', () => {
         assert.deepEqual(mismatches, []);
     });
 
-    for (const [label, schema, message] of SQLJS_ONLY_SCHEMAS) {
-        it(`refuses a file with ${label}, a function only sql.js defines`, async () => {
+    for (const [label, schema, row] of UNKNOWN_FUNCTION_SCHEMAS) {
+        it(`shows the rows of a file with ${label}, a function neither engine has, and refuses an insert`, async () => {
             const engine = (await createDatabaseEngine({ content: deterministicReverseImage(schema), maxSize: 0, readOnlyMode: false }))
                 .operations as WasmDatabaseEngine;
             try {
-                await assert.rejects(engine.fetchSchema(), message);
-                await assert.rejects(engine.executeQuery("INSERT INTO t (x) VALUES ('cd')"), message);
+                await engine.fetchSchema();
+                assert.deepEqual(await rows(engine, 'SELECT * FROM t'), [row]);
+                await assert.rejects(engine.executeQuery("INSERT INTO t (x) VALUES ('cd')"), /unknown function: reverse\(\)/);
+                assert.deepEqual(await rows(engine, 'SELECT * FROM t'), [row]);
             } finally {
                 engine.shutdown();
             }

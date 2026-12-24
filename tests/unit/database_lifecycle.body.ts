@@ -2226,6 +2226,74 @@ it('refuses a native Save As that cannot read the file through the folder it was
     });
   }
 
+  for (const whose of ['this account\'s', 'of an account that may not change the database'] as const) {
+    it(`opens read-only, ${whose === 'this account\'s' ? 'as it was before that transaction' : 'from its main file alone'}, a database whose rollback journal, ${whose}, names a transaction across several databases`, { skip: process.platform === 'win32' }, async () => {
+      const shown = warningsShown();
+      const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
+      const committed = crashedTransaction(file), alone = namesAlone(file);
+      nameSuperJournal(file, path.join(folder, 'other', 'main.db-mj0A1B2C9F1'));
+      const { sidecarOwner } = require('../../src/pagedWritableSave') as typeof import('../../src/pagedWritableSave');
+      if (whose !== 'this account\'s') mock.method(sidecarOwner, 'of', (stats: fs.Stats, name: string) => name.endsWith('-journal') ? stats.uid + 1 : stats.uid);
+      const before = [fileState(file), fileState(`${file}-journal`)], copies = viewCopiesMade();
+      const document = await nativeFirst(() => open(vscode.Uri.file(file)));
+      assert.equal(document.isReadOnlyMode, true);
+      assert.equal(await namesShown(document), whose === 'this account\'s' ? committed : alone);
+      assert.equal(shown.length, 1);
+      assert.match(shown[0], whose === 'this account\'s'
+        ? /is opened read-only, as it was before the transaction in its rollback journal\. That transaction spans several databases/
+        : /is opened read-only from its main file alone, which may be part way through a transaction: SQLite Explorer does not use the rollback journal beside it/);
+      await document.dispose(); documents.delete(document);
+      assert.deepEqual([fileState(file), fileState(`${file}-journal`)], before);
+      assert.deepEqual(copies.filter(at => fs.existsSync(at)), []);
+    });
+  }
+
+  it('names in one line of the output channel, control characters escaped, the super-journal a rollback journal names in another folder', async () => {
+    warningsShown();
+    const said: string[] = [];
+    factoryOutput = { appendLine: (line: string) => { said.push(line); } };
+    const folder = fs.realpathSync.native(directory);
+    for (const [at, [name, given]] of [
+      ['a\r\nb\x1b[2K\u0085\u2028c', '/other/a\\r\\nb\\u001b[2K\\u0085\\u2028c'],
+      ['main.db-mj0A1B2C9F1', '/other/main.db-mj0A1B2C9F1'],
+      ['n'.repeat(400), `/other/${'n'.repeat(400)}`]
+    ].entries()) {
+      const file = path.join(folder, `${at}.db`);
+      const committed = crashedTransaction(file);
+      // A name of the record's alone: no such file is made.
+      nameSuperJournal(file, `/other/${name}`);
+      said.length = 0;
+      const document = await nativeFirst(() => open(vscode.Uri.file(file)));
+      assert.equal(await namesShown(document), committed);
+      assert.deepEqual(said.filter(line => /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(line)), []);
+      const lines = said.filter(line => line.includes('its record names'));
+      assert.equal(lines.length, 1);
+      assert.ok(lines[0].includes(`(its record names "${given}")`), lines[0]);
+      await document.dispose(); documents.delete(document);
+    }
+  });
+
+  it('copies nothing of such a database past the size limit, saying why, and shows it once the limit is raised', async () => {
+    warningsShown();
+    const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
+    const committed = crashedTransaction(file);
+    nameSuperJournal(file, path.join(folder, 'other', 'main.db-mj0A1B2C9F1'));
+    let limitMb = (fs.statSync(file).size - 1) / 2 ** 20;
+    mock.method(vscode.workspace, 'getConfiguration', () => ({ get: (name: string, fallback: unknown) => name === 'maxFileSize' ? limitMb : fallback, inspect: () => undefined }) as unknown as vscode.WorkspaceConfiguration);
+    const copies = viewCopiesMade();
+    await nativeFirst(async () => {
+      const document = await open(vscode.Uri.file(file));
+      assert.equal(document.isConnected, false);
+      assert.match(document.reloadRequiredReason!, /holds a transaction that SQLite Explorer does not recover\.[^]* It could not be shown read-only from a copy either: File size \(.*\) exceeds the maximum allowed size/);
+      assert.deepEqual(copies, []);
+      // Raised to the database's own size: the journal beside it does not count.
+      limitMb = fs.statSync(file).size / 2 ** 20;
+      await document.reloadFromDisk();
+      assert.equal(document.isReadOnlyMode, true);
+      assert.equal(await namesShown(document), committed);
+    });
+  });
+
   it('opens read-only, as it is, a database whose rollback journal names a super-journal in its own folder that is not there', async () => {
     const shown = warningsShown();
     const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
@@ -2836,6 +2904,250 @@ it('refuses a native Save As that cannot read the file through the folder it was
     assert.match(shown.at(-1)!, /reached through a link, so it is opened read-only/);
     await assert.rejects(restored.saveAs(remote(file), token), /reached through a link whose target this file system does not show/);
     assert.equal(nameIn(file), 'value');
+  });
+
+  /** A database at a local file's path on another file system, which serves `bytes` there. */
+  function servedAt(file: string, bytes: Uint8Array, scheme: string): vscode.Uri {
+    const served = (at: string): vscode.Uri => ({
+      scheme, authority: '', path: at, fsPath: at, query: 'ref=HEAD', fragment: '',
+      with: (change: { path?: string }) => served(change.path ?? at),
+      toString: () => `${scheme}:${at}?ref=HEAD`
+    }) as unknown as vscode.Uri;
+    mock.method(vscode.workspace.fs, 'stat', async (uri: vscode.Uri) => {
+      if (uri.scheme === scheme && uri.path === file) return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: bytes.length };
+      throw Object.assign(new Error('not found'), { code: 'FileNotFound' });
+    });
+    // The served database; the backup as warningsShown hands it.
+    mock.method(vscode.workspace.fs, 'readFile', async (uri: vscode.Uri) => new Uint8Array(uri.scheme === scheme && uri.path === file ? bytes : backup));
+    return served(file);
+  }
+
+  for (const scheme of ['git', 'vscode-remote']) {
+    it(`opens a ${scheme}: database as its file system serves it`, async () => {
+      const file = (await fixture('data.db', 'local')).fsPath;
+      const served = servedAt(file, fs.readFileSync((await fixture('served.db', 'served')).fsPath), scheme);
+      const before = fileState(file);
+      const document = await nativeFirst(() => open(served));
+      assert.equal(await value(document), 'served');
+      assert.equal(await document.databaseOperations.engineKind, 'wasm');
+      await document.hostBridge.updateCell('items', 1, 'name', 'edited');
+      assert.equal(await value(document), 'edited');
+      assert.deepEqual(fileState(file), before);
+      // A save goes to that file system too.
+      const written: vscode.Uri[] = [];
+      mock.method(vscode.workspace.fs, 'writeFile', async (uri: vscode.Uri) => { written.push(uri); });
+      await document.save(token);
+      assert.ok(written.length > 0 && written.every(uri => uri.scheme === scheme));
+      assert.deepEqual(fileState(file), before);
+      // The local file itself opens on the native engine as before.
+      const local = await nativeFirst(() => open(vscode.Uri.file(file)));
+      assert.equal(await local.databaseOperations.engineKind, 'native');
+      assert.equal(await value(local), 'local');
+    });
+  }
+
+  /**
+   * `files`, by path, on a file system of `scheme`; the URI of the one at `at`.
+   * Git's file system reads the path its URI's query holds, not the URI's own (`byQuery`).
+   */
+  function servedFiles(files: Record<string, Uint8Array>, at: string, scheme: string, byQuery = false): vscode.Uri {
+    const uriOf = (of: { path: string; query: string }): vscode.Uri => ({
+      scheme, authority: '', fsPath: of.path, fragment: '', ...of,
+      with: (change: { path?: string; query?: string }) => uriOf({ path: change.path ?? of.path, query: change.query ?? of.query }),
+      toString: () => `${scheme}:${of.path}?${of.query}`
+    }) as unknown as vscode.Uri;
+    const fileAt = (uri: vscode.Uri): Uint8Array | undefined =>
+      uri.scheme === scheme ? files[byQuery ? JSON.parse(uri.query).path : uri.path] : undefined;
+    mock.method(vscode.workspace.fs, 'stat', async (uri: vscode.Uri) => {
+      const found = fileAt(uri);
+      if (found) return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: found.length };
+      throw Object.assign(new Error('not found'), { code: 'FileNotFound' });
+    });
+    mock.method(vscode.workspace.fs, 'readFile', async (uri: vscode.Uri) => new Uint8Array(fileAt(uri) ?? backup));
+    return uriOf({ path: at, query: byQuery ? JSON.stringify({ path: at, ref: 'HEAD' }) : '' });
+  }
+
+  it('opens read-only from its main file alone a database whose rollback journal on another file system holds a transaction, for Save As to write to another file', async () => {
+    const shown = warningsShown();
+    const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
+    crashedTransaction(file);
+    const alone = namesAlone(file);
+    const uri = servedFiles({ '/work/main.db': fs.readFileSync(file), '/work/main.db-journal': fs.readFileSync(`${file}-journal`) }, '/work/main.db', 'vscode-vfs');
+    const written: vscode.Uri[] = [];
+    mock.method(vscode.workspace.fs, 'writeFile', async (at: vscode.Uri) => { written.push(at); });
+    const document = await nativeFirst(() => open(uri));
+    assert.equal(document.isReadOnlyMode, true);
+    assert.equal(await namesShown(document), alone);
+    assert.deepEqual(shown, ['{0} is opened read-only from its main file alone, which may be part way through a transaction: SQLite Explorer does not use the rollback journal beside it (the output channel says why). Save As makes a copy that can be edited.']);
+    await assert.rejects(document.hostBridge.updateCell('items', 1, 'name', 'edited'), /read-only/);
+    await assert.rejects(document.save(token), /Document is read-only/);
+    await assert.rejects(document.saveAs(uri, token), /because its rollback journal holds a transaction\. Save it with Save As to another file/);
+    assert.deepEqual(written, []);
+    const copy = path.join(folder, 'copy.db');
+    await document.saveAs(vscode.Uri.file(copy), token);
+    assert.equal(namesAlone(copy), alone);
+  });
+
+  it('finds the rollback journal beside a database on Git\'s file system', async () => {
+    const shown = warningsShown();
+    const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
+    crashedTransaction(file);
+    const files = { '/work/main.db': fs.readFileSync(file), '/work/main.db-journal': fs.readFileSync(`${file}-journal`) };
+    const document = await nativeFirst(() => open(servedFiles(files, '/work/main.db', 'git', true)));
+    assert.equal(document.isReadOnlyMode, true);
+    assert.equal(shown.filter(message => /from its main file alone, .* does not use the rollback journal beside it/.test(message)).length, 1);
+  });
+
+  it('opens for edits, with no notice, a database whose rollback journal on another file system holds no transaction', async () => {
+    const shown = warningsShown();
+    const file = (await fixture('main.db', 'value')).fsPath;
+    // As journal_mode=PERSIST leaves it: its header cleared.
+    const uri = servedFiles({ '/work/main.db': fs.readFileSync(file), '/work/main.db-journal': new Uint8Array(4096) }, '/work/main.db', 'vscode-vfs');
+    const document = await nativeFirst(() => open(uri));
+    assert.equal(document.isReadOnlyMode, false);
+    await document.hostBridge.updateCell('items', 1, 'name', 'edited');
+    assert.equal(await value(document), 'edited');
+    assert.deepEqual(shown, []);
+  });
+
+  it('tells a finished rollback journal of more than a megabyte on another file system from one that holds a transaction', async () => {
+    const shown = warningsShown();
+    const file = path.join(fs.realpathSync.native(directory), 'main.db');
+    const db = new DatabaseSync(file);
+    db.exec(`PRAGMA journal_mode = PERSIST; CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO items SELECT i, hex(zeroblob(400)) FROM n;
+      UPDATE items SET name = 'value'`);
+    db.close();
+    const files = { '/work/main.db': fs.readFileSync(file), '/work/main.db-journal': fs.readFileSync(`${file}-journal`) };
+    assert.ok(files['/work/main.db-journal'].length > 2 ** 20);
+    const uri = servedFiles(files, '/work/main.db', 'vscode-vfs');
+    const finished = await nativeFirst(() => open(uri));
+    assert.deepEqual(shown, []);
+    assert.equal(finished.isReadOnlyMode, false);
+    await finished.hostBridge.updateCell('items', 1, 'name', 'edited');
+    assert.equal(await value(finished), 'edited');
+    await finished.dispose(); documents.delete(finished);
+    files['/work/main.db-journal'].set([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    const held = await nativeFirst(() => open(uri));
+    assert.equal(held.isReadOnlyMode, true);
+    assert.equal(shown.filter(message => /from its main file alone, .* does not use the rollback journal beside it/.test(message)).length, 1);
+  });
+
+  it('does not take a database of more than a megabyte on Git\'s file system for its own rollback journal or write-ahead log', async () => {
+    const shown = warningsShown();
+    const file = (await fixture('main.db', 'value')).fsPath;
+    const larger = new DatabaseSync(file);
+    larger.exec('CREATE TABLE filler(b); INSERT INTO filler VALUES (zeroblob(2097152))');
+    larger.close();
+    const document = await nativeFirst(() => open(servedFiles({ '/work/main.db': fs.readFileSync(file) }, '/work/main.db', 'git', true)));
+    assert.equal(await value(document), 'value');
+    assert.equal(document.isReadOnlyMode, false);
+    assert.deepEqual(shown, []);
+  });
+
+  // VS Code's Local History, and any other file system, whose URI's query alone says which file it is.
+  for (const scheme of ['vscode-local-history', 'elsewhere']) {
+    it(`does not take a database that its file system (${scheme}:) serves under any path for its own rollback journal or write-ahead log`, async () => {
+      const shown = warningsShown();
+      const file = (await fixture('main.db', 'value')).fsPath;
+      const larger = new DatabaseSync(file);
+      larger.exec('CREATE TABLE filler(b); INSERT INTO filler VALUES (zeroblob(2097152))');
+      larger.close();
+      const bytes = fs.readFileSync(file);
+      const document = await nativeFirst(() => open(servedFiles(new Proxy({}, { get: () => bytes }), '/work/main.db', scheme)));
+      assert.equal(await value(document), 'value');
+      assert.deepEqual(shown, []);
+      assert.equal(document.isReadOnlyMode, false);
+      assert.equal(document.walFramesUnread, false);
+    });
+  }
+
+  it('looks for one name more on another file system only where something lies beside the database, and takes a log as long as the database for a log', async () => {
+    const shown = warningsShown();
+    const bytes = fs.readFileSync((await fixture('main.db', 'value')).fsPath);
+    const files: Record<string, Uint8Array> = { '/work/main.db': bytes };
+    const uri = servedFiles(files, '/work/main.db', 'vscode-remote');
+    const looks = (vscode.workspace.fs.stat as unknown as { mock: { callCount(): number; resetCalls(): void } }).mock;
+    const opened = async () => {
+      looks.resetCalls();
+      const document = await nativeFirst(() => open(uri));
+      const seen = [document.isReadOnlyMode, document.walFramesUnread, looks.callCount()];
+      await document.dispose(); documents.delete(document);
+      return seen;
+    };
+    assert.deepEqual(await opened(), [false, false, 3]);
+    assert.deepEqual(shown, []);
+    files['/work/main.db-wal'] = new Uint8Array(bytes.length);
+    assert.deepEqual(await opened(), [true, true, 4]);
+    assert.equal(shown.length, 1);
+  });
+
+  it('restores unsaved edits, read-only, onto a database whose rollback journal on another file system now holds a transaction, for Save As to write them to another file', async () => {
+    const shown = warningsShown();
+    const folder = fs.realpathSync.native(directory), file = path.join(folder, 'main.db');
+    crashedTransaction(file);
+    const alone = namesAlone(file);
+    const files: Record<string, Uint8Array> = { '/work/main.db': fs.readFileSync(file) };
+    const uri = servedFiles(files, '/work/main.db', 'vscode-vfs');
+    const original = await nativeFirst(() => open(uri));
+    await original.hostBridge.updateCell('items', 1, 'name', 'unsaved');
+    const context = await backupAndDispose(original);
+    assert.deepEqual(shown, []);
+    files['/work/main.db-journal'] = fs.readFileSync(`${file}-journal`);
+    const restored = await nativeFirst(() => open(uri, context));
+    assert.equal(restored.isReadOnlyMode, true);
+    const expected = ['unsaved', ...alone.split('\n').slice(1)].join('\n');
+    assert.equal(await namesShown(restored), expected);
+    assert.equal(shown.length, 1);
+    const recovered = path.join(folder, 'recovered.db');
+    await restored.saveAs(vscode.Uri.file(recovered), token);
+    assert.equal(namesAlone(recovered), expected);
+  });
+
+  it('opens read-only a database on a file system that takes no writes, for Save As to write it, and the unsaved edits of a backup, to another file', async () => {
+    const shown = warningsShown();
+    const folder = fs.realpathSync.native(directory), file = (await fixture('main.db', 'value')).fsPath;
+    const uri = servedFiles({ '/work/main.db': fs.readFileSync(file) }, '/work/main.db', 'git', true);
+    let writable: boolean | undefined = true;
+    const asked = mock.method(vscode.workspace.fs, 'isWritableFileSystem', () => writable);
+    const original = await nativeFirst(() => open(uri));
+    assert.equal(original.isReadOnlyMode, false);
+    await original.hostBridge.updateCell('items', 1, 'name', 'unsaved');
+    const context = await backupAndDispose(original);
+    writable = false;
+    const document = await nativeFirst(() => open(uri));
+    assert.equal(document.isReadOnlyMode, true);
+    assert.equal(await value(document), 'value');
+    await assert.rejects(document.hostBridge.updateCell('items', 1, 'name', 'edited'), /read-only/);
+    await assert.rejects(document.save(token), /Document is read-only/);
+    await assert.rejects(document.saveAs(uri, token), /is shown read-only, because its file system takes no writes\. Save it with Save As to another file\./);
+    const copy = path.join(folder, 'copy.db');
+    await document.saveAs(vscode.Uri.file(copy), token);
+    assert.equal(nameIn(copy), 'value');
+    await document.dispose(); documents.delete(document);
+    const restored = await nativeFirst(() => open(uri, context));
+    assert.equal(restored.isReadOnlyMode, true);
+    assert.equal(await value(restored), 'unsaved');
+    const recovered = path.join(folder, 'recovered.db');
+    await restored.saveAs(vscode.Uri.file(recovered), token);
+    assert.equal(nameIn(recovered), 'unsaved');
+    // Ordinary for the older side of a comparison: written to the output channel alone.
+    assert.deepEqual(shown, []);
+    assert.deepEqual([...new Set(asked.mock.calls.map(call => (call.arguments as unknown[])[0]))], ['git']);
+  });
+
+  it('opens read-only the database its file system serves where the edits of a backup made on the native engine do not fit it', async () => {
+    const file = (await fixture('data.db', 'local')).fsPath;
+    const bytes = fs.readFileSync((await fixture('served.db', 'served')).fsPath);
+    const original = await nativeFirst(() => open(vscode.Uri.file(file)));
+    await original.hostBridge.updateCell('items', 1, 'name', 'edited');
+    const context = await backupAndDispose(original);
+    const before = fileState(file);
+    const restored = await nativeFirst(() => open(servedAt(file, bytes, 'git'), context));
+    assert.equal(await restored.databaseOperations.engineKind, 'wasm');
+    assert.equal(restored.isReadOnlyMode, true);
+    assert.equal(await value(restored), 'served');
+    assert.deepEqual(fileState(file), before);
   });
 
   it('keeps a database the native engine refuses for a file beside it refused where WebAssembly cannot open it past the size limit, saying both, and opens it once the limit is raised', { skip: process.platform === 'win32' }, async () => {
