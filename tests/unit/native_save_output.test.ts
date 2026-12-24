@@ -1,7 +1,7 @@
 import './vscode_mock_setup';
 
 import assert from 'node:assert/strict';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { it, type TestContext } from 'node:test';
@@ -96,10 +96,49 @@ it('saves a native copy beside its destination with the mode SQLite gives a new 
     assert.deepEqual(fs.readdirSync(f.out), ['saved.sqlite']);
 });
 
+/**
+ * Has a file that is open keep showing the number it had while it was empty, and a time of its last change that
+ * its last close moves on, as macOS 15 does on FAT32.
+ */
+function keepNumbersWhileOpen(t: TestContext): void {
+    const shown = new Map<number, bigint>();
+    const { fstatSync, closeSync } = fs;
+    t.mock.method(fs, 'fstatSync', (fd: number, options?: fs.StatSyncOptions) => {
+        const stats = fstatSync(fd, options) as fs.Stats | fs.BigIntStats;
+        if (typeof stats.ino !== 'bigint') return stats;
+        if (stats.ino < 0n) shown.set(fd, stats.ino);
+        const number = shown.get(fd);
+        return number === undefined ? stats : Object.assign(stats, { ino: number, mtimeNs: (stats as fs.BigIntStats).mtimeNs - 2_000_000_000n });
+    });
+    t.mock.method(fs, 'closeSync', (fd: number) => {
+        shown.delete(fd);
+        closeSync(fd);
+    });
+}
+
+it('takes a file of another number for its copy on no volume that keeps permissions', { skip: process.platform !== 'darwin' && 'macOS volumes' }, async t => {
+    const f = await fixture(t); if (!f) return;
+    let copy: bigint | undefined;
+    beforeSnapshot(t, snapshotPath => { copy = fs.lstatSync(snapshotPath, { bigint: true }).ino; });
+    const { fstatSync } = fs;
+    let shown = false;
+    t.mock.method(fs, 'fstatSync', (fd: number, options?: fs.StatSyncOptions) => {
+        const stats = fstatSync(fd, options) as fs.Stats | fs.BigIntStats;
+        if (shown || typeof stats.ino !== 'bigint' || stats.ino !== copy || !stats.size) return stats;
+        shown = true;
+        return Object.assign(stats, { ino: -stats.ino });
+    });
+    const target = path.join(f.out, 'saved.sqlite');
+    await assert.rejects(f.operations.writeToFile(target), /was replaced while it was in use/);
+    assert.ok(shown, 'the copy was looked at once it was written');
+    assert.deepEqual(fs.readdirSync(f.out), []);
+});
+
 // These volumes give a file another number once something is written to it.
-for (const kind of ['ExFAT', 'MS-DOS FAT32']) {
-    it(`saves a native copy to a new file and over a file on ${kind}`, { skip: process.platform !== 'darwin' && 'macOS volumes' }, async t => {
+for (const [kind, whileOpen] of [['ExFAT', false], ['MS-DOS FAT32', false], ['MS-DOS FAT32', true]] as const) {
+    it(`saves a native copy to a new file and over a file on ${kind}${whileOpen ? ', where a file keeps its number while it is open' : ''}`, { skip: process.platform !== 'darwin' && 'macOS volumes' }, async t => {
         const f = await fixture(t); if (!f) return;
+        if (whileOpen) keepNumbersWhileOpen(t);
         // Beside what the system itself keeps there for a file's attributes.
         const names = (folder: string): string[] => fs.readdirSync(folder).filter(name => !name.startsWith('._'));
         const made = await onDiskImage(kind, undefined, async root => {

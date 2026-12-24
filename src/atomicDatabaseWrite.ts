@@ -2584,6 +2584,7 @@ async function writeSnapshotInHeldFolder(
       // macOS: the file, open here while the engine writes it. exFAT and FAT
       // give an empty file another number at its first write.
       let held: number | undefined;
+      let written: import('node:fs').BigIntStats | undefined;
       try {
         if (made === 'changed') throw inFolder ? new Error(TARGET_CHANGED) : replaced(privateDirectory);
         engineFile = made;
@@ -2613,7 +2614,7 @@ async function writeSnapshotInHeldFolder(
         await writeTemporary(named, 0o600);
         released = true;
         await engineOutput!.release(named);
-        if (held !== undefined) engineFile = fs.fstatSync(held, { bigint: true });
+        if (held !== undefined) engineFile = written = fs.fstatSync(held, { bigint: true });
       } finally {
         if (held !== undefined) closeHere(fs, held);
         if (!released) {
@@ -2638,8 +2639,15 @@ async function writeSnapshotInHeldFolder(
         throw lost(error);
       }
       const created = await temporary.stat({ bigint: true });
+      // macOS 15, FAT32: a file shows the number it had while it was empty,
+      // one below zero, until nothing has it open. Its size and times tell it
+      // then; its last close can move the time of its last change on. Only on
+      // such a volume, which keeps no permissions.
+      const renumbered = written !== undefined && written.ino < 0n && created.ino > 0n && created.isFile()
+        && created.size === written.size && created.mtimeNs >= written.mtimeNs && created.birthtimeNs === written.birthtimeNs
+        && volumeKinds.of(temporary.fd)?.kind === 'msdos';
       // A check only: the file under the name is the very file the engine made.
-      if (created.dev !== engineFile!.dev || created.ino !== engineFile!.ino) throw lost();
+      if (created.dev !== engineFile!.dev || (created.ino !== engineFile!.ino && !renumbered)) throw lost();
       if (besideByEngine) {
         assertSnapshotInPlace(created);
         assertOwned(created);
